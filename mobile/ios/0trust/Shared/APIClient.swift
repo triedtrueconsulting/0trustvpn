@@ -72,12 +72,17 @@ struct WgPeer: Decodable {
     let endpoint: String
     let allowedIPs: [String]
     let persistentKeepalive: Int?
+    /// WireGuard's per-peer pre-shared key, mixed into the handshake on top
+    /// of the Curve25519 exchange. Nil when the control plane has none for
+    /// this device.
+    let presharedKey: String?
 
     enum CodingKeys: String, CodingKey {
         case publicKey           = "public_key"
         case endpoint
         case allowedIPs          = "allowed_ips"
         case persistentKeepalive = "persistent_keepalive"
+        case presharedKey        = "preshared_key"
     }
 }
 
@@ -243,12 +248,25 @@ actor APIClient {
         _ = try await sendNoContent("DELETE", "/api/v1/devices/\(escaped)", token: token)
     }
 
+    /// Whether this build writes PresharedKey into the tunnel config.
+    /// WgConfig.serialize() does, so it is true.
+    ///
+    /// Sent on both calls rather than left to callers. A PSK is
+    /// all-or-nothing — WireGuard refuses the handshake when one side has one
+    /// and the other does not — so a call site that omitted it would tell the
+    /// control plane this client cannot use a PSK, have the stored key
+    /// cleared, and leave the exit node dropping it on its next sync. Rotate
+    /// rewrites the whole config, which is why this is not the caller's
+    /// decision, exactly as on the desktop and Android clients.
+    static let supportsPSK = true
+
     func register(token: String, pubkey: String, deviceName: String,
                   region: String, exitRegion: String?) async throws -> RegisterResponse {
         var body: [String: Any] = [
             "pubkey": pubkey,
             "device_name": deviceName,
             "region": region,
+            "supports_psk": Self.supportsPSK,
         ]
         if let exitRegion, !exitRegion.isEmpty { body["exit_region"] = exitRegion }
         return try await send("POST", "/api/v1/wg/register", token: token, body: body)
@@ -256,7 +274,10 @@ actor APIClient {
 
     func rotate(token: String, pubkey: String,
                 region: String, exitRegion: String?) async throws -> RegisterResponse {
-        var body: [String: Any] = ["pubkey": pubkey, "region": region]
+        var body: [String: Any] = [
+            "pubkey": pubkey, "region": region,
+            "supports_psk": Self.supportsPSK,
+        ]
         if let exitRegion, !exitRegion.isEmpty { body["exit_region"] = exitRegion }
         return try await send("POST", "/api/v1/wg/rotate", token: token, body: body)
     }

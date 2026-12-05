@@ -257,6 +257,29 @@ def build_wg_config(peers: list[dict]) -> str:
         lines += [
             "[Peer]",
             f"PublicKey = {key}",
+        ]
+        # The pre-shared key, when the control plane published one for this
+        # device. Validated the same way and for the same reason as the
+        # public key: it becomes a `PresharedKey =` line that `wg syncconf`
+        # parses as root, and the sync is atomic, so one malformed value
+        # would break peer sync for every customer on this node.
+        #
+        # A peer whose PSK is unusable is skipped ENTIRELY rather than
+        # configured without it. WireGuard refuses the handshake when one
+        # side has a PSK and the other does not, so writing the peer with no
+        # PresharedKey would produce a tunnel that comes up and never passes
+        # a packet — a silent failure for that customer. Leaving the peer out
+        # fails the same way but is visible in this log, which is the
+        # difference between a diagnosable fault and an unattributable one.
+        psk = str(p.get("preshared_key") or "")
+        if psk:
+            if not _is_wg_key(psk):
+                log.warning("skipping peer %s: malformed preshared key",
+                            key[:16])
+                del lines[-2:]
+                continue
+            lines.append(f"PresharedKey = {psk}")
+        lines += [
             f"AllowedIPs = {p['allowed_ips']}",
             "",
         ]

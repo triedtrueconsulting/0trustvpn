@@ -132,8 +132,13 @@ try:
 
     # Register a device and check the register/peer shapes the same way.
     pk = H.genkey()
+    # supports_psk, because the real iOS client sends it: the peer object
+    # only carries preshared_key for a client that declared it writes one,
+    # and a fixture that omitted the flag would check the Swift model against
+    # a peer shape no real device ever receives.
     st, reg = H.call("POST", "/api/v1/wg/register",
-                     {"pubkey": pk, "device_name": "iPhone", "region": "zur"},
+                     {"pubkey": pk, "device_name": "iPhone", "region": "zur",
+                      "supports_psk": True},
                      headers={"X-Account-Token": token})
     check("register 200", st == 200, f"{st} {reg}")
 

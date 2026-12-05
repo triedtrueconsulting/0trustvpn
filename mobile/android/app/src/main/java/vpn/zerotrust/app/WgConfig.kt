@@ -90,6 +90,12 @@ data class WgConfig(
                 if (p.persistentKeepalive > 0) {
                     setPersistentKeepalive(p.persistentKeepalive)
                 }
+                // Set only when the control plane sent one. A PSK is
+                // all-or-nothing: omitting a key the node was told to expect,
+                // or adding one it was not, produces a tunnel that comes up
+                // and never handshakes — which on a phone reads as "connected
+                // but nothing loads".
+                p.presharedKey?.takeIf { it.isNotBlank() }?.let { parsePreSharedKey(it) }
             }.build()
         }
 

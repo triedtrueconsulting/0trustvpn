@@ -525,6 +525,68 @@ nothing at all.
 
 ---
 
+### 5.6 Cryptography, and what a quantum computer would do to it
+
+Stated plainly because it is the question a careful customer asks and the
+answer is not reassuring: **0trust is not post-quantum secure.**
+
+What is in use:
+
+| Layer | Primitive | Against a quantum adversary |
+|---|---|---|
+| WireGuard handshake | Curve25519 ECDH | broken by Shor's algorithm |
+| WireGuard data | ChaCha20-Poly1305 | sound — 256-bit symmetric |
+| Device keypair | X25519 (`crypto/ecdh`) | broken by Shor |
+| Obfuscation relay | AES-256-GCM | sound |
+| Release / canary / support keys | Ed25519 | broken by Shor |
+| Backup encryption (`age`) | X25519 | broken by Shor |
+| Payment addresses | secp256k1 (BIP84) | broken by Shor |
+| TLS to the control plane | TLS 1.2/1.3, no curve pinned | whatever OpenSSL negotiates; on Ubuntu 24.04 that is classical |
+
+The symmetric half is fine: Grover's algorithm gives at best a square-root
+speedup, so a 256-bit key retains roughly 128-bit security. Every key
+exchange and signature above is classical, and that is where the exposure
+is.
+
+The threat this creates is **harvest now, decrypt later**: an adversary who
+can record traffic at a node's uplink today — the adversary §2.5 and §5.3 are
+written around — stores the ciphertext and decrypts it when a
+cryptographically relevant quantum computer exists. WireGuard's forward
+secrecy does not help, because every one of its two-minute rekeys is another
+Curve25519 exchange.
+
+**What we do about it: WireGuard's per-peer pre-shared key.** The control
+plane generates 32 bytes per device (`devices.psk`, from
+`secrets.token_bytes`, the same thing `wg genpsk` produces) and hands the
+same value to the client and to the exit node. WireGuard mixes it into the
+handshake, so recovering the Curve25519 private keys is no longer sufficient:
+an attacker needs the curve break *and* the PSK, and the PSK is never
+derivable from recorded traffic because it never appears in it.
+
+What that is not: real post-quantum security. The PSK reaches the client over
+TLS, which is itself classical, so an adversary who recorded the registration
+response *and* breaks TLS has both halves. It raises the cost from one break
+to two and removes the traffic-only path entirely. Genuine PQ protection
+needs a hybrid KEM — ML-KEM-768 alongside X25519 — which means Rosenpass in
+front of WireGuard or waiting for upstream, and is not what this is.
+
+The PSK is **per device and opt-in from the client side**, for a reason worth
+recording: WireGuard refuses the handshake outright when one side has a PSK
+and the other does not. There is no graceful degradation. So the node is told
+to expect one only after the client has declared it writes one
+(`supports_psk` on register and rotate), and a client that downgrades has its
+stored key cleared on the next registration. Configuring a PSK for a client
+that ignores it would produce a tunnel that comes up, reports success and
+passes nothing — worse than no PSK, and unattributable.
+
+Checked by `test_routing.py` [7b], which asserts that both ends receive the
+same key, that each device gets its own, that a reconnect does not change it,
+that rotation carries it through to the new exit, and that a downgrade clears
+it on the node side. Each of those goes red under a mutation that breaks the
+agreement between the two ends.
+
+---
+
 ## 6. Control-plane database (SQLite)
 
 The full schema is in `api/main.py`. Tables and their content:

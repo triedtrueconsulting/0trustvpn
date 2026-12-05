@@ -464,6 +464,11 @@ MIGRATIONS = [
     # control plane needing to know which is which.
     ("mesh_nodes", "obfs_port", "INTEGER NOT NULL DEFAULT 0"),
     ("mesh_nodes", "obfs_key", "TEXT"),
+    # WireGuard's per-peer pre-shared key, mixed into the handshake on top of
+    # the Curve25519 exchange. NULL means this device has none, which is how
+    # every existing row reads and how a client that cannot use one is served
+    # — see _device_psk for why that has to stay possible.
+    ("devices", "psk", "TEXT"),
 ]
 
 
@@ -709,6 +714,17 @@ class WGRegisterRequest(BaseModel):
         None,
         description="If set, enables multi-hop: entry and exit are separate nodes",
     )
+    # Whether this client writes PresharedKey into its WireGuard config.
+    #
+    # It has to be asked rather than assumed, because a pre-shared key is
+    # all-or-nothing: WireGuard refuses the handshake outright when one side
+    # has one and the other does not. Configuring a PSK on the node for a
+    # client that ignores it produces a tunnel that never comes up at all —
+    # strictly worse than no PSK — so the node only gets one once the client
+    # has said it will use it. Default false keeps every existing client
+    # working unchanged, the same way obfs_port = 0 keeps an un-upgraded node
+    # serving plain WireGuard.
+    supports_psk: bool = False
 
 
 class WGRegisterResponse(BaseModel):
@@ -1768,7 +1784,47 @@ def _allocate_hop_pair(
     }
 
 
-def _multihop_response(mesh_ip: str, pair: dict) -> WGRegisterResponse:
+def _device_psk(conn, device_id: int, supports: bool) -> str | None:
+    """
+    The device's WireGuard pre-shared key, created or cleared to match what
+    the client just said it can do. Returns the key to hand back, or None.
+
+    Why this follows the CLIENT's declaration on every registration, rather
+    than being set once: a PSK is all-or-nothing. WireGuard refuses the
+    handshake when one side has one and the other does not, so the two ends
+    must agree exactly or the customer gets a tunnel that never comes up —
+    which is worse than not having a PSK at all, and harder to diagnose,
+    because `wg-quick up` still succeeds and only the handshake is missing.
+
+    So the stored key exists if and only if the last registration said the
+    client uses one. That makes a downgrade self-healing: someone who
+    reinstalls an older client registers with supports_psk false, the key is
+    cleared here, /wg/peers stops publishing it, and the node drops it from
+    the peer on its next sync. Without the clear, that customer would be left
+    with a node expecting a PSK their client no longer sends.
+
+    Generated here and never derived from anything: 32 bytes from
+    secrets.token_bytes, which is what WireGuard's own `wg genpsk` produces.
+    It is a SECOND secret alongside the keypair, so it is the one thing a
+    recorded handshake cannot yield even if Curve25519 falls — that is the
+    whole point of it.
+    """
+    row = conn.execute("SELECT psk FROM devices WHERE id = ?",
+                       (device_id,)).fetchone()
+    current = row["psk"] if row and "psk" in row.keys() else None
+    if not supports:
+        if current:
+            conn.execute("UPDATE devices SET psk = NULL WHERE id = ?", (device_id,))
+        return None
+    if current:
+        return current
+    psk = base64.b64encode(secrets.token_bytes(32)).decode()
+    conn.execute("UPDATE devices SET psk = ? WHERE id = ?", (psk, device_id))
+    return psk
+
+
+def _multihop_response(mesh_ip: str, pair: dict,
+                       psk: str | None = None) -> WGRegisterResponse:
     entry, exit_, port = pair["entry"], pair["exit"], pair["port"]
     # The exit terminates the tunnel and does the masquerading, so its
     # capability is the one that decides whether v6 works. The entry only
@@ -1789,6 +1845,11 @@ def _multihop_response(mesh_ip: str, pair: dict) -> WGRegisterResponse:
             "endpoint": f"{entry['public_ip']}:{port}",
             "allowed_ips": ["0.0.0.0/0", "::/0"],
             "persistent_keepalive": 25,
+            # The WireGuard session is client <-> EXIT: the entry node only
+            # DNATs the datagrams onward, so the PSK has to match what the
+            # EXIT has configured, even though the endpoint here is the
+            # entry's address.
+            **({"preshared_key": psk} if psk else {}),
         }],
         multihop=True,
         entry_node=entry["id"],
@@ -1884,7 +1945,8 @@ def _single_hop_peer(conn, region: str):
     return node
 
 
-def _single_hop_response(mesh_ip: str, node) -> WGRegisterResponse:
+def _single_hop_response(mesh_ip: str, node,
+                         psk: str | None = None) -> WGRegisterResponse:
     v6 = bool(node["ipv6"]) if "ipv6" in node.keys() else False
     return WGRegisterResponse(
         interface_ip=f"{mesh_ip}/32",
@@ -1899,6 +1961,10 @@ def _single_hop_response(mesh_ip: str, node) -> WGRegisterResponse:
             # fails closed instead of leaking around us on a dual-stack host.
             "allowed_ips": ["0.0.0.0/0", "::/0"],
             "persistent_keepalive": 25,
+            # Omitted entirely when the device has none, so a client that
+            # does not understand the field and a client that does both get
+            # a config matching what the node was told to expect.
+            **({"preshared_key": psk} if psk else {}),
         }],
         multihop=False,
         entry_node=node["id"],
@@ -1987,7 +2053,8 @@ def wg_register(
             # Only the exit terminates the tunnel; the entry just DNATs UDP
             # and reads /wg/forwards, so it never needs the pubkey.
             _assign_nodes(conn, device_id, [pair["exit"]["id"]])
-            return _multihop_response(mesh_ip, pair)
+            return _multihop_response(
+                mesh_ip, pair, _device_psk(conn, device_id, req.supports_psk))
 
         # ------------- SINGLE-HOP (default) -------------
         # Re-registering single-hop retires any multi-hop pair, otherwise the
@@ -1996,7 +2063,8 @@ def wg_register(
         node = _single_hop_peer(conn, req.region)
         # Only the node actually carrying this device gets its key.
         _assign_nodes(conn, device_id, [node["id"]])
-        return _single_hop_response(mesh_ip, node)
+        return _single_hop_response(
+            mesh_ip, node, _device_psk(conn, device_id, req.supports_psk))
 
 
 class DeviceInfo(BaseModel):
@@ -2068,6 +2136,12 @@ class WGRotateRequest(BaseModel):
     pubkey: str = Field(..., min_length=44, max_length=44)
     region: str = Field("zur")
     exit_region: str | None = None
+    # Carried here as well as on register, because rotate rewrites the whole
+    # config. Without it a rotation would be read as "this client no longer
+    # supports a PSK", clear the stored key, and hand back a config the exit
+    # node is about to stop matching — the kill-switch-on-rotate bug again,
+    # in a form where the tunnel does not come up at all.
+    supports_psk: bool = False
 
     _pubkey_ok = field_validator("pubkey")(lambda cls, v: _validate_wg_key(v))
 
@@ -2126,7 +2200,13 @@ def wg_rotate(
                 prior_pair_id=existing["id"] if existing else None,
             )
             _assign_nodes(conn, device["id"], [pair["exit"]["id"]])
-            return _multihop_response(device["mesh_ip"], pair)
+            # Rotating moves the hop pair, not the device, so the PSK is
+            # unchanged — and must still be sent, or the client rewrites its
+            # config without one and the exit node, which still has it,
+            # refuses every handshake.
+            return _multihop_response(
+                device["mesh_ip"], pair,
+                _device_psk(conn, device["id"], req.supports_psk))
 
         # No prior pair and no exit_region: fall back to single-hop.
         # Shares _single_hop_peer with register so the "no exit node" case
@@ -2137,7 +2217,9 @@ def wg_rotate(
         )
         node = _single_hop_peer(conn, req.region)
         _assign_nodes(conn, device["id"], [node["id"]])
-        return _single_hop_response(device["mesh_ip"], node)
+        return _single_hop_response(
+            device["mesh_ip"], node,
+            _device_psk(conn, device["id"], req.supports_psk))
 
 
 # ----------------------------------------------------------------------------
@@ -2477,7 +2559,7 @@ def list_peers(node_id: Optional[str] = None,
 
     with db() as conn:
         rows = conn.execute(
-            """SELECT d.pubkey, d.mesh_ip
+            """SELECT d.pubkey, d.mesh_ip, d.psk
                FROM devices d
                JOIN accounts a     ON a.id = d.account_id
                JOIN device_nodes n ON n.device_id = d.id
@@ -2490,8 +2572,14 @@ def list_peers(node_id: Optional[str] = None,
         # traffic arrive on the v6 half, and listing it keeps the manifest the
         # same shape everywhere rather than making a node's peer list depend
         # on its own capability.
+        # preshared_key is present only for devices whose client said it
+        # uses one. Publishing it for every device would break the ones that
+        # do not: WireGuard refuses the handshake when only one side has a
+        # PSK, so this field is the node's instruction to expect one from
+        # exactly this peer and no other.
         "peers": [{"public_key": r["pubkey"],
-                   "allowed_ips": f"{r['mesh_ip']}/32, {mesh_ip6(r['mesh_ip'])}/128"}
+                   "allowed_ips": f"{r['mesh_ip']}/32, {mesh_ip6(r['mesh_ip'])}/128",
+                   **({"preshared_key": r["psk"]} if r["psk"] else {})}
                   for r in rows],
         "generated_at": int(time.time()),
     }

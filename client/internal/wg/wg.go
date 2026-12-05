@@ -164,6 +164,14 @@ func buildConfig(privKey string, addrs []string, dns []string, peers []api.Peer,
 	for _, p := range peers {
 		b.WriteString("[Peer]\n")
 		fmt.Fprintf(&b, "PublicKey = %s\n", p.PublicKey)
+		// Written only when the control plane sent one. A PSK is
+		// all-or-nothing: WireGuard refuses the handshake when one side has
+		// one and the other does not, so writing an empty line here, or
+		// omitting a key the node was told to expect, produces a tunnel
+		// that comes up and never handshakes.
+		if p.PresharedKey != "" {
+			fmt.Fprintf(&b, "PresharedKey = %s\n", p.PresharedKey)
+		}
 		fmt.Fprintf(&b, "Endpoint = %s\n", p.Endpoint)
 		fmt.Fprintf(&b, "AllowedIPs = %s\n", strings.Join(p.AllowedIPs, ", "))
 		if p.PersistentKeepalive > 0 {

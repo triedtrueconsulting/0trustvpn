@@ -151,8 +151,12 @@ try:
           sorted(set(regions["regions"][0]) - kt))
 
     pub = H.genkey()
+    # supports_psk, because the real Android client sends it — see the note
+    # in test_ios.py: without it the live peer has no preshared_key and the
+    # Kotlin model is checked against a shape no handset is served.
     st, reg = H.call("POST", "/api/v1/wg/register", headers=hdr, body={
-        "pubkey": pub, "device_name": "android-test", "region": "zur"})
+        "pubkey": pub, "device_name": "android-test", "region": "zur",
+        "supports_psk": True})
     check("wg/register responds", st == 200, reg)
     kt = serial_names(kotlin_class("WgRegisterResponse"))
     # There is no exemption list any more. `mtu` and `obfuscation` were on
@@ -178,7 +182,8 @@ try:
     req_fields = serial_names(kotlin_class("WgRegisterRequest"))
     st, _ = H.call("POST", "/api/v1/wg/register", headers=hdr,
                    body={k: {"pubkey": H.genkey(), "device_name": "shape-test",
-                             "region": "zur", "exit_region": None}[k]
+                             "region": "zur", "exit_region": None,
+                             "supports_psk": True}[k]
                          for k in req_fields})
     check("a body built from WgRegisterRequest's own field names is accepted",
           st == 200, f"HTTP {st} — the request type names fields the API does not")

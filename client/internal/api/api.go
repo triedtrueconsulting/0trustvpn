@@ -162,13 +162,30 @@ type RegisterReq struct {
 	DeviceName string `json:"device_name"`
 	Region     string `json:"region"`
 	ExitRegion string `json:"exit_region,omitempty"`
+	// Set by Register, not by the caller. See supportsPSK.
+	SupportsPSK bool `json:"supports_psk"`
 }
 
 type RotateReq struct {
 	Pubkey     string `json:"pubkey"`
 	Region     string `json:"region"`
 	ExitRegion string `json:"exit_region,omitempty"`
+	// Set by Rotate, not by the caller. See supportsPSK.
+	SupportsPSK bool `json:"supports_psk"`
 }
+
+// supportsPSK says whether THIS build writes PresharedKey into the WireGuard
+// config. wg.buildConfig does, so it is true.
+//
+// Register and Rotate set it themselves rather than leaving it to callers.
+// A PSK is all-or-nothing — WireGuard refuses the handshake when one side
+// has one and the other does not — so a call site that forgot the flag would
+// tell the control plane this client cannot use a PSK, have the stored key
+// cleared, and leave the exit node dropping it on the next sync. There are
+// three call sites (connect, rotate, the GUI's connect handler) and rotate is
+// the reason this is not their decision: that is precisely how rotate once
+// shipped configs without the kill switch.
+const supportsPSK = true
 
 type Peer struct {
 	ID                  string   `json:"id"`
@@ -176,6 +193,12 @@ type Peer struct {
 	Endpoint            string   `json:"endpoint"`
 	AllowedIPs          []string `json:"allowed_ips"`
 	PersistentKeepalive int      `json:"persistent_keepalive"`
+	// WireGuard's per-peer pre-shared key, mixed into the handshake on top
+	// of the Curve25519 exchange so that breaking the curve is not on its
+	// own enough to read recorded traffic. Empty when the control plane has
+	// none for this device, which is the normal case for a client that did
+	// not ask for one.
+	PresharedKey string `json:"preshared_key,omitempty"`
 }
 
 type RegisterResp struct {
@@ -227,11 +250,13 @@ func (c *Client) Status() (*Status, error) {
 }
 
 func (c *Client) Register(req RegisterReq) (*RegisterResp, error) {
+	req.SupportsPSK = supportsPSK
 	var r RegisterResp
 	return &r, c.do("POST", "/api/v1/wg/register", req, &r)
 }
 
 func (c *Client) Rotate(req RotateReq) (*RegisterResp, error) {
+	req.SupportsPSK = supportsPSK
 	var r RegisterResp
 	return &r, c.do("POST", "/api/v1/wg/rotate", req, &r)
 }

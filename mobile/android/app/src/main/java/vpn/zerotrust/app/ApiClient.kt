@@ -14,17 +14,30 @@ import java.util.concurrent.TimeUnit
 // The Python API uses snake_case JSON; we keep Kotlin-idiomatic camelCase
 // property names by annotating each field with @SerialName.
 
+// Whether this build writes a pre-shared key into the tunnel config.
+// WgConfig does, so it is true.
+//
+// Defaulted on both requests rather than passed by callers: a PSK is
+// all-or-nothing — WireGuard refuses the handshake when one side has one and
+// the other does not — so a call site that omitted it would tell the control
+// plane this client cannot use a PSK, have the stored key cleared, and leave
+// the exit node dropping it on its next sync. Rotate is the reason it is not
+// the caller's decision, exactly as on the desktop client.
+const val SUPPORTS_PSK = true
+
 @Serializable data class WgRegisterRequest(
     val pubkey: String,
     @SerialName("device_name") val deviceName: String,
     val region: String,
     @SerialName("exit_region") val exitRegion: String? = null,
+    @SerialName("supports_psk") val supportsPsk: Boolean = SUPPORTS_PSK,
 )
 
 @Serializable data class WgRotateRequest(
     val pubkey: String,
     val region: String,
     @SerialName("exit_region") val exitRegion: String? = null,
+    @SerialName("supports_psk") val supportsPsk: Boolean = SUPPORTS_PSK,
 )
 
 @Serializable data class WgPeer(
@@ -33,6 +46,10 @@ import java.util.concurrent.TimeUnit
     val endpoint: String,
     @SerialName("allowed_ips")          val allowedIps: List<String> = emptyList(),
     @SerialName("persistent_keepalive") val persistentKeepalive: Int = 25,
+    // WireGuard's per-peer pre-shared key, mixed into the handshake on top
+    // of the Curve25519 exchange. Null when the control plane has none for
+    // this device.
+    @SerialName("preshared_key")        val presharedKey: String? = null,
 )
 
 @Serializable data class WgRegisterResponse(
