@@ -381,22 +381,22 @@ try:
         # of the " — secret" marker collapsed and labels read "API KEY— secret".
         page.click("#tabs button[data-tab=settings]")
         page.wait_for_selector("#settings-groups label:has(.dim)", timeout=15000)
-        # The rule is `gap: .5ch`, and `ch` is the advance of the font's "0"
-        # glyph — so until the webfont's metrics exist the gap computes to
-        # ZERO and this check measures 0px against a product that is correct.
-        # That is what it had been doing: an identical probe run a few
-        # milliseconds later measured 3.45px, and document.fonts.status was
-        # only 'loaded' by then.
+        # The rule is `gap: .5ch`. An earlier version of this comment blamed a
+        # 0px reading on webfont metrics not existing yet, and waited on
+        # document.fonts. That was wrong: this page loads no webfonts at all —
+        # document.fonts is empty and its status reads 'loaded' from the first
+        # frame, so that wait was vacuous and the check kept failing.
         #
-        # The comment below already recorded "0px on a loaded runner and
-        # 3.47px locally" and attributed it to where a line happened to
-        # break. Removing the line-break dependency was right and did not fix
-        # it, because the dependency that mattered was font loading. Same
-        # family as the #topup-terms race: assert after the thing you are
-        # measuring exists, not after something adjacent to it does.
-        page.wait_for_function(
-            "() => document.fonts && document.fonts.status === 'loaded'",
-            timeout=20000)
+        # What reads as 0 is a probe that measured nothing. getBoundingClientRect
+        # returns a zero box for anything not being rendered, and two zero
+        # widths subtract to exactly the "no gap" answer. That happens if the
+        # settings panel is hidden or re-rendered between wait_for_selector
+        # seeing it and the measurement running. So the probe now reports
+        # null unless the unmodified clone really has a width, and we poll
+        # until it does. The pass condition is still on the gap alone: with
+        # the rule deleted the clones still lay out, and the measurement
+        # comes back as a real 0.
+        #
         # Measured, not read off a property — getComputedStyle().columnGap
         # comes back as the empty string in some headless builds, which is not
         # in ("normal", "0px") and so passed with the rule deleted.
@@ -404,13 +404,13 @@ try:
         # Two clones of the same label, laid out side by side at max-content
         # inside the real .set-grid (the rule is a descendant selector, so a
         # clone parked anywhere else is not styled at all), one with the gap
-        # zeroed. The difference IS the separation. Nothing here depends on
-        # where a line happens to break, which is what made the first version
-        # of this check report 0px on a loaded runner and 3.47px locally.
-        gap = page.eval_on_selector("#settings-groups label:has(.dim)", """
-            e => {
-              const grid = e.closest('.set-grid');
-              if (!grid) return null;
+        # zeroed. The difference IS the separation.
+        try:
+            gap = page.wait_for_function("""() => {
+              const e = document.querySelector('#settings-groups label:has(.dim)');
+              const grid = e && e.closest('.set-grid');
+              if (!grid || !grid.isConnected || !grid.getClientRects().length)
+                return null;
               const probe = document.createElement('div');
               probe.style.cssText =
                   'position:absolute;left:-9999px;top:0;display:block';
@@ -419,11 +419,15 @@ try:
               b.style.columnGap = '0px'; b.style.rowGap = '0px';
               probe.appendChild(a); probe.appendChild(b);
               grid.appendChild(probe);
-              const w = a.getBoundingClientRect().width -
-                        b.getBoundingClientRect().width;
+              const wa = a.getBoundingClientRect().width,
+                    wb = b.getBoundingClientRect().width;
               probe.remove();
-              return Math.round(w * 100) / 100;
-            }""")
+              if (!(wb > 0)) return null;          // nothing was laid out
+              return {gap: Math.round((wa - wb) * 100) / 100};
+            }""", timeout=20000).json_value()["gap"]
+        except Exception as exc:
+            gap = None
+            print(f"      (never measurable: {type(exc).__name__})")
         check("a secret marker is separated from its label",
               gap is not None and gap >= 2,
               f"{gap}px of separation the gap rule is responsible for")
