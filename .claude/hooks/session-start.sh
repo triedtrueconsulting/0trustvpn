@@ -35,6 +35,10 @@ echo "[+] Installing api/requirements-dev.txt"
 # --- Go: warm the module cache so cross-compiles don't need the network -----
 echo "[+] Downloading Go modules"
 (cd client && CGO_ENABLED=0 go mod download)
+# govulncheck for validate.sh's go-vulns check, built with the toolchain
+# client/go.mod pins: an older build cannot load a newer standard library.
+(cd client && GOTOOLCHAIN="$(go env GOVERSION)" \
+    go install golang.org/x/vuln/cmd/govulncheck@latest >/dev/null 2>&1) || true
 
 # --- Persist environment for the rest of the session ------------------------
 # Putting the venv on PATH means `python3` resolves to the one that can import

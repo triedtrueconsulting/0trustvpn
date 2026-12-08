@@ -182,6 +182,38 @@ check deps-audit "runtime deps carry no known advisories" -- bash -c '
         *) echo "advisory database unreachable"; exit 77 ;;
     esac'
 
+# The same question for the Go client. deps-audit above covered Python and
+# nothing else, so the client went on being built with go1.24.7 after that
+# line left support, and every binary carried 38 standard-library advisories
+# that govulncheck traces as REACHABLE from our code — crypto/tls,
+# crypto/x509, net/http: the path the client uses to reach the control plane.
+#
+# Run with the toolchain go.mod pins first on PATH. govulncheck asks `go` for
+# its version from outside the module, where the toolchain line does not
+# apply, and against a newer standard library that makes it fail to load —
+# which is why a load error here is a FAIL, not a skip. Treating it as a
+# skip would have skipped forever while looking like coverage. Only a missing
+# tool or an unreachable advisory database is an honest 77.
+check go-vulns "Go client carries no reachable known vulnerabilities" -- bash -c '
+    cd client || exit 1
+    gr=$(go env GOROOT 2>/dev/null) || exit 77
+    export PATH="$gr/bin:$(go env GOPATH)/bin:$PATH"
+    command -v govulncheck >/dev/null 2>&1 || exit 77
+    out=$(govulncheck ./... 2>&1); rc=$?
+    case $rc in
+        0) exit 0 ;;
+        3) echo "$out" | tail -40; exit 1 ;;
+    esac
+    case "$out" in
+        *"dial tcp"*|*"no such host"*|*"connection refused"*|*"i/o timeout"*)
+            echo "advisory database unreachable"; exit 77 ;;
+    esac
+    echo "govulncheck could not complete — this is not a pass:"
+    echo "$out" | tail -15
+    echo "(if it is a load error: rebuild govulncheck with the pinned toolchain,"
+    echo " GOTOOLCHAIN=$(go env GOVERSION) go install golang.org/x/vuln/cmd/govulncheck@latest)"
+    exit 1'
+
 # Boots the real stack — control plane, meshd, the compiled client — and
 # drives it. Slower than the rest of the battery put together and worth it:
 # every bug this suite was written for was invisible to a parse check.
