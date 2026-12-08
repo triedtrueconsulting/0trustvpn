@@ -122,5 +122,10 @@ dependencies {
     // --- WireGuard ---
     // The official wireguard-android library. Provides the WireGuard
     // GoBackend (userspace) and Tunnel abstractions we use from VpnService.
-    implementation("com.wireguard.android:tunnel:1.0.20230706")
+    // Its libwg-go.so is a Go program compiled by upstream, so this pin also
+    // decides which Go standard library ships inside the APK: 1.0.20230706
+    // carried go1.20.3, this one carries go1.24.3. The .so is stripped, so
+    // govulncheck can only match it by module version, not by symbol — read
+    // its output on this file as an upper bound, not a list of reachable bugs.
+    implementation("com.wireguard.android:tunnel:1.0.20260102")
 }
