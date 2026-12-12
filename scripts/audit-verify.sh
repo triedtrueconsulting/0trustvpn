@@ -395,7 +395,22 @@ check cdn-disclosed "A CDN in front of the origin is disclosed to customers" -- 
     priv=\$(ls /var/www/0trust/privacy.html /opt/0trust/web/privacy.html 2>/dev/null | awk 'NR==1')
     [[ -n \$priv ]] || exit 77
     behind=0; [[ -f \$realip ]] && behind=1
+    # Both fenced versions ship in the source; the installer keeps one. A
+    # marker still present means nothing chose, and the page says both.
+    web=\$(dirname \$priv)
+    if grep -rlqs -- '<!-- CDN:' \$web/privacy.html \$web/llms.txt; then
+        echo 'the deployed site still carries both CDN disclosures, unrendered'
+        echo 'run scripts/render-cdn-disclosure.py on the web root'
+        exit 1
+    fi
     said=0; grep -q 'content-delivery-network' \$priv && said=1
+    llms_said=0
+    [[ -f \$web/llms.txt ]] && grep -q 'served through Cloudflare' \$web/llms.txt && llms_said=1
+    if [[ -f \$web/llms.txt ]] && (( llms_said != behind )); then
+        echo 'llms.txt and the deployment disagree about a CDN in front of the site'
+        echo \"behind a CDN: \$behind, llms.txt says so: \$llms_said\"
+        exit 1
+    fi
     if (( behind == 1 && said == 0 )); then
         echo 'this origin sits behind a CDN and privacy.html does not say so'
         echo 'a third party reads every request and the policy denies there is one'

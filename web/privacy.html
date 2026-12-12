@@ -351,6 +351,7 @@ status</code> shows which of the two you have.</p>
   able to answer it than install one.
 </p>
 
+<!-- CDN:BEGIN behind -->
 <h2 id="content-delivery-network">5a. Our content delivery network</h2>
 <p>
   This website is served through <strong>Cloudflare</strong>, and being
@@ -399,6 +400,22 @@ status</code> shows which of the two you have.</p>
   its own schedule, and we cannot make a promise on their behalf &mdash; so
   we do not.
 </p>
+<!-- CDN:END -->
+<!-- CDN:BEGIN direct -->
+<h2 id="direct-delivery">5a. No content delivery network</h2>
+<p>
+  This website is served directly from our own server. There is no content
+  delivery network or other proxy in front of it, so the encrypted connection
+  your browser opens ends at us and no third party carries these pages or the
+  requests you make to them.
+</p>
+<p>
+  If that ever changes, this section changes with it, and says what the
+  provider can see. It is not a promise we make in the abstract:
+  <code>scripts/audit-verify.sh</code> checks that this section matches how
+  the server is actually deployed, in both directions.
+</p>
+<!-- CDN:END -->
 
 <h2 id="legal-requests-and-the-warrant-canary">6. Legal requests &amp; the warrant canary</h2>
 <p>

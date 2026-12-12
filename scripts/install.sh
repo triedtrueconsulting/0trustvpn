@@ -1773,11 +1773,20 @@ ok "api, sweep timer, proxy, backup"
 # ----------------------------------------------------------------------------
 log "Deploying the website"
 # ----------------------------------------------------------------------------
+# privacy.html §5a and llms.txt carry two fenced versions of the CDN
+# disclosure, and only one of them is true of this box. Copying both — or
+# the Cloudflare one to a box Cloudflare is not in front of, which is what
+# this step used to do — puts a false statement in a binding document.
+CDN_VARIANT=direct
+[[ $BEHIND_CLOUDFLARE -eq 1 ]] && CDN_VARIANT=behind
 if [[ $DRY_RUN -eq 0 ]]; then
     cp -r "$REPO_DIR/web/." "$WEBROOT/"
+    python3 "$REPO_DIR/scripts/render-cdn-disclosure.py" "$WEBROOT" "$CDN_VARIANT" \
+        || die "could not render the CDN disclosure into $WEBROOT — the privacy
+    policy would describe a deployment this is not. Nothing else was changed."
     chown -R www-data:www-data "$WEBROOT"
 fi
-ok "$WEBROOT"
+ok "$WEBROOT (CDN disclosure: $CDN_VARIANT)"
 
 # ----------------------------------------------------------------------------
 log "Configuring nginx"
@@ -1933,6 +1942,10 @@ render_common_locations() {
     # pages under our origin.
     location = /proxy      { try_files /proxy.html =404; }
     location = /crypto-vpn { try_files /crypto-vpn.html =404; }
+    # Translated landing pages (scripts/gen-i18n.py).
+    location = /es { try_files /es.html =404; }
+    location = /de { try_files /de.html =404; }
+    location = /fr { try_files /fr.html =404; }
 
     # Same branded error pages as production. They existed in the production
     # config and the files themselves did not, so nginx served its own default

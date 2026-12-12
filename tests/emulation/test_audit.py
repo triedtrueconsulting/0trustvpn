@@ -604,6 +604,87 @@ for country in ("Switzerland", "Iceland", "Romania"):
           country in canary_tpl,
           f"three nodes run in {country} and the canary never says so")
 
+print("\n[9] the CDN disclosure is the one true of the deployment")
+# privacy.html §5a and llms.txt said "served through Cloudflare" on every box
+# the installer touched, CDN or not: the installer copied web/ verbatim and
+# --cloudflare changed only nginx. The source now carries both versions,
+# fenced, and render-cdn-disclosure.py keeps one. This runs the renderer for
+# real and then runs the audit gate's own body against what it produced —
+# both directions, plus the unrendered tree, which must fail.
+import shutil, tempfile
+RENDER = os.path.join(H.REPO, "scripts", "render-cdn-disclosure.py")
+WEBSRC = os.path.join(H.REPO, "web")
+AV_SRC = open(SCRIPT).read()
+gate = re.search(r'check cdn-disclosed "[^"]*" -- bash -c "(.*?)\n"\n', AV_SRC, re.S)
+check("the cdn-disclosed gate body can be found", gate is not None)
+
+def deploy(tmp, variant):
+    root = os.path.join(tmp, "www")
+    shutil.copytree(WEBSRC, root)
+    if variant:
+        r = subprocess.run([sys.executable, RENDER, root, variant],
+                           capture_output=True, text=True)
+        check(f"the renderer accepts '{variant}'", r.returncode == 0, r.stderr)
+    return root
+
+def run_gate(root, behind, tmp):
+    realip = os.path.join(tmp, "realip.conf")
+    if behind:
+        open(realip, "w").write("set_real_ip_from 173.245.48.0/20;\n")
+    elif os.path.exists(realip):
+        os.remove(realip)
+    body = gate.group(1).replace('\\"', '"').replace("\\$", "$")
+    body = body.replace("/etc/nginx/conf.d/0trust-realip.conf", realip)
+    body = body.replace("/var/www/0trust/privacy.html /opt/0trust/web/privacy.html",
+                        os.path.join(root, "privacy.html"))
+    return subprocess.run(["bash", "-c", body], capture_output=True, text=True)
+
+if gate:
+    for variant, behind in (("behind", True), ("direct", False)):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = deploy(tmp, variant)
+            priv = open(os.path.join(root, "privacy.html")).read()
+            llms = open(os.path.join(root, "llms.txt")).read()
+            check(f"{variant}: no marker survives in privacy.html or llms.txt",
+                  "CDN:" not in priv and "CDN:" not in llms)
+            check(f"{variant}: privacy.html names Cloudflare only when it is there",
+                  ("Cloudflare" in priv) == behind)
+            check(f"{variant}: llms.txt names Cloudflare only when it is there",
+                  ("Cloudflare" in llms) == behind)
+            r = run_gate(root, behind, tmp)
+            check(f"{variant}: the audit gate passes the matching deployment",
+                  r.returncode == 0, r.stdout + r.stderr)
+            r = run_gate(root, not behind, tmp)
+            check(f"{variant}: and fails the opposite one", r.returncode == 1,
+                  f"rc={r.returncode} {r.stdout}")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = deploy(tmp, None)
+        r = run_gate(root, False, tmp)
+        check("an unrendered tree (both versions) fails the gate",
+              r.returncode == 1 and "unrendered" in r.stdout, r.stdout)
+
+with tempfile.TemporaryDirectory() as tmp:
+    for bad, why in (("<!-- CDN:BEGIN direct -->\nx\n", "unclosed"),
+                     ("<!-- CDN:BEGIN cloud -->\nx\n<!-- CDN:END -->\n", "unknown"),
+                     ("<!-- CDN:END -->\n", "stray END")):
+        d = os.path.join(tmp, why.replace(" ", "_"))
+        os.makedirs(d)
+        open(os.path.join(d, "privacy.html"), "w").write("keep\n" + bad)
+        r = subprocess.run([sys.executable, RENDER, d, "direct"],
+                           capture_output=True, text=True)
+        check(f"the renderer refuses a malformed fence ({why}) and writes nothing",
+              r.returncode == 1 and open(os.path.join(d, "privacy.html")).read()
+              == "keep\n" + bad, r.stderr)
+
+inst = open(os.path.join(H.REPO, "scripts", "install.sh")).read()
+cp_at = inst.find('cp -r "$REPO_DIR/web/." "$WEBROOT/"')
+rd_at = inst.find("render-cdn-disclosure.py", cp_at)
+check("the installer renders the disclosure right after copying the site",
+      cp_at != -1 and rd_at != -1 and rd_at - cp_at < 300)
+check("and picks the variant from --cloudflare",
+      re.search(r'\[\[ \$BEHIND_CLOUDFLARE -eq 1 \]\] && CDN_VARIANT=behind', inst)
+      is not None)
+
 print(f"\n  {len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     print("  failures: " + ", ".join(FAIL))

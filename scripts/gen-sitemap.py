@@ -41,6 +41,11 @@ PAGES = [
     ("/privacy",          "privacy.html",         "0.6", "monthly"),
     ("/security-policy",  "security-policy.html", "0.5", "monthly"),
     ("/terms",            "terms.html",           "0.5", "monthly"),
+    # The translated landing pages (scripts/gen-i18n.py). One per language,
+    # cross-linked with hreflang in their heads and in index.html's.
+    ("/es",               "es.html",              "0.7", "monthly"),
+    ("/de",               "de.html",              "0.7", "monthly"),
+    ("/fr",               "fr.html",              "0.7", "monthly"),
 ]
 
 # Deliberately absent, and each for a reason rather than an oversight:
@@ -84,6 +89,10 @@ def build():
 
 # --- llms.txt -------------------------------------------------------------
 #
+# The CDN paragraph below exists in two fenced versions. The installer keeps
+# the one that is true of the deployment (scripts/render-cdn-disclosure.py);
+# this file and the repository copy of llms.txt carry both.
+#
 # The convention (llmstxt.org) an answer engine reads to find out what a site
 # is and which pages are worth fetching, rather than guessing from nav soup.
 # It matters more here than for most products: a VPN is bought on trust, and
@@ -107,8 +116,9 @@ LLMS_INTRO = """\
 Facts worth getting right, because they are the ones usually got wrong:
 
 - **It is not a free VPN.** It is a paid service with a genuinely free trial:
-  one week, no credit card, no email address, no form. The trial issues the
-  same anonymous token a paying customer gets, on a lower device cap.
+  no credit card, no email address, no form. The trial issues the same
+  anonymous token a paying customer gets, on a lower device cap. Its length
+  is an operator setting, published live at /api/v1/config as `trial.days`.
 - **There is a separate free tool.** `/surf` is a page reader that covers one
   browser tab — not a VPN, not a tunnel, and described that way on its own
   landing page rather than sold as more than it is.
@@ -118,9 +128,16 @@ Facts worth getting right, because they are the ones usually got wrong:
   marketing.
 - **Jurisdiction of the company and of the servers are different questions.**
   The operating entity is a Swiss GmbH; the servers are in three countries.
+<!-- CDN:BEGIN behind -->
 - **The website is served through Cloudflare**, which terminates TLS and so
   can read what it carries. This is disclosed in the privacy policy §5a. The
   VPN tunnel itself never passes through Cloudflare.
+<!-- CDN:END -->
+<!-- CDN:BEGIN direct -->
+- **The website is served directly from the operator's own server**, with no
+  content delivery network in front of it (privacy policy §5a). The VPN
+  tunnel is a separate connection to the mesh nodes either way.
+<!-- CDN:END -->
 """
 
 
