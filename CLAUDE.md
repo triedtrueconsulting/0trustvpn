@@ -849,6 +849,29 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   to affiliate farms, and the bounce would cost more than the traffic is
   worth. The winnable queries are the ones the product genuinely answers.
 
+- **The CDN disclosure is rendered per deployment, not shipped as-is.**
+  privacy.html §5a and llms.txt each carry two fenced versions
+  (`<!-- CDN:BEGIN behind -->` / `<!-- CDN:BEGIN direct -->`), and
+  `scripts/render-cdn-disclosure.py` keeps the one true of the box, run by
+  `install.sh` right after it copies `web/`. Before this the installer copied
+  "this website is served through Cloudflare" onto every server, behind
+  Cloudflare or not — a binding document naming a third party that was not
+  in the path. `cdn-disclosed` now also fails on llms.txt disagreeing and on
+  an unrendered tree, and `test_audit.py` [9] runs the gate's own body
+  against both renders. A new statement that depends on `--cloudflare` goes
+  inside a fence, never outside one.
+
+- **Translations are one landing page per language, generated.** `/es`, `/de`,
+  `/fr` come from `scripts/gen-i18n.py` (one template, a string table per
+  language; prices from `PRICING`, the trial and device numbers as live
+  spans with the API's defaults as fallback). The trial, checkout, renewal
+  and legal pages are English only on purpose — a translated policy or terms
+  is a second binding text and needs the lawyer — and each translated page
+  says so and that the English text binds. Run `gen-i18n.py` then
+  `gen-seo.py`; `test_site.py` [i18n] holds the served pages to the API and
+  requires the hreflang set to be reciprocal. The translations have not had
+  a native-speaker review.
+
 ## Build & validation commands
 
 ```bash

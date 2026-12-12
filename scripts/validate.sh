@@ -297,6 +297,8 @@ check seo-sitemap "sitemap.xml covers the routed pages and is current" -- \
     ./scripts/gen-sitemap.py --check
 check seo-jsonld "structured data matches the pages and the API's prices" -- \
     ./scripts/gen-seo.py --check
+check seo-i18n "the /es /de /fr pages are current with their template and prices" -- \
+    ./scripts/gen-i18n.py --check
 
 # The vendored third-party JS is served from our own domain, into every
 # visitor's browser, and its integrity rested on a script nothing ran:

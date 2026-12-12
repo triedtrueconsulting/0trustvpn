@@ -168,7 +168,7 @@ def product(pricing, trial_days):
     }
 
 
-def webpage(path, name, description, breadcrumb=True):
+def webpage(path, name, description, breadcrumb=True, lang="en", home="Home"):
     node = {
         "@type": "WebPage",
         "@id": f"{SITE}{path}#webpage",
@@ -177,13 +177,13 @@ def webpage(path, name, description, breadcrumb=True):
         "description": description,
         "isPartOf": {"@id": f"{SITE}/#website"},
         "publisher": {"@id": f"{SITE}/#organization"},
-        "inLanguage": "en",
+        "inLanguage": lang,
     }
     if breadcrumb:
         node["breadcrumb"] = {
             "@type": "BreadcrumbList",
             "itemListElement": [
-                {"@type": "ListItem", "position": 1, "name": "Home",
+                {"@type": "ListItem", "position": 1, "name": home,
                  "item": SITE + "/"},
                 {"@type": "ListItem", "position": 2, "name": name},
             ],
@@ -275,6 +275,19 @@ def graphs():
                 "@id": f"{SITE}{path}#faq",
                 "mainEntity": entries,
             })
+
+    # The translated landing pages (scripts/gen-i18n.py). Each is a WebPage
+    # in its own language, about the same product, with its questions as a
+    # FAQPage — an answer engine asked in Spanish should be able to quote a
+    # Spanish answer from us rather than translate an English one itself.
+    for fn, path, lang, home in (("es.html", "/es", "es", "Inicio"),
+                                 ("de.html", "/de", "de", "Startseite"),
+                                 ("fr.html", "/fr", "fr", "Accueil")):
+        t, d = page_meta(fn)
+        node = webpage(path, t, d, lang=lang, home=home)
+        node["about"] = {"@id": f"{SITE}/#product"}
+        out[fn] = [node, {"@type": "FAQPage", "@id": f"{SITE}{path}#faq",
+                          "inLanguage": lang, "mainEntity": faq_entries(fn)}]
 
     # The trial is an offer in its own right, and it is the one an answer
     # engine is most likely to be asked about ("is there a free VPN trial

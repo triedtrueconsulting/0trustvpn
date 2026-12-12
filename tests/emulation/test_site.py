@@ -36,7 +36,8 @@ class Site(http.server.SimpleHTTPRequestHandler):
               "/status": "/status.html",
               "/download": "/download.html", "/help": "/help.html",
               "/privacy": "/privacy.html", "/terms": "/terms.html",
-              "/audit": "/audit.html", "/security-policy": "/security-policy.html"}
+              "/audit": "/audit.html", "/security-policy": "/security-policy.html",
+              "/es": "/es.html", "/de": "/de.html", "/fr": "/fr.html"}
 
     def log_message(self, *a): pass
 
@@ -383,10 +384,24 @@ try:
             noskip.append(os.path.basename(f))
     check("every page offers a working skip-to-content link", not noskip, noskip)
 
-    distinct = {tuple(v) for v in navs.values()}
-    check("the nav goes to the same places on every page", len(distinct) <= 1,
-          "\n          ".join(f"{n}: {v}" for n, v in sorted(navs.items()))
-          if len(distinct) > 1 else "")
+    # Destinations are compared across every page; the labels only within a
+    # language, since /es, /de and /fr translate them. A translated page that
+    # links somewhere the English nav does not is still a failure.
+    def page_lang(name):
+        m = _re.search(r'<html lang="([a-z]+)"', open(os.path.join(WEB, name)).read())
+        return m.group(1) if m else "?"
+    distinct_hrefs = {tuple(h for h, _ in v) for v in navs.values()}
+    by_lang = {}
+    for n, v in navs.items():
+        by_lang.setdefault(page_lang(n), set()).add(tuple(v))
+    check("the nav goes to the same places on every page", len(distinct_hrefs) <= 1,
+          "\n          ".join(f"{n}: {[h for h, _ in v]}" for n, v in sorted(navs.items()))
+          if len(distinct_hrefs) > 1 else "")
+    for lang, variants in sorted(by_lang.items()):
+        check(f"the nav reads the same on every '{lang}' page", len(variants) <= 1,
+              "\n          ".join(f"{n}: {v}" for n, v in sorted(navs.items())
+                                    if page_lang(n) == lang))
+    distinct = {tuple(v) for n, v in navs.items() if page_lang(n) == "en"}
 
     # A nav that links to a page it cannot reach is worse than no nav; [2]
     # already fetches every href, so here just pin the destinations we mean
@@ -504,7 +519,8 @@ try:
         text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
         return re.sub(r"^\s*//.*$", "", text, flags=re.M)
 
-    for page in ("/", "/terms.html", "/privacy.html", "/help.html"):
+    for page in ("/", "/terms.html", "/privacy.html", "/help.html",
+                 "/es.html", "/de.html", "/fr.html"):
         _, raw_body = get(page)
         body = visible(raw_body)
         named = [name for name, code in others.items()
@@ -931,11 +947,75 @@ try:
 
     # The generators are the only thing keeping all of the above in step, so
     # assert they are still able to say "out of date".
-    for script in ("gen-sitemap.py", "gen-seo.py"):
+    for script in ("gen-sitemap.py", "gen-seo.py", "gen-i18n.py"):
         r = _sub.run([os.path.join(H.REPO, "scripts", script), "--check"],
                      capture_output=True, text=True, cwd=H.REPO)
         check(f"{script} --check passes on this checkout", r.returncode == 0,
               r.stderr[-300:])
+
+    print("\n[i18n] the translated pages are the same offer, in another language")
+    # /es, /de and /fr are generated from one template (scripts/gen-i18n.py),
+    # but generated is not the same as right: these read the SERVED pages
+    # back and hold them to what the API sells, the way [4] and [6] hold the
+    # English landing page.
+    TRANSLATED = {"es": "es.html", "de": "de.html", "fr": "fr.html"}
+    alt_sets = {}
+    for fn in ["index.html"] + list(TRANSLATED.values()):
+        alt_sets[fn] = set(re.findall(
+            r'<link rel="alternate" hreflang="([a-z-]+)" href="([^"]+)">', pages[fn]))
+    want_alts = {("en", "https://0trustvpn.com/"), ("es", "https://0trustvpn.com/es"),
+                 ("de", "https://0trustvpn.com/de"), ("fr", "https://0trustvpn.com/fr"),
+                 ("x-default", "https://0trustvpn.com/")}
+    for fn, alts in sorted(alt_sets.items()):
+        # hreflang only counts when it is reciprocal: every page in the set
+        # has to name every other one, and itself.
+        check(f"{fn} declares the full hreflang set", alts == want_alts,
+              sorted(want_alts ^ alts))
+    for lang, fn in sorted(TRANSLATED.items()):
+        body = pages[fn]
+        _, served = get("/" + lang)
+        check(f"/{lang} is routed to {fn}", served == body)
+        check(f"{fn} declares its language", f'<html lang="{lang}">' in body)
+        canon = re.search(r'<link rel="canonical" href="([^"]+)"', body)
+        check(f"{fn} is canonical to itself, not to the English page",
+              canon and canon.group(1) == f"https://0trustvpn.com/{lang}",
+              canon.group(1) if canon else None)
+        cards = {int(m): float(p) for m, p in
+                 re.findall(r'data-months="(\d+)"\s+data-price="([\d.]+)"', body)}
+        check(f"{fn} prices exactly what the API sells",
+              cards == {int(k): float(v) for k, v in api_main.PRICING.items()},
+              f"page {cards} vs API {api_main.PRICING}")
+        check(f"{fn} serves the real trial length as its fallback",
+              f'data-trial="days">{api_main.TRIAL_DAYS_DEFAULT}<' in body)
+        check(f"{fn} serves the real device caps as its fallback",
+              f'data-paid="devs">{api_main.MAX_DEVICES_PER_ACCOUNT}<' in body
+              and f'data-trial="devs">{api_main.TRIAL_MAX_DEVICES_DEFAULT}<' in body)
+        check(f"{fn} renders those numbers live",
+              '<script src="/trial-config.js"></script>' in body)
+        # A number of days written into the prose — anywhere but the span the
+        # script replaces — is the hardcoded trial length the English site
+        # already had to remove once.
+        prose = re.sub(r'<span data-[a-z]+="[a-z]+">\d+</span>', "", body)
+        prose = re.sub(r"(?s)<(script|style).*?</\1>", "", prose)
+        # The 30-day refund window is a contract term and is meant to be
+        # stated; it is the trial's own number that must never be.
+        hard = [m for m in re.findall(
+                    r"\b(\d+)\s*(?:&nbsp;)?(?:días|dias|Tage|jours)\b", prose)
+                if int(m) == api_main.TRIAL_DAYS_DEFAULT]
+        check(f"{fn} writes no trial length into the copy", not hard, hard)
+        # And it must say which pages are not translated, and which text binds.
+        check(f"{fn} says the legal pages are in English and the English binds",
+              'href="/privacy"' in body and 'href="/terms"' in body)
+        faq = next((n for n in graphs.get(fn, []) if n["@type"] == "FAQPage"), None)
+        check(f"{fn} publishes its questions as a FAQPage in {lang}",
+              faq is not None and faq.get("inLanguage") == lang
+              and len(faq["mainEntity"]) == len(re.findall(r'<div class="q">', body)))
+        # ("Download" is also the German word, so it is not in this list.)
+        english = [w for w in ("Free trial", "How it works", "Pricing", "Free proxy")
+                   if f">{w}<" in body]
+        check(f"{fn} nav is translated", not english, english)
+    check("the English home page links to each translation",
+          all(f'href="/{l}" hreflang="{l}"' in pages["index.html"] for l in TRANSLATED))
 
     # ---------------------------------------------------------------------------
     # The refund clause is a promise with an operation behind it.
