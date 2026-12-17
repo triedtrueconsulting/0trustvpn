@@ -872,6 +872,16 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   requires the hreflang set to be reciprocal. The translations have not had
   a native-speaker review.
 
+- **Downloads come from git, signed off the build host.** `release.sh` with
+  `RELEASE_UNSIGNED=1` builds and hashes without the key; the result lives on
+  the `claude/app-builds` branch under `releases/<v>/` (never on the code
+  branches — binaries would bloat every clone forever); `sign-release.sh`
+  signs it on the operator's machine (and turns `0trust-<v>-unsigned.apk`
+  into the linked `0trust-<v>.apk` with their keystore); `publish-releases.sh`
+  copies it into the web root after checking every file against SHA256SUMS.
+  A debug-signed APK is never published: it is debuggable. `test_release.py`
+  [10] runs the whole chain against a scratch origin, tampering included.
+
 ## Build & validation commands
 
 ```bash

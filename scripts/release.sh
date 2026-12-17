@@ -35,6 +35,14 @@
 #                        the APK needs Android Studio, so they cannot be built
 #                        here; copy them in and this script signs them with
 #                        everything else.
+#   RELEASE_UNSIGNED=1   Build and hash everything, but do not sign. For a
+#                        build host that must not hold the release key (it is
+#                        generated on the operator's own machine and never
+#                        copied to a server or a CI box). The output carries
+#                        SHA256SUMS and no SHA256SUMS.asc, build-info.txt says
+#                        so, and verify-release.sh reports it as unverified —
+#                        exit 2, never a pass. Sign later, on the machine that
+#                        holds the key, with scripts/sign-release.sh.
 #   ALLOW_PARTIAL=1      Cut a release without them anyway. Off by default:
 #                        download.html offered a .deb, an AppImage, an MSI and
 #                        an APK that SHA256SUMS never covered, so the page told
@@ -52,7 +60,11 @@ VERSION="${1:-}"
 [[ -n "$VERSION" ]] || die "usage: release.sh <version>  (e.g. 0.1.0)"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] \
     || die "version must be semver: X.Y.Z[-suffix]"
-[[ -n "${RELEASE_SIGNER_KEY:-}" ]] || die "set RELEASE_SIGNER_KEY=<PGP fingerprint>"
+UNSIGNED="${RELEASE_UNSIGNED:-0}"
+if [[ "$UNSIGNED" != 1 ]]; then
+    [[ -n "${RELEASE_SIGNER_KEY:-}" ]] \
+        || die "set RELEASE_SIGNER_KEY=<PGP fingerprint>, or RELEASE_UNSIGNED=1 to sign elsewhere"
+fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLIENT_DIR="$REPO_DIR/client"
@@ -64,8 +76,12 @@ STAGING_DIR="${STAGING_DIR:-$REPO_DIR/staging}"
 # ----------------------------------------------------------------------------
 log "Verifying signing key is available"
 # ----------------------------------------------------------------------------
-gpg --list-secret-keys "$RELEASE_SIGNER_KEY" >/dev/null \
-    || die "PGP key $RELEASE_SIGNER_KEY not in keyring"
+if [[ "$UNSIGNED" == 1 ]]; then
+    log "  RELEASE_UNSIGNED=1 — this build will NOT be signed here"
+else
+    gpg --list-secret-keys "$RELEASE_SIGNER_KEY" >/dev/null \
+        || die "PGP key $RELEASE_SIGNER_KEY not in keyring"
+fi
 
 # ----------------------------------------------------------------------------
 log "Pre-flight: working tree clean?"
@@ -187,22 +203,24 @@ artifact_count=$(grep -c . SHA256SUMS || echo 0)
 ok "$artifact_count artifacts hashed"
 
 # ----------------------------------------------------------------------------
-log "Signing SHA256SUMS with $RELEASE_SIGNER_KEY"
+log "Signing SHA256SUMS"
 # ----------------------------------------------------------------------------
 rm -f SHA256SUMS.asc
-gpg --local-user "$RELEASE_SIGNER_KEY" \
-    --output SHA256SUMS.asc \
-    --detach-sign --armor \
-    SHA256SUMS
-
-# Verify our own signature before we declare success
-gpg --verify SHA256SUMS.asc SHA256SUMS
-ok "signature verified"
-
-# ----------------------------------------------------------------------------
-log "Exporting public key for distribution"
-# ----------------------------------------------------------------------------
-gpg --armor --export "$RELEASE_SIGNER_KEY" > pubkey.asc
+if [[ "$UNSIGNED" == 1 ]]; then
+    rm -f pubkey.asc
+    SIGNED_BY="NOT SIGNED — run scripts/sign-release.sh $VERSION on the machine that holds the release key"
+    log "  skipped: RELEASE_UNSIGNED=1"
+else
+    gpg --local-user "$RELEASE_SIGNER_KEY" \
+        --output SHA256SUMS.asc \
+        --detach-sign --armor \
+        SHA256SUMS
+    # Verify our own signature before we declare success
+    gpg --verify SHA256SUMS.asc SHA256SUMS
+    ok "signature verified"
+    gpg --armor --export "$RELEASE_SIGNER_KEY" > pubkey.asc
+    SIGNED_BY="$RELEASE_SIGNER_KEY"
+fi
 
 # ----------------------------------------------------------------------------
 log "Recording build provenance"
@@ -215,7 +233,7 @@ Source rev:   $GIT_REV
 Go version:   $GO_VERSION
 Build host:   $(uname -srm)
 Built at:     $(date -u +"%Y-%m-%dT%H:%M:%SZ")
-Signed by:    $RELEASE_SIGNER_KEY
+Signed by:    $SIGNED_BY
 
 Build flags:  -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$VERSION"
 

@@ -485,6 +485,26 @@ RELEASE_SIGNER_KEY=<release-fpr> ./scripts/release.sh 0.1.0
       ```bash
       rsync -av releases/0.1.0/ root@0trustvpn.com:/var/www/0trust/releases/0.1.0/
       ```
+      Or, the route that needs no rsync and keeps the key off every build
+      host: the builds live in git on their own branch, `claude/app-builds`,
+      under `releases/<version>/` (kept off the code history on purpose).
+      A build host cuts `RELEASE_UNSIGNED=1 ALLOW_PARTIAL=1
+      ./scripts/release.sh 0.1.0` and commits the result there; then
+      ```bash
+      # on YOUR machine, which holds the release key (and the APK keystore)
+      git fetch origin claude/app-builds
+      ./scripts/sign-release.sh 0.1.0 --key <release-fpr> \
+          --apk-keystore ~/0trust-release.jks --apk-alias 0trust --push
+      # on the control plane
+      sudo ./scripts/publish-releases.sh
+      ```
+      `publish-releases.sh` refuses any file that does not match
+      SHA256SUMS, swaps the release in whole, and lists every download
+      link that still has no file behind it. The APK arrives from the build
+      host as `0trust-<v>-unsigned.apk` and only becomes the linked
+      `0trust-<v>.apk` once signed with your keystore: a debug-signed build
+      is debuggable, so `adb run-as` can read the stored device key, and it
+      must never be the public download.
 - [ ] Update the download page with the correct fingerprint (replace `DEADBEEF...`)
 - [ ] Test the public download flow end-to-end from a separate machine
 

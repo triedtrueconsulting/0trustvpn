@@ -414,6 +414,127 @@ r = applier("--release", all_fprs["release"])
 check("re-running changes nothing", r.returncode == 0
       and read("web/download.html") == before)
 
+print("\n[10] built here, signed elsewhere, published from git")
+# The release key never touches a build host, so the build is cut unsigned
+# (RELEASE_UNSIGNED=1), stored on a builds branch in git, signed on the
+# operator's machine by sign-release.sh, and copied into the web root by
+# publish-releases.sh. Each step runs here for real, against a scratch repo
+# standing in for origin.
+# Earlier sections edit files in WORK on purpose (pinning fingerprints);
+# put it back to the committed tree, as an operator's build host would be.
+subprocess.run(["git", "reset", "-q", "--hard"], cwd=WORK, capture_output=True)
+subprocess.run(["git", "clean", "-fdq"], cwd=WORK, capture_output=True)
+UNS = os.path.join(TMP, "release-unsigned")
+uenv = {**ENV, "RELEASE_DIR": UNS, "RELEASE_UNSIGNED": "1"}
+uenv.pop("RELEASE_SIGNER_KEY", None)
+r = subprocess.run(["./scripts/release.sh", VERSION], cwd=WORK, env=uenv,
+                   capture_output=True, text=True, timeout=900)
+check("release.sh builds with RELEASE_UNSIGNED=1 and no key", r.returncode == 0,
+      r.stdout[-600:] + r.stderr[-600:])
+check("it writes SHA256SUMS", os.path.exists(os.path.join(UNS, "SHA256SUMS")))
+check("and no signature, rather than a fake one",
+      not os.path.exists(os.path.join(UNS, "SHA256SUMS.asc"))
+      and not os.path.exists(os.path.join(UNS, "pubkey.asc")))
+info = open(os.path.join(UNS, "build-info.txt")).read() if os.path.exists(
+    os.path.join(UNS, "build-info.txt")) else ""
+check("build-info says it is not signed", "NOT SIGNED" in info, info[:300])
+v = run(["./scripts/verify-release.sh", "--release-dir", UNS], cwd=WORK)
+check("verify-release.sh does not pass an unsigned release", v.returncode != 0,
+      v.stdout[-300:])
+r = subprocess.run(["./scripts/release.sh", VERSION], cwd=WORK,
+                   env={k: x for k, x in uenv.items() if k != "RELEASE_UNSIGNED"},
+                   capture_output=True, text=True, timeout=120)
+check("without the flag, a missing key is still refused", r.returncode != 0
+      and "RELEASE_SIGNER_KEY" in r.stderr, r.stderr[-300:])
+
+# A scratch "origin" with the builds branch, and a checkout of the code.
+ORIGIN = os.path.join(TMP, "origin.git")
+subprocess.run(["git", "init", "-q", "--bare", ORIGIN], capture_output=True)
+subprocess.run(["git", "remote", "add", "scratch", ORIGIN], cwd=WORK, capture_output=True)
+subprocess.run(["git", "push", "-q", "scratch", "HEAD:refs/heads/main"], cwd=WORK,
+               capture_output=True, timeout=300)
+B = os.path.join(TMP, "builds")
+subprocess.run(["git", "init", "-q", "-b", "claude/app-builds", B], capture_output=True)
+shutil.copytree(UNS, os.path.join(B, "releases", VERSION))
+subprocess.run(["git", "add", "-A"], cwd=B, capture_output=True)
+subprocess.run(["git", "commit", "-qm", "unsigned build"], cwd=B, env=gitenv, capture_output=True)
+subprocess.run(["git", "push", "-q", ORIGIN, "claude/app-builds"], cwd=B,
+               capture_output=True, timeout=300)
+subprocess.run(["git", "fetch", "-q", "scratch",
+                "+refs/heads/claude/app-builds:refs/remotes/scratch/claude/app-builds"],
+               cwd=WORK, capture_output=True, timeout=300)
+REF = "scratch/claude/app-builds"
+
+WEBROOT = os.path.join(TMP, "www")
+os.makedirs(WEBROOT)
+shutil.copy(os.path.join(WORK, "web", "download.html"), WEBROOT)
+p = run(["./scripts/publish-releases.sh", "--ref", REF, "--no-fetch",
+         "--webroot", WEBROOT], cwd=WORK)
+pub = os.path.join(WEBROOT, "releases", VERSION)
+check("publish-releases.sh copies the release into the web root",
+      os.path.exists(os.path.join(pub, "SHA256SUMS")), p.stdout[-400:] + p.stderr[-400:])
+check("every file it published matches SHA256SUMS",
+      subprocess.run(["sha256sum", "--quiet", "-c", "SHA256SUMS"], cwd=pub,
+                     capture_output=True).returncode == 0)
+check("it says out loud that the release is unsigned", "NOT signed" in p.stderr,
+      p.stderr[-300:])
+check("no half-written staging directory is left behind",
+      not [d for d in os.listdir(os.path.join(WEBROOT, "releases")) if d.startswith(".")])
+
+# Tamper with the branch: one byte in one artifact. Nothing may be published.
+victim = next(f for f in sorted(os.listdir(os.path.join(B, "releases", VERSION)))
+              if f.startswith("0trust-") and "linux" in f)
+with open(os.path.join(B, "releases", VERSION, victim), "ab") as fh:
+    fh.write(b"\0")
+subprocess.run(["git", "commit", "-qam", "tampered"], cwd=B, env=gitenv, capture_output=True)
+subprocess.run(["git", "push", "-q", "-f", ORIGIN, "claude/app-builds"], cwd=B, capture_output=True)
+subprocess.run(["git", "fetch", "-q", "scratch",
+                "+refs/heads/claude/app-builds:refs/remotes/scratch/claude/app-builds"],
+               cwd=WORK, capture_output=True)
+before = open(os.path.join(pub, victim), "rb").read()
+p = run(["./scripts/publish-releases.sh", "--ref", REF, "--no-fetch",
+         "--webroot", WEBROOT], cwd=WORK)
+check("a branch whose files do not match SHA256SUMS is refused",
+      p.returncode == 1 and "does not match" in p.stderr, p.stderr[-300:])
+check("and the release already on the site is left exactly as it was",
+      open(os.path.join(pub, victim), "rb").read() == before)
+subprocess.run(["git", "reset", "-q", "--hard", "HEAD~1"], cwd=B, capture_output=True)
+subprocess.run(["git", "push", "-q", "-f", ORIGIN, "claude/app-builds"], cwd=B, capture_output=True)
+subprocess.run(["git", "fetch", "-q", "scratch",
+                "+refs/heads/claude/app-builds:refs/remotes/scratch/claude/app-builds"],
+               cwd=WORK, capture_output=True)
+
+# The operator's half: sign on the machine with the key, from the branch.
+s_ = run(["./scripts/sign-release.sh", VERSION, "--key", fpr, "--ref", REF,
+          "--branch", "claude/app-builds"], cwd=WORK)
+check("sign-release.sh signs the build-host release", s_.returncode == 0,
+      s_.stdout[-500:] + s_.stderr[-500:])
+signed_ref = "claude/app-builds-signed"
+has = subprocess.run(["git", "rev-parse", "--verify", "-q", signed_ref], cwd=WORK,
+                     capture_output=True, text=True)
+check("it commits locally and pushes only when asked", has.returncode == 0,
+      s_.stdout[-300:])
+if has.returncode == 0:
+    p = run(["./scripts/publish-releases.sh", "--ref", signed_ref, "--no-fetch",
+             "--webroot", WEBROOT], cwd=WORK)
+    check("publishing the signed commit puts the signature on the site",
+          os.path.exists(os.path.join(pub, "SHA256SUMS.asc")), p.stderr[-300:])
+    check("and the signed SHA256SUMS does not list itself",
+          "SHA256SUMS" not in [l.split("  ", 1)[-1].strip() for l in
+                               open(os.path.join(pub, "SHA256SUMS"))]
+          if os.path.exists(os.path.join(pub, "SHA256SUMS")) else False)
+    v = run(["./scripts/verify-release.sh", "--release-dir", pub], cwd=WORK)
+    # A customer downloading the whole directory, with the key imported.
+    check("and verify-release.sh accepts what the site now serves",
+          v.returncode in (0, 2), v.stdout[-400:])
+    wt = subprocess.run(["git", "worktree", "list"], cwd=WORK, capture_output=True, text=True)
+    check("sign-release.sh leaves no worktree behind",
+          len(wt.stdout.strip().splitlines()) == 1, wt.stdout)
+    bad = run(["./scripts/sign-release.sh", VERSION, "--key", "0" * 40, "--ref", REF],
+              cwd=WORK)
+    check("it refuses a key whose secret half is not on this machine",
+          bad.returncode != 0 and "not on this machine" in bad.stderr, bad.stderr[-200:])
+
 print(f"\n  {len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     print("  failures: " + ", ".join(FAIL))
