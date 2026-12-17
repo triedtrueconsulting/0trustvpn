@@ -438,6 +438,15 @@ check("and no signature, rather than a fake one",
 info = open(os.path.join(UNS, "build-info.txt")).read() if os.path.exists(
     os.path.join(UNS, "build-info.txt")) else ""
 check("build-info says it is not signed", "NOT SIGNED" in info, info[:300])
+# Provenance: the Go version recorded is the one the binaries were built with,
+# read back out of a binary rather than trusted.
+_bin = os.path.join(UNS, f"0trust-{VERSION}-linux-amd64")
+_built = subprocess.run(["go", "version", _bin], capture_output=True, text=True,
+                        cwd=os.path.join(WORK, "client")).stdout.split()[-1:] or ["?"]
+_said = re.search(r"Go version:\s+(\S+)", info)
+check("build-info records the Go that actually built the binaries",
+      _said is not None and _said.group(1) == _built[0],
+      f"build-info {_said.group(1) if _said else None} vs binary {_built[0]}")
 v = run(["./scripts/verify-release.sh", "--release-dir", UNS], cwd=WORK)
 check("verify-release.sh does not pass an unsigned release", v.returncode != 0,
       v.stdout[-300:])

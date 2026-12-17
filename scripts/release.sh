@@ -102,7 +102,12 @@ fi
 log "Pre-flight: Go toolchain"
 # ----------------------------------------------------------------------------
 command -v go >/dev/null || die "go not in PATH"
-GO_VERSION=$(go version | awk '{print $3}')
+# Asked from INSIDE the module: client/go.mod pins the build toolchain, and
+# `go version` from anywhere else reports whatever Go is on PATH — which put
+# go1.24.7 in build-info.txt over binaries built with go1.27.5, so the
+# reproduce-this-release instructions named a compiler that produces
+# different bytes.
+GO_VERSION=$(cd "$CLIENT_DIR" && go version | awk '{print $3}')
 log "  $GO_VERSION"
 
 # ----------------------------------------------------------------------------
