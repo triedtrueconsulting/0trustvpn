@@ -121,7 +121,9 @@ try {
     foreach ($a in $Arch) {
         $ga = $goArch[$a]
         $env:GOOS = "windows"; $env:GOARCH = $ga
-        go build -trimpath -ldflags "-s -w" -o "dist\0trust-windows-$ga.exe" .\cmd\0trust
+        # Same flags as client/Makefile. Any difference changes the bytes, and
+        # the .exe in the MSI stops matching the raw .exe in SHA256SUMS.
+        go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$Version" -o "dist\0trust-windows-$ga.exe" .\cmd\0trust
         if ($LASTEXITCODE -ne 0) { throw "go build failed for $ga" }
         Write-Host "    dist\0trust-windows-$ga.exe"
     }
