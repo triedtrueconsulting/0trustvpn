@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Build .deb packages for 0trust client (amd64 + arm64)
+# Build .deb packages for 0trust client (amd64 + arm64 + armhf)
 # ============================================================================
-# Output: 0trust_<version>_amd64.deb  + 0trust_<version>_arm64.deb
+# Output: 0trust_<version>_{amd64,arm64,armhf}.deb
 #
 # Run from anywhere; reads $VERSION (default 0.1.0) and the prebuilt binaries
 # in client/dist/ (run `make linux` in client/ first to produce them).
@@ -27,8 +27,9 @@ command -v dpkg-deb >/dev/null || die "dpkg-deb not found (apt-get install dpkg-
 mkdir -p "$OUT_DIR"
 
 build_arch() {
-    local deb_arch="$1"    # amd64 / arm64
-    local go_arch="$2"     # amd64 / arm64
+    local deb_arch="$1"    # amd64 / arm64 / armhf
+    local go_arch="$2"     # amd64 / arm64 / armv6
+    local extra_deps="${3:-}"
     local src_bin="$BIN_DIR/0trust-linux-$go_arch"
     [[ -f "$src_bin" ]] || die "$src_bin missing — build the Go client first"
 
@@ -55,7 +56,7 @@ Architecture: $deb_arch
 Maintainer: 0trust <0trustvpn@proton.me>
 Section: net
 Priority: optional
-Depends: wireguard-tools, libc6
+Depends: wireguard-tools, libc6$extra_deps
 Recommends: wireguard
 Homepage: https://0trustvpn.com/
 Description: Privacy-first mesh VPN client
@@ -91,6 +92,11 @@ EOF
 
 build_arch amd64 amd64
 build_arch arm64 arm64
+# 32-bit Raspberry Pi OS. The config we write carries a DNS line, and wg-quick
+# hands that to resolvconf(8) — when the command is missing it aborts and takes
+# the tunnel down again. Raspberry Pi OS does not install one, so this package
+# has to ask for it.
+build_arch armhf armv6 ", openresolv | resolvconf | systemd-resolved"
 
 cat <<EOF
 

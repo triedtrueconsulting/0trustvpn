@@ -60,7 +60,8 @@ mobile/ios/                       SwiftUI app + WireGuardKit packet-tunnel
                                   the names Theme.swift asks for in step.
 installer/windows/                WiX v4 MSI (0trust.wxs), build.ps1,
                                   resources/make-icon.py -> the committed .ico
-installer/linux/deb/              build.sh → .deb (amd64+arm64), TESTED working
+installer/linux/deb/              build.sh → .deb (amd64+arm64+armhf), TESTED working
+installer/linux/nfpm/             build.sh → .rpm (x86_64+aarch64) + Arch package
 installer/linux/appimage/         build.sh → AppImage (auto-fetches appimagetool)
 btcpay/                           BTCPay Server deploy + integration (lite path)
 canary/                           Warrant canary (PGP-signed weekly statements)
