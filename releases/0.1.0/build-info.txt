@@ -20,3 +20,13 @@ two independent builds produce byte-identical binaries. To verify:
 
 If the diff is empty, the release reproduces. If not, file an issue
 with both your SHA256SUMS and the source tree state.
+
+Added after the first build
+---------------------------
+The 32-bit ARM binary and .deb, the .rpms and the Arch package were packaged
+from rev 3c4d29f, whose client source is the same as the rev above. To
+reproduce them:
+
+  git checkout 3c4d29f
+  make -C client all linux
+  ./installer/linux/deb/build.sh && ./installer/linux/nfpm/build.sh
