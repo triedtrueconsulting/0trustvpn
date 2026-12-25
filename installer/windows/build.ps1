@@ -5,13 +5,13 @@
 .DESCRIPTION
     Cross-compiles the Go client, then builds one MSI per architecture. Signing
     is opt-in: pass -SignWith with the certificate subject name. Without it you
-    get unsigned MSIs, which are fine for testing and NOT fine for release —
+    get unsigned MSIs, which are fine for testing and NOT fine for release  - 
     SmartScreen will block them and the publisher field will read "Unknown".
 
     The README used to carry this script as a code block with "drop that in
     installer/windows/build.ps1". Instructions to create a file are not the
     same as the file, and the version in the prose drifted from the wix command
-    above it — it was missing the extension flags the build needs.
+    above it - it was missing the extension flags the build needs.
 
 .EXAMPLE
     .\build.ps1 -Version 0.1.0
@@ -21,6 +21,10 @@ param(
     [Parameter(Mandatory = $true)][string]$Version,
     [ValidateSet("x64", "arm64")][string[]]$Arch = @("x64"),
     [string]$SignWith = "",
+    # Acknowledge that shipping unsigned is the intent, not an oversight.
+    # Without it an unsigned build still ends in a red warning, because for
+    # most people reaching that line it IS an oversight.
+    [switch]$UnsignedOnPurpose,
     [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
 
@@ -43,10 +47,67 @@ if ($SignWith) {
 }
 
 # Both extensions are needed by 0trust.wxs (ui:WixUI, util:PermissionEx).
-# Adding one that is already present is a no-op, so just make sure.
+#
+# Pinned to the toolset's own version. Unversioned, `wix extension add`
+# resolves the newest published build, which on a WiX 7 CLI can leave the
+# extension unusable - the add appears to work and `wix build` then fails
+# with WIX0144 "could not be found", thirty seconds later and pointing at
+# the wrong thing.
+#
+# And the result is CHECKED. These two lines ended in `| Out-Null`, which
+# discards stdout and does nothing about the exit code, so a failed add was
+# silent and the build died further on with a message that described a
+# missing extension rather than a failed install of one.
 Write-Host "[+] WiX extensions" -ForegroundColor Yellow
-wix extension add -g WixToolset.UI.wixext   | Out-Null
-wix extension add -g WixToolset.Util.wixext | Out-Null
+$wixVersion = ((wix --version) -split '\+')[0].Trim()
+
+# 0trust.wxs targets WiX v4, and v4/v5 are MIT with no strings. Starting at
+# v6 the toolset carries the Open Source Maintenance Fee: revenue-generating
+# use requires paying it, and v7 refuses to run at all until the EULA is
+# accepted (WIX7015). That is a commercial decision about THIS product's
+# revenue, not something a build script may take on the operator's behalf  - 
+# so it stops and explains rather than quietly running `wix eula accept`.
+$wixMajor = [int]($wixVersion -split '\.')[0]
+if ($wixMajor -ge 6) {
+    Write-Host ""
+    Write-Host "  WiX $wixVersion carries the Open Source Maintenance Fee." -ForegroundColor Yellow
+    Write-Host "  0trust is a commercial product, so that is a licensing" -ForegroundColor Yellow
+    Write-Host "  question, not a build flag. Two honest ways forward:" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "    1. Use the version 0trust.wxs was written for, which is" -ForegroundColor Yellow
+    Write-Host "       outside the fee entirely:" -ForegroundColor Yellow
+    Write-Host "         dotnet tool uninstall -g wix" -ForegroundColor Gray
+    Write-Host "         dotnet tool install -g wix --version 5.*" -ForegroundColor Gray
+    Write-Host ""
+    Write-Host "    2. Pay the fee, then accept it on this machine:" -ForegroundColor Yellow
+    Write-Host "         wix eula accept wix$wixMajor" -ForegroundColor Gray
+    Write-Host "       https://docs.firegiant.com/wix/osmf/" -ForegroundColor Gray
+    Write-Host ""
+    throw "refusing to build against WiX $wixVersion without that decision being made"
+}
+foreach ($ext in @("WixToolset.UI.wixext", "WixToolset.Util.wixext")) {
+    wix extension add -g "$ext/$wixVersion" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        # An older toolset may not publish a matching build; try unversioned
+        # before giving up, but say which one actually landed.
+        Write-Host "    $ext/$wixVersion unavailable - trying unversioned" `
+                   -ForegroundColor Yellow
+        wix extension add -g $ext 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "could not add $ext. Try manually: wix extension add -g $ext/$wixVersion"
+        }
+    }
+}
+# Prove they are there, rather than assuming the add did what it said.
+$installed = (wix extension list -g 2>&1 | Out-String)
+foreach ($ext in @("WixToolset.UI.wixext", "WixToolset.Util.wixext")) {
+    if ($installed -notmatch [regex]::Escape($ext)) {
+        throw ("$ext is still not installed after adding it. " +
+               "'wix extension list -g' does not show it, and 0trust.wxs " +
+               "cannot build without it.")
+    }
+    Write-Host "    $ext" -ForegroundColor DarkGray
+}
 
 if (-not (Test-Path "resources\0trust.ico")) {
     Write-Host "[+] Generating the icon" -ForegroundColor Yellow
@@ -110,6 +171,32 @@ foreach ($f in $built) {
 }
 if (-not $SignWith) {
     Write-Host ""
-    Write-Host "UNSIGNED. Do not ship these. Re-run with -SignWith '<cert subject>'." `
-               -ForegroundColor Red
+    if ($UnsignedOnPurpose) {
+        # A deliberate choice, so say what it costs rather than calling it a
+        # mistake. The consequence is real and lands on the customer, not on
+        # whoever built this.
+        Write-Host "UNSIGNED, deliberately." -ForegroundColor Yellow
+        Write-Host "  Customers will see SmartScreen block the download, and" `
+                   -ForegroundColor Yellow
+        Write-Host "  'Windows protected your PC / Unknown publisher' on first run." `
+                   -ForegroundColor Yellow
+        Write-Host "  web/download.html explains that to them and points at the" `
+                   -ForegroundColor Yellow
+        Write-Host "  PGP-signed checksums instead. Keep those two in step: if this" `
+                   -ForegroundColor Yellow
+        Write-Host "  ever IS signed, that page must stop apologising for it." `
+                   -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "  Still sign SHA256SUMS with the release PGP key  - " -ForegroundColor Yellow
+        Write-Host "  scripts/release.sh does it, and it is the only integrity" `
+                   -ForegroundColor Yellow
+        Write-Host "  check a customer has left." -ForegroundColor Yellow
+    } else {
+        Write-Host "UNSIGNED. Do not ship these unless that is a decision you have" `
+                   -ForegroundColor Red
+        Write-Host "made on purpose - re-run with -SignWith '<cert subject>', or" `
+                   -ForegroundColor Red
+        Write-Host "with -UnsignedOnPurpose if you know what it costs the customer." `
+                   -ForegroundColor Red
+    }
 }

@@ -40,6 +40,7 @@ Run:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -49,13 +50,14 @@ import secrets
 import sqlite3
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Header, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 
 import ops_alerts
@@ -73,14 +75,44 @@ MAX_DEVICES_PER_ACCOUNT = int(os.environ.get("ZTV_MAX_DEVICES", "8"))
 # --- Free trial -------------------------------------------------------------
 # One week, no payment, no identity. Trials are the whole top of the funnel:
 # the web proxy hands visitors a grant, they redeem it for a working tunnel.
-TRIAL_ENABLED = os.environ.get("ZTV_TRIAL_ENABLED", "1") == "1"
-TRIAL_DAYS = int(os.environ.get("ZTV_TRIAL_DAYS", "7"))
-TRIAL_MAX_DEVICES = int(os.environ.get("ZTV_TRIAL_MAX_DEVICES", "2"))
+# The DEFAULTS. Not the values in use — read those with the accessors below.
+#
+# These were the values in use, bound here at import, and that made every one
+# of them inert: the module is imported before the lifespan calls
+# settings.apply_to_environ(), so a number set in the dashboard was never
+# picked up. Not on the next request, and not after a restart either. The
+# form saved, the audit log recorded it, and nothing behaved differently.
+#
+# Reading os.environ at call time would fix the restart case and break a
+# different way: the service runs two uvicorn workers, a settings write
+# reaches one of them, and half the customers would then see one trial length
+# and half the other. The database is the only copy both workers share, so
+# that is what the accessors read.
+TRIAL_ENABLED_DEFAULT = os.environ.get("ZTV_TRIAL_ENABLED", "1") == "1"
+TRIAL_DAYS_DEFAULT = int(os.environ.get("ZTV_TRIAL_DAYS", "7"))
+TRIAL_MAX_DEVICES_DEFAULT = int(os.environ.get("ZTV_TRIAL_MAX_DEVICES", "2"))
 # Trials cost us bandwidth and there is no identity to rate-limit against, so
 # redemption costs CPU instead: a hashcash-style stamp the browser grinds.
 # 20 bits is about a second of JS on a phone and makes bulk minting expensive
 # without touching a captcha or an email address.
-TRIAL_POW_BITS = int(os.environ.get("ZTV_TRIAL_POW_BITS", "20"))
+TRIAL_POW_BITS_DEFAULT = int(os.environ.get("ZTV_TRIAL_POW_BITS", "20"))
+
+
+def trial_enabled(conn) -> bool:
+    return settings.get_bool(conn, "ZTV_TRIAL_ENABLED", TRIAL_ENABLED_DEFAULT)
+
+
+def trial_days(conn) -> int:
+    return settings.get_int(conn, "ZTV_TRIAL_DAYS", TRIAL_DAYS_DEFAULT)
+
+
+def trial_max_devices(conn) -> int:
+    return settings.get_int(conn, "ZTV_TRIAL_MAX_DEVICES",
+                            TRIAL_MAX_DEVICES_DEFAULT)
+
+
+def trial_pow_bits(conn) -> int:
+    return settings.get_int(conn, "ZTV_TRIAL_POW_BITS", TRIAL_POW_BITS_DEFAULT)
 TRIAL_CHALLENGE_TTL = int(os.environ.get("ZTV_TRIAL_CHALLENGE_TTL", "900"))
 # Signs trial challenges so we can verify one we issued without storing it.
 TRIAL_SECRET = os.environ.get("ZTV_TRIAL_SECRET", "")
@@ -88,6 +120,25 @@ TRIAL_SECRET = os.environ.get("ZTV_TRIAL_SECRET", "")
 # Crockford-ish base32 alphabet: drops 0/O/1/I/L for unambiguous reading
 TOKEN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 TOKEN_LENGTH = 16  # ~80 bits entropy
+
+# --- Obfuscated transport ---------------------------------------------------
+# The MTU a client must use on its WireGuard interface when it routes through
+# a node's obfuscation relay, and the plain one otherwise.
+#
+# Published rather than hardcoded in each client, for the reason bug class #11
+# exists: a value that differs per deployment and is printed from a constant
+# is wrong on every deployment but ours. Getting it wrong here is worse than
+# a wrong number on a screen — a handshake is 148 bytes and fits either way,
+# so the tunnel comes up, reports healthy, and then silently drops full-size
+# packets. That reaches the customer as "some sites hang", which is
+# unattributable.
+#
+# 1420 is wg-quick's own default for a 1500-byte v4 path. The relay adds a
+# 32-byte salt, a 7-byte destination header and a 16-byte AEAD tag: 55 bytes,
+# the Overhead constant in client/internal/obfs. 1420 - 55 = 1365, rounded
+# down to 1360 for a little slack on a path that is not quite 1500.
+WG_MTU = int(os.environ.get("ZTV_WG_MTU", "1420"))
+WG_MTU_OBFUSCATED = int(os.environ.get("ZTV_WG_MTU_OBFS", "1360"))
 
 PRICING = {
     1: 5.00,    # 1 month
@@ -406,6 +457,18 @@ MIGRATIONS = [
     ("provision_tokens", "used_count", "INTEGER NOT NULL DEFAULT 0"),
     ("provision_tokens", "bind_ip", "TEXT"),
     ("provision_tokens", "revoked_at", "INTEGER"),
+    # Obfuscated transport. A node that has not been told about it keeps
+    # obfs_port = 0, which is how every existing row reads and how the
+    # register response decides there is nothing to advertise — so a mesh
+    # upgraded one node at a time carries both kinds at once without the
+    # control plane needing to know which is which.
+    ("mesh_nodes", "obfs_port", "INTEGER NOT NULL DEFAULT 0"),
+    ("mesh_nodes", "obfs_key", "TEXT"),
+    # WireGuard's per-peer pre-shared key, mixed into the handshake on top of
+    # the Curve25519 exchange. NULL means this device has none, which is how
+    # every existing row reads and how a client that cannot use one is served
+    # — see _device_psk for why that has to stay possible.
+    ("devices", "psk", "TEXT"),
 ]
 
 
@@ -558,6 +621,46 @@ def create_invoice(account_id: int, months: int, amount_usd: float,
 # SCHEMAS
 # ============================================================================
 
+# A device or node public key is not free text — it becomes a line in a
+# WireGuard config that `wg syncconf` parses AS ROOT on the exit node
+# (build_wg_config in wireguard/0trust-meshd.py), and a node's pubkey is
+# rendered into every client's config as the peer they connect to. The old
+# guard was min_length=44/max_length=44 only, so 44 characters containing a
+# newline and a fragment of a wg directive passed — and one such device broke
+# `wg syncconf` for EVERY customer on the node, because syncconf is atomic and
+# meshd runs it with check=True. Validate the real shape at ingest, where
+# CLAUDE.md says validation belongs: a WireGuard key is a base64-encoded
+# 32-byte X25519 point, i.e. exactly 43 base64 chars plus one '=' of padding.
+# Decoding is the authoritative check; the length/charset guard keeps the
+# error early and cheap.
+def _validate_wg_key(v: str) -> str:
+    v = (v or "").strip()
+    if len(v) != 44 or not v.endswith("=") or "\n" in v or "\r" in v:
+        raise ValueError("not a valid WireGuard public key")
+    try:
+        raw = base64.b64decode(v, validate=True)
+    except Exception:
+        raise ValueError("not a valid WireGuard public key")
+    if len(raw) != 32:
+        raise ValueError("not a valid WireGuard public key")
+    return v
+
+
+def _validate_public_ip(v: str) -> str:
+    # A node's public IP is DNAT'd to inside an nftables rule that `nft -f`
+    # loads as root (build_nft_ruleset). It arrives from a node holding a
+    # provision token, not an arbitrary customer, but an unparseable value
+    # there brings down the exit node's whole NAT table rather than one rule,
+    # so it is checked at ingest too. ipaddress rejects anything that is not a
+    # literal v4/v6 address — no hostnames, no ranges, no nft metacharacters.
+    v = (v or "").strip()
+    try:
+        ipaddress.ip_address(v)
+    except ValueError:
+        raise ValueError("public_ip must be a literal IPv4 or IPv6 address")
+    return v
+
+
 class AccountCreateRequest(BaseModel):
     months: int = Field(..., description="Subscription duration in months")
     # Which coin to be invoiced in. Validated against what this deployment can
@@ -604,11 +707,24 @@ class AccountStatusResponse(BaseModel):
 class WGRegisterRequest(BaseModel):
     pubkey: str = Field(..., min_length=44, max_length=44)
     device_name: str = Field(..., min_length=1, max_length=64)
+
+    _pubkey_ok = field_validator("pubkey")(lambda cls, v: _validate_wg_key(v))
     region: str = Field("zur", description="Preferred entry region")
     exit_region: str | None = Field(
         None,
         description="If set, enables multi-hop: entry and exit are separate nodes",
     )
+    # Whether this client writes PresharedKey into its WireGuard config.
+    #
+    # It has to be asked rather than assumed, because a pre-shared key is
+    # all-or-nothing: WireGuard refuses the handshake outright when one side
+    # has one and the other does not. Configuring a PSK on the node for a
+    # client that ignores it produces a tunnel that never comes up at all —
+    # strictly worse than no PSK — so the node only gets one once the client
+    # has said it will use it. Default false keeps every existing client
+    # working unchanged, the same way obfs_port = 0 keeps an un-upgraded node
+    # serving plain WireGuard.
+    supports_psk: bool = False
 
 
 class WGRegisterResponse(BaseModel):
@@ -627,15 +743,34 @@ class WGRegisterResponse(BaseModel):
     # True when entry and exit turn out to be the same machine — a one-box
     # test deployment. The route is real; the privacy property is not.
     same_host: bool = False
+    # The MTU the client must put on its interface for THIS config. It
+    # differs between the two transports, so it is answered per response
+    # rather than left for a client to work out.
+    mtu: int = WG_MTU
+    # How to reach this peer without looking like WireGuard, when the node
+    # the customer landed on offers it. Absent means the node does not — not
+    # that the feature is off — and the client must then connect directly
+    # rather than failing, because a node without the sidecar is a perfectly
+    # good node.
+    #
+    # Note which node this describes: on multi-hop the client's packets are
+    # addressed to the ENTRY, so this is the entry's relay. Advertising the
+    # exit's would send the customer to a box that is not expecting them.
+    obfuscation: dict | None = None
 
 
 # ============================================================================
 # AUTH DEPENDENCY
 # ============================================================================
 
-def _device_cap(plan: str) -> int:
-    """Trials get fewer slots — enough for a laptop and a phone."""
-    return TRIAL_MAX_DEVICES if plan == "trial" else MAX_DEVICES_PER_ACCOUNT
+def _device_cap(conn, plan: str) -> int:
+    """Trials get fewer slots — enough for a laptop and a phone.
+
+    Takes the connection because the trial cap is a setting an operator can
+    change, and a value cached at import is a value the dashboard cannot
+    move — see the note on TRIAL_*_DEFAULT."""
+    return (trial_max_devices(conn) if plan == "trial"
+            else MAX_DEVICES_PER_ACCOUNT)
 
 
 def require_account(x_account_token: str = Header(...)) -> dict:
@@ -693,17 +828,55 @@ def require_node(x_node_psk: str = Header(...)) -> Optional[str]:
 # FASTAPI APP
 # ============================================================================
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """
+    Startup work, run once per worker before the first request.
+
+    This was @app.on_event("startup"), which FastAPI deprecated and will
+    eventually remove — at which point the decorator becomes a no-op, the
+    database is never initialised, and the first request fails on a missing
+    table. Nothing about that failure would point at a framework upgrade, so
+    it is worth not waiting for.
+
+    The body is synchronous and runs on the event loop, deliberately: it is
+    two SQLite reads and at most one write against a local file, and no
+    request can be served until it finishes anyway.
+    """
+    init_db()
+    # Settings the dashboard owns live in the database and take precedence
+    # over the environment. Push them out before the first request builds a
+    # payment provider, or the API runs on stale credentials until a restart.
+    with db() as conn:
+        settings.apply_to_environ(conn)
+    _bootstrap_admin()
+    yield
+
+
 app = FastAPI(
     title="0trust VPN API",
     version="0.1.0",
     docs_url=None,        # disable Swagger in production
     redoc_url=None,       # disable ReDoc in production
     openapi_url=None,     # don't expose schema
+    lifespan=lifespan,
 )
+
+# The site and the API are same-origin on a normal deployment — nginx serves
+# both from one host — so this list is not what keeps the dashboard working.
+# It was hardcoded to 0trustvpn.com all the same, which meant an operator who
+# ran install.sh --domain vpn.example.com had a control plane naming somebody
+# else's domain as the only origin it would answer cross-origin. Inert today,
+# and precisely the kind of reference-domain literal that looks configured
+# and is not. ZTV_ALLOWED_ORIGINS is written by the installer from --domain.
+_origins = [o.strip() for o in
+            os.environ.get("ZTV_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+ALLOWED_ORIGINS = _origins or ["https://0trustvpn.com",
+                               "https://www.0trustvpn.com"]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://0trustvpn.com", "https://www.0trustvpn.com"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "DELETE", "PATCH"],
     allow_headers=["Content-Type", "X-Account-Token", "X-Admin-CSRF"],
     allow_credentials=True,
@@ -715,17 +888,6 @@ import admin as admin_module          # noqa: E402
 import settings_store as settings     # noqa: E402
 
 app.include_router(admin_module.router)
-
-
-@app.on_event("startup")
-def startup():
-    init_db()
-    # Settings the dashboard owns live in the database and take precedence
-    # over the environment. Push them out before the first request builds a
-    # payment provider, or the API runs on stale credentials until a restart.
-    with db() as conn:
-        settings.apply_to_environ(conn)
-    _bootstrap_admin()
 
 
 def _bootstrap_admin() -> None:
@@ -789,12 +951,19 @@ def public_config() -> dict:
     cannot disagree with the control plane, or with each other.
     """
     prov = payments.provider_name()
+    # From the database, so that what this publishes is what the service will
+    # actually do — and so both uvicorn workers publish the same number after
+    # an operator changes it. Every page renders the offer from here.
+    with db() as conn:
+        t_enabled = trial_enabled(conn)
+        t_days = trial_days(conn)
+        t_devices = trial_max_devices(conn)
     return {
         "trial": {
-            "enabled": TRIAL_ENABLED,
-            "days": TRIAL_DAYS,
-            "label": duration_label(TRIAL_DAYS),
-            "max_devices": TRIAL_MAX_DEVICES,
+            "enabled": t_enabled,
+            "days": t_days,
+            "label": duration_label(t_days),
+            "max_devices": t_devices,
         },
         "max_devices": MAX_DEVICES_PER_ACCOUNT,
         "currencies": list(payments.currencies_for(prov)),
@@ -803,7 +972,39 @@ def public_config() -> dict:
         # depth this deployment chooses.
         "confirmations": payments.confirmations_for(prov),
         "takes_cards": payments.is_card_provider(prov),
+        # The terms on offer and what each costs, straight from PRICING.
+        # Published because a client that renders a price has to get it from
+        # somewhere, and the alternative is the same constant written down in
+        # the CLI, the desktop window and two apps — bug class #11, which has
+        # already shipped three times with the device cap. The landing page
+        # still carries its own copy in data-price attributes for the
+        # no-JavaScript case, and test_site.py ties those to PRICING.
+        "pricing": [{"months": m, "usd": PRICING[m]} for m in sorted(PRICING)],
         "mesh_network": MESH_NETWORK,
+        # Whether ANY live node actually runs the obfuscation relay. Read
+        # from mesh_nodes, not from a setting, so a page cannot advertise a
+        # capability no box has — the claim discipline that keeps a coin off
+        # the checkout when no wallet backs it applies to this exactly as
+        # hard, and more so: someone choosing a VPN for censorship
+        # circumvention is choosing on this line.
+        "obfuscation": _obfuscation_availability(),
+    }
+
+
+def _obfuscation_availability() -> dict:
+    with db() as conn:
+        try:
+            n = conn.execute(
+                """SELECT COUNT(*) AS n FROM mesh_nodes
+                    WHERE active = 1 AND obfs_port > 0
+                      AND obfs_key IS NOT NULL AND obfs_key != ''"""
+            ).fetchone()["n"]
+        except sqlite3.OperationalError:
+            n = 0                        # pre-migration database
+    return {
+        "available": n > 0,
+        "nodes": n,
+        "kind": "shadowsocks" if n else None,
     }
 
 
@@ -946,9 +1147,16 @@ class TrialChallenge(BaseModel):
 
 
 class TrialRedeemRequest(BaseModel):
-    nonce: str
+    # Exact shapes, not just bounds. This is the only unauthenticated endpoint
+    # that takes a body, and both of these were unbounded while the two fields
+    # beside them were capped — so a wrong-length value reached _sign_challenge
+    # and was HMAC'd before anything looked at it. The server issues the nonce
+    # as secrets.token_hex(16) and the signature as a sha256 hexdigest, so
+    # anything of another length is not one of ours and can be refused on
+    # sight, by the framework, before a handler runs.
+    nonce: str = Field(..., pattern=r"^[0-9a-f]{32}$")
     expires_at: int
-    signature: str
+    signature: str = Field(..., pattern=r"^[0-9a-f]{64}$")
     solution: str = Field(..., max_length=64)
     source: str = Field("web", max_length=16)
 
@@ -989,12 +1197,14 @@ def _pow_ok(nonce: str, solution: str, bits: int) -> bool:
 @app.get("/api/v1/trial/challenge", response_model=TrialChallenge)
 def trial_challenge():
     """Hand out a proof-of-work challenge for a free trial."""
-    if not TRIAL_ENABLED:
-        raise HTTPException(404, "Trials are not available")
+    with db() as conn:
+        if not trial_enabled(conn):
+            raise HTTPException(404, "Trials are not available")
+        bits = trial_pow_bits(conn)
     nonce = secrets.token_hex(16)
     expires_at = int(time.time()) + TRIAL_CHALLENGE_TTL
     return TrialChallenge(
-        nonce=nonce, bits=TRIAL_POW_BITS, expires_at=expires_at,
+        nonce=nonce, bits=bits, expires_at=expires_at,
         signature=_sign_challenge(nonce, expires_at),
     )
 
@@ -1005,8 +1215,12 @@ def redeem_trial(req: TrialRedeemRequest):
     Redeem a solved challenge for a trial account. No payment, no email, no
     identity — same anonymous token a paying customer gets, time-limited.
     """
-    if not TRIAL_ENABLED:
-        raise HTTPException(404, "Trials are not available")
+    with db() as conn:
+        if not trial_enabled(conn):
+            raise HTTPException(404, "Trials are not available")
+        pow_bits = trial_pow_bits(conn)
+        days = trial_days(conn)
+        max_devices = trial_max_devices(conn)
 
     now = int(time.time())
     if req.expires_at < now:
@@ -1016,11 +1230,11 @@ def redeem_trial(req: TrialRedeemRequest):
     if not hmac.compare_digest(_sign_challenge(req.nonce, req.expires_at),
                                req.signature):
         raise HTTPException(400, "Challenge signature invalid")
-    if not _pow_ok(req.nonce, req.solution, TRIAL_POW_BITS):
+    if not _pow_ok(req.nonce, req.solution, pow_bits):
         raise HTTPException(400, "Proof of work does not meet the difficulty")
 
     token = generate_token()
-    expires = now + TRIAL_DAYS * 86400
+    expires = now + days * 86400
 
     with db(write=True) as conn:
         # Burning the nonce is what makes one stamp worth one account. The
@@ -1045,7 +1259,7 @@ def redeem_trial(req: TrialRedeemRequest):
                      (cur.lastrowid, req.nonce))
 
     return TrialResponse(token=token, plan="trial", expires_at=expires,
-                         days=TRIAL_DAYS, max_devices=TRIAL_MAX_DEVICES)
+                         days=days, max_devices=max_devices)
 
 
 @app.get("/api/v1/account/status", response_model=AccountStatusResponse)
@@ -1077,7 +1291,7 @@ def account_status(account: dict = Depends(require_account)):
         days_remaining=max(0, -((now - expires) // 86400)) if expires else None,
         device_count=device_count,
         plan=plan,
-        max_devices=_device_cap(plan),
+        max_devices=_device_cap(conn, plan),
         notices=unread,
     )
 
@@ -1316,10 +1530,23 @@ async def payment_webhook(request: Request):
     """
     The provider calls this when invoice state changes. On settlement we
     extend the account's expiry by `months` and mark it active.
+
+    Async only to read the raw body — the signature covers the exact bytes, so
+    it cannot be a parsed model. Everything after that is blocking work and is
+    handed to the threadpool: db(write=True) opens BEGIN IMMEDIATE and waits up
+    to DB_TIMEOUT_SECS for the lock, and running that on the event loop meant a
+    webhook arriving while the sweeper held the write lock stalled every other
+    request on the worker for the whole busy_timeout. Every other route in this
+    file is a plain `def` and already gets the threadpool for free; this one
+    was the exception because of the `await` above.
     """
     body = await request.body()
+    return await run_in_threadpool(_apply_webhook, body, request.headers)
+
+
+def _apply_webhook(body: bytes, headers) -> dict:
     pv = provider()
-    if not pv.verify_webhook(body, request.headers):
+    if not pv.verify_webhook(body, headers):
         raise HTTPException(401, "Invalid webhook signature")
 
     try:
@@ -1557,7 +1784,47 @@ def _allocate_hop_pair(
     }
 
 
-def _multihop_response(mesh_ip: str, pair: dict) -> WGRegisterResponse:
+def _device_psk(conn, device_id: int, supports: bool) -> str | None:
+    """
+    The device's WireGuard pre-shared key, created or cleared to match what
+    the client just said it can do. Returns the key to hand back, or None.
+
+    Why this follows the CLIENT's declaration on every registration, rather
+    than being set once: a PSK is all-or-nothing. WireGuard refuses the
+    handshake when one side has one and the other does not, so the two ends
+    must agree exactly or the customer gets a tunnel that never comes up —
+    which is worse than not having a PSK at all, and harder to diagnose,
+    because `wg-quick up` still succeeds and only the handshake is missing.
+
+    So the stored key exists if and only if the last registration said the
+    client uses one. That makes a downgrade self-healing: someone who
+    reinstalls an older client registers with supports_psk false, the key is
+    cleared here, /wg/peers stops publishing it, and the node drops it from
+    the peer on its next sync. Without the clear, that customer would be left
+    with a node expecting a PSK their client no longer sends.
+
+    Generated here and never derived from anything: 32 bytes from
+    secrets.token_bytes, which is what WireGuard's own `wg genpsk` produces.
+    It is a SECOND secret alongside the keypair, so it is the one thing a
+    recorded handshake cannot yield even if Curve25519 falls — that is the
+    whole point of it.
+    """
+    row = conn.execute("SELECT psk FROM devices WHERE id = ?",
+                       (device_id,)).fetchone()
+    current = row["psk"] if row and "psk" in row.keys() else None
+    if not supports:
+        if current:
+            conn.execute("UPDATE devices SET psk = NULL WHERE id = ?", (device_id,))
+        return None
+    if current:
+        return current
+    psk = base64.b64encode(secrets.token_bytes(32)).decode()
+    conn.execute("UPDATE devices SET psk = ? WHERE id = ?", (psk, device_id))
+    return psk
+
+
+def _multihop_response(mesh_ip: str, pair: dict,
+                       psk: str | None = None) -> WGRegisterResponse:
     entry, exit_, port = pair["entry"], pair["exit"], pair["port"]
     # The exit terminates the tunnel and does the masquerading, so its
     # capability is the one that decides whether v6 works. The entry only
@@ -1578,13 +1845,60 @@ def _multihop_response(mesh_ip: str, pair: dict) -> WGRegisterResponse:
             "endpoint": f"{entry['public_ip']}:{port}",
             "allowed_ips": ["0.0.0.0/0", "::/0"],
             "persistent_keepalive": 25,
+            # The WireGuard session is client <-> EXIT: the entry node only
+            # DNATs the datagrams onward, so the PSK has to match what the
+            # EXIT has configured, even though the endpoint here is the
+            # entry's address.
+            **({"preshared_key": psk} if psk else {}),
         }],
         multihop=True,
         entry_node=entry["id"],
         exit_node=exit_["id"],
         expires_at=pair["expires_at"],
         same_host=same_host,
+        mtu=WG_MTU,
+        # The entry node's relay, on the entry port this device was given —
+        # that is the socket its packets are aimed at.
+        obfuscation=_obfuscation_block(entry, port),
     )
+
+
+def _obfuscation_block(node, peer_port: int) -> dict | None:
+    """
+    What the client needs to route to `node` through its obfuscation relay,
+    or None if that node does not run one.
+
+    `peer_port` is the port on the node that the tunnel actually terminates
+    on — the WireGuard listener for a single hop, the device's allocated
+    entry port for multi-hop. It is passed rather than derived because the
+    relay's allowlist is keyed on exactly that port, and a client packing a
+    destination the relay will not forward to gets a tunnel that never
+    handshakes with nothing anywhere reporting why.
+    """
+    if "obfs_port" not in node.keys():
+        return None                      # a row from before the migration
+    if not node["obfs_port"] or not node["obfs_key"]:
+        return None
+    return {
+        "kind": "shadowsocks",
+        "method": "aes-256-gcm",
+        "endpoint": f"{node['public_ip']}:{node['obfs_port']}",
+        "key": node["obfs_key"],
+        # The relay forwards to the node's own loopback and nothing else.
+        # Naming it here keeps the client from guessing, and keeps the
+        # allowlist on the node the single authority on what is reachable.
+        "target": f"127.0.0.1:{peer_port}",
+        "mtu": WG_MTU_OBFUSCATED,
+    }
+
+
+def _endpoint_port(endpoint: str, default: int = 51820) -> int:
+    """The port half of a stored `host:port` endpoint, v6-literal safe."""
+    _, _, tail = endpoint.rpartition(":")
+    try:
+        return int(tail)
+    except (TypeError, ValueError):
+        return default
 
 
 def _assign_nodes(conn, device_id: int, node_ids) -> None:
@@ -1631,7 +1945,8 @@ def _single_hop_peer(conn, region: str):
     return node
 
 
-def _single_hop_response(mesh_ip: str, node) -> WGRegisterResponse:
+def _single_hop_response(mesh_ip: str, node,
+                         psk: str | None = None) -> WGRegisterResponse:
     v6 = bool(node["ipv6"]) if "ipv6" in node.keys() else False
     return WGRegisterResponse(
         interface_ip=f"{mesh_ip}/32",
@@ -1646,10 +1961,16 @@ def _single_hop_response(mesh_ip: str, node) -> WGRegisterResponse:
             # fails closed instead of leaking around us on a dual-stack host.
             "allowed_ips": ["0.0.0.0/0", "::/0"],
             "persistent_keepalive": 25,
+            # Omitted entirely when the device has none, so a client that
+            # does not understand the field and a client that does both get
+            # a config matching what the node was told to expect.
+            **({"preshared_key": psk} if psk else {}),
         }],
         multihop=False,
         entry_node=node["id"],
         exit_node=node["id"],
+        mtu=WG_MTU,
+        obfuscation=_obfuscation_block(node, _endpoint_port(node["endpoint"])),
     )
 
 
@@ -1702,7 +2023,8 @@ def wg_register(
                 "SELECT COUNT(*) AS n FROM devices WHERE account_id = ?",
                 (account["id"],),
             ).fetchone()["n"]
-            cap = _device_cap(account["plan"] if "plan" in account.keys() else "paid")
+            cap = _device_cap(
+                conn, account["plan"] if "plan" in account.keys() else "paid")
             if n_devices >= cap:
                 hint = (
                     " Upgrade to a paid plan for more."
@@ -1731,7 +2053,8 @@ def wg_register(
             # Only the exit terminates the tunnel; the entry just DNATs UDP
             # and reads /wg/forwards, so it never needs the pubkey.
             _assign_nodes(conn, device_id, [pair["exit"]["id"]])
-            return _multihop_response(mesh_ip, pair)
+            return _multihop_response(
+                mesh_ip, pair, _device_psk(conn, device_id, req.supports_psk))
 
         # ------------- SINGLE-HOP (default) -------------
         # Re-registering single-hop retires any multi-hop pair, otherwise the
@@ -1740,7 +2063,8 @@ def wg_register(
         node = _single_hop_peer(conn, req.region)
         # Only the node actually carrying this device gets its key.
         _assign_nodes(conn, device_id, [node["id"]])
-        return _single_hop_response(mesh_ip, node)
+        return _single_hop_response(
+            mesh_ip, node, _device_psk(conn, device_id, req.supports_psk))
 
 
 class DeviceInfo(BaseModel):
@@ -1812,6 +2136,14 @@ class WGRotateRequest(BaseModel):
     pubkey: str = Field(..., min_length=44, max_length=44)
     region: str = Field("zur")
     exit_region: str | None = None
+    # Carried here as well as on register, because rotate rewrites the whole
+    # config. Without it a rotation would be read as "this client no longer
+    # supports a PSK", clear the stored key, and hand back a config the exit
+    # node is about to stop matching — the kill-switch-on-rotate bug again,
+    # in a form where the tunnel does not come up at all.
+    supports_psk: bool = False
+
+    _pubkey_ok = field_validator("pubkey")(lambda cls, v: _validate_wg_key(v))
 
 
 @app.post("/api/v1/wg/rotate", response_model=WGRegisterResponse)
@@ -1868,7 +2200,13 @@ def wg_rotate(
                 prior_pair_id=existing["id"] if existing else None,
             )
             _assign_nodes(conn, device["id"], [pair["exit"]["id"]])
-            return _multihop_response(device["mesh_ip"], pair)
+            # Rotating moves the hop pair, not the device, so the PSK is
+            # unchanged — and must still be sent, or the client rewrites its
+            # config without one and the exit node, which still has it,
+            # refuses every handshake.
+            return _multihop_response(
+                device["mesh_ip"], pair,
+                _device_psk(conn, device["id"], req.supports_psk))
 
         # No prior pair and no exit_region: fall back to single-hop.
         # Shares _single_hop_peer with register so the "no exit node" case
@@ -1879,7 +2217,9 @@ def wg_rotate(
         )
         node = _single_hop_peer(conn, req.region)
         _assign_nodes(conn, device["id"], [node["id"]])
-        return _single_hop_response(device["mesh_ip"], node)
+        return _single_hop_response(
+            device["mesh_ip"], node,
+            _device_psk(conn, device["id"], req.supports_psk))
 
 
 # ----------------------------------------------------------------------------
@@ -1887,8 +2227,12 @@ def wg_rotate(
 # ----------------------------------------------------------------------------
 
 class NodeProvisionRequest(BaseModel):
-    pubkey: str
-    public_ip: str
+    # _validate_wg_key and _validate_public_ip are the real gates (see the
+    # invariant in CLAUDE.md — both of these are interpolated into a file that
+    # runs as root on the node). The bounds here only stop an over-long value
+    # being carried as far as them.
+    pubkey: str = Field(..., max_length=64)
+    public_ip: str = Field(..., max_length=45)
     # Shape-constrained, not enumerated: the set of live regions comes from
     # mesh_nodes, so a future region code has to be accepted — but a node
     # names its own region when it registers, and that string is rendered on
@@ -1904,6 +2248,52 @@ class NodeProvisionRequest(BaseModel):
     # out, and the control plane went on believing the node was fine because
     # meshd's heartbeat is a separate outbound HTTPS call that kept working.
     wg_port: int = 51820
+
+    # The obfuscation relay, if this node runs one. Zero means it does not,
+    # which is what every node registered before this existed reports and
+    # what a node started without the sidecar reports today — so the mesh can
+    # be upgraded a box at a time and the register response simply does not
+    # offer what a given node cannot do.
+    obfs_port: int = 0
+    # Base64 of 32 bytes. Not a secret from customers — every client on the
+    # node is handed it, because it is what makes their packets openable by
+    # the relay. It is the node's obfuscation key, not an access credential;
+    # WireGuard is still the only thing authenticating anybody.
+    obfs_key: str = ""
+
+    _pubkey_ok = field_validator("pubkey")(lambda cls, v: _validate_wg_key(v))
+    _public_ip_ok = field_validator("public_ip")(lambda cls, v: _validate_public_ip(v))
+
+    @field_validator("obfs_key")
+    @classmethod
+    def _obfs_key_ok(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v:
+            return ""
+        try:
+            raw = base64.b64decode(v, validate=True)
+        except Exception:
+            raise ValueError("obfs_key must be base64")
+        if len(raw) != 32:
+            raise ValueError("obfs_key must decode to 32 bytes")
+        return v
+
+    @field_validator("obfs_port")
+    @classmethod
+    def _obfs_port_ok(cls, v: int) -> int:
+        if v and not (1 <= v <= 65535):
+            raise ValueError("obfs_port must be 0 or 1-65535")
+        return v
+
+    @field_validator("wg_port")
+    @classmethod
+    def _port_in_range(cls, v: int) -> int:
+        # The port is interpolated into a wg config as ListenPort and into an
+        # endpoint string. Constrain it to a real port so neither can carry a
+        # value that is not a number.
+        if not (1 <= v <= 65535):
+            raise ValueError("wg_port must be 1-65535")
+        return v
 
 
 class NodeProvisionResponse(BaseModel):
@@ -1947,6 +2337,16 @@ def node_provision(req: NodeProvisionRequest, request: Request):
         raise HTTPException(400, "role must be entry|exit|both")
     if not 1 <= req.wg_port <= 65535:
         raise HTTPException(400, "wg_port out of range")
+    # Half a relay is worse than none: a port with no key advertises an
+    # endpoint whose packets nothing can open, and a key with no port
+    # advertises nothing while looking configured. Both send every client
+    # that opts in to a listener that will never answer, and the node goes on
+    # heartbeating healthy throughout — the same failure shape as the node
+    # registered on the wrong wg_port.
+    if bool(req.obfs_port) != bool(req.obfs_key):
+        raise HTTPException(400, "obfs_port and obfs_key must be set together")
+    if req.obfs_port and req.obfs_port == req.wg_port:
+        raise HTTPException(400, "obfs_port cannot be the WireGuard port")
 
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     now = int(time.time())
@@ -2003,10 +2403,11 @@ def node_provision(req: NodeProvisionRequest, request: Request):
             conn.execute(
                 """UPDATE mesh_nodes
                       SET pubkey = ?, endpoint = ?, role = ?, ipv6 = ?,
-                          psk_hash = ?, last_heartbeat = ?, active = 1
+                          psk_hash = ?, last_heartbeat = ?, active = 1,
+                          obfs_port = ?, obfs_key = ?
                     WHERE id = ?""",
                 (req.pubkey, endpoint, req.role, 1 if req.ipv6 else 0,
-                 psk_hash, now, node_id),
+                 psk_hash, now, req.obfs_port, req.obfs_key or None, node_id),
             )
             # Its old peers pointed at a key that no longer exists. Clearing
             # the assignments makes the next /wg/register place those devices
@@ -2021,13 +2422,15 @@ def node_provision(req: NodeProvisionRequest, request: Request):
             conn.execute(
                 """INSERT INTO mesh_nodes
                      (id, hostname, pubkey, endpoint, region, role, public_ip,
-                      ephemeral, psk_hash, last_heartbeat, active, ipv6)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?)""",
+                      ephemeral, psk_hash, last_heartbeat, active, ipv6,
+                      obfs_port, obfs_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?, ?, ?)""",
                 (
                     node_id, f"{node_id}.0trust",
                     req.pubkey, endpoint,
                     req.region, req.role, req.public_ip,
                     psk_hash, now, 1 if req.ipv6 else 0,
+                    req.obfs_port, req.obfs_key or None,
                 ),
             )
 
@@ -2156,7 +2559,7 @@ def list_peers(node_id: Optional[str] = None,
 
     with db() as conn:
         rows = conn.execute(
-            """SELECT d.pubkey, d.mesh_ip
+            """SELECT d.pubkey, d.mesh_ip, d.psk
                FROM devices d
                JOIN accounts a     ON a.id = d.account_id
                JOIN device_nodes n ON n.device_id = d.id
@@ -2169,8 +2572,14 @@ def list_peers(node_id: Optional[str] = None,
         # traffic arrive on the v6 half, and listing it keeps the manifest the
         # same shape everywhere rather than making a node's peer list depend
         # on its own capability.
+        # preshared_key is present only for devices whose client said it
+        # uses one. Publishing it for every device would break the ones that
+        # do not: WireGuard refuses the handshake when only one side has a
+        # PSK, so this field is the node's instruction to expect one from
+        # exactly this peer and no other.
         "peers": [{"public_key": r["pubkey"],
-                   "allowed_ips": f"{r['mesh_ip']}/32, {mesh_ip6(r['mesh_ip'])}/128"}
+                   "allowed_ips": f"{r['mesh_ip']}/32, {mesh_ip6(r['mesh_ip'])}/128",
+                   **({"preshared_key": r["psk"]} if r["psk"] else {})}
                   for r in rows],
         "generated_at": int(time.time()),
     }

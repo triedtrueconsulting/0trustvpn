@@ -9,7 +9,7 @@ tests, so this is where its wiring gets proven.
 
 Skips (77) without Playwright or a browser.
 """
-import glob, os, re, shutil, signal, socket, subprocess, sys, time
+import glob, os, re, shutil, signal, socket, sqlite3, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness as H
 
@@ -98,8 +98,72 @@ try:
         page = browser.new_page()
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
+        # Console errors as well as uncaught exceptions. A failed fetch never
+        # reaches pageerror, so a request that 401s on every cold start was
+        # invisible to this module for its whole life — and console noise is
+        # what hides the errors worth seeing.
+        console_errors = []
+        page.on("console",
+                lambda m: m.type == "error" and console_errors.append(m.text))
+        requests = []
+        page.on("requestfinished",
+                lambda r: requests.append((r.method, r.url)))
         page.goto(f"http://127.0.0.1:{GUI_PORT}/", timeout=30000)
         page.wait_for_selector("#view-login:not(.hidden)", timeout=20000)
+
+        # ------------------------------------------------------------------
+        # Every <input> carries a type, because the stylesheet keys on it.
+        #
+        # app.css styles `input[type="text"]`, and an attribute selector does
+        # not match an element that lacks the attribute. The top-up address
+        # field had no type: it behaved as text and rendered as the browser
+        # default — a cramped white-bordered box in the middle of a dark card,
+        # holding the one string in the payment flow a customer has to read
+        # exactly. Nothing caught it because nobody had looked at that panel.
+        # ------------------------------------------------------------------
+        # The window this GUI serves is a browser tab, and it had no icon:
+        # the browser asked for /favicon.ico, got a 404, and showed the
+        # generic blank-page glyph on the one window that is the product.
+        # Both names are asserted directly rather than inferred from the
+        # console — with the <link> tag present a browser never falls back to
+        # /favicon.ico, so a broken .ico route is invisible from the page.
+        print("[0b] the tab has the brand mark")
+        for path in ("/favicon.png", "/favicon.ico"):
+            resp = page.request.get(f"http://127.0.0.1:{GUI_PORT}{path}")
+            check(f"{path} is served",
+                  resp.status == 200
+                  and resp.headers.get("content-type", "").startswith("image/"),
+                  f"{resp.status} {resp.headers.get('content-type')}")
+            check(f"{path} is a real PNG, not an empty file",
+                  resp.body()[:8] == b"\x89PNG\r\n\x1a\n" and len(resp.body()) > 200,
+                  f"{len(resp.body())} bytes")
+        check("and the document declares it",
+              'rel="icon"' in page.content(),
+              "without the link the browser only tries /favicon.ico")
+
+        print("[0a] no input falls out of the stylesheet")
+        untyped = page.eval_on_selector_all(
+            "input",
+            "els => els.filter(e => !e.getAttribute('type'))"
+            "        .map(e => e.id || e.className || e.outerHTML.slice(0,60))")
+        styled_selector_covers_them = "input:not([type])" in open(
+            os.path.join(H.REPO, "client", "internal", "gui", "assets",
+                         "app.css")).read()
+        check("either every input is typed, or the stylesheet covers untyped ones",
+              not untyped or styled_selector_covers_them,
+              f"untyped inputs: {untyped} — and app.css only styles "
+              f"input[type=\"text\"], so these render as browser defaults")
+
+        print("[0] a cold, signed-out load is quiet")
+        page.wait_for_timeout(1500)
+        check("nothing errors in the console before anyone signs in",
+              not console_errors,
+              f"{console_errors} — this was a 401 from /api/notices, asked "
+              f"for while logged out on every single start")
+        asked = [u for m, u in requests if u.endswith("/api/notices")]
+        check("and notices are not requested while signed out",
+              not asked,
+              "there is no token to send and nowhere to show the result")
 
         print("[1] logged-out view offers the free trial")
         check("login view shown", page.is_visible("#view-login"))
@@ -107,7 +171,7 @@ try:
         txt = " ".join(page.inner_text("#trial-card").split())
         check("trial copy says no email or card",
               "No email, no card" in txt, txt[:200])
-        label = api_main.duration_label(api_main.TRIAL_DAYS)
+        label = api_main.duration_label(api_main.TRIAL_DAYS_DEFAULT)
         check(f"trial copy states the configured length ({label})",
               label in txt, txt[:200])
 
@@ -115,11 +179,26 @@ try:
         page.click("#trial-btn")
         page.wait_for_selector("#view-main:not(.hidden)", timeout=90000)
         check("main view appears after the trial", page.is_visible("#view-main"))
-        sub = page.inner_text("#kv-sub").strip()
+        sub = H.rendered_text(page, "#kv-sub").strip()
         check("subscription row marks it a trial", "trial" in sub.lower(), sub)
-        dev = page.inner_text("#kv-dev").strip()
+        dev = H.rendered_text(page, "#kv-dev").strip()
         check("device cap shows the trial limit of 2", dev.endswith("/ 2"), dev)
         check("no JS errors so far", not errors, errors)
+        check("and none in the console either", not console_errors,
+              console_errors)
+
+        # refreshNotices' own comment: "this banner is the only way a renewal
+        # warning reaches anyone. If it is not rendered here, it is not
+        # delivered at all." The only fetch used to happen at boot, while
+        # logged out, where it 401'd — after that the next attempt was 120
+        # seconds away, so signing in, reading your expiry and closing the
+        # window inside two minutes showed you nothing.
+        page.wait_for_timeout(1200)
+        after = [u for m, u in requests if u.endswith("/api/notices")]
+        check("signing in fetches notices immediately, not in two minutes",
+              after,
+              "sweep.py posts the renewal warning and this banner is the only "
+              "surface that shows it")
 
         print("\n[3] connect through the GUI")
         # Bringing a tunnel up needs root — wg-quick writes routes — and the
@@ -182,11 +261,36 @@ try:
                 check("and it says the running tunnel is not covered yet",
                       "next time you connect" in page.inner_text("#ks-hint"),
                       page.inner_text("#ks-hint"))
-                # The message has to survive the 3s poll repainting the panel.
-                page.wait_for_timeout(3500)
-                check("and keeps saying so after the next poll",
-                      "next time you connect" in page.inner_text("#ks-hint"),
-                      page.inner_text("#ks-hint"))
+                # The hint has to survive a REPAINT. This slept 3500ms
+                # against a 3000ms poll and hoped, which fails in the
+                # direction that never shows up as a failure: on a loaded box
+                # the repaint lands after the sleep, so nothing has repainted
+                # yet and the check passes without testing what it is named
+                # after (bug class #17).
+                #
+                # Counting fetches of /api/state was the first replacement
+                # and was no better — the kill-switch toggle itself fetches
+                # it, so the counter was satisfied before any repaint and the
+                # check passed WITH a planted bug that drops the hint on the
+                # second render. Verified by planting exactly that.
+                #
+                # Count RENDERS, which is the event the property is about.
+                # app.js is a classic script, so render() resolves through
+                # the global binding and wrapping it intercepts the real one.
+                # This is also independent of the poll interval: any repaint
+                # exercises the property, whatever triggered it.
+                page.evaluate("""() => {
+                    window.__renders = 0;
+                    const r = window.render;
+                    window.render = function () {
+                        window.__renders++;
+                        return r.apply(this, arguments);
+                    };
+                }""")
+                page.wait_for_function("() => window.__renders >= 1", timeout=25000)
+                hint = H.rendered_text(page, "#ks-hint")
+                check("and keeps saying so after a repaint",
+                      "next time you connect" in hint, hint)
             else:
                 # Nothing is running, so nothing is uncovered. Saying a change
                 # is "not in force yet" with no tunnel up would be the same
@@ -286,7 +390,7 @@ try:
         page.wait_for_function(
             "() => !document.getElementById('devices-list').textContent.includes('Loading')",
             timeout=20000)
-        listed = page.inner_text("#devices-list")
+        listed = H.rendered_text(page, "#devices-list")
         if CONNECTED:
             check("this device is listed", "this device" in listed, listed[:300])
         else:
@@ -344,9 +448,23 @@ try:
                   all(d["pubkey"] != other for d in devs), devs)
 
         print("\n[5] removing THIS device tears the tunnel down")
-        rows = page.query_selector_all("#devices-list .device-row") if CONNECTED else []
         if not CONNECTED:
             print("      (needs a tunnel, which needs root — skipped here)")
+        else:
+            # The wait above only established that "sidecar" is gone, and an
+            # EMPTY list satisfies that too: loadDevices() writes "Loading…"
+            # into #devices-list before it awaits the API, so there is a window
+            # after every delete where the list has no .device-row at all.
+            # Sampling straight after the delete lands in that window roughly
+            # at random — which is how this section failed on a loaded runner
+            # and passed on the next run with nothing to explain it. Wait for
+            # the state the assertion needs, then read it.
+            page.wait_for_function(
+                "() => { const l = document.getElementById('devices-list');"
+                " return l.querySelectorAll('.device-row').length > 0"
+                " && l.textContent.toLowerCase().includes('this device'); }",
+                timeout=20000)
+        rows = page.query_selector_all("#devices-list .device-row") if CONNECTED else []
         this_row = None
         for row in rows:
             if "this device" in row.inner_text().lower():
@@ -437,12 +555,77 @@ try:
               page.is_visible("#notices"))
 
         page.click("#notices .dismiss")
-        page.wait_for_timeout(1200)
+        # Wait for the condition, not for a guessed duration: dismissal is a
+        # POST and a re-render, so a fixed sleep is a bet on how fast the box
+        # is. If it never clears, this times out and the check below fails
+        # with the banner's own text, which is the honest outcome.
+        try:
+            page.wait_for_function(
+                "() => document.querySelectorAll('#notices .notice').length === 0",
+                timeout=15000)
+        except Exception:
+            pass
         check("dismissing clears it",
               page.eval_on_selector_all("#notices .notice", "e => e.length") == 0,
               page.inner_text("#notices"))
         check("and the banner hides itself again",
               not page.is_visible("#notices"))
+
+        print("\n[6c] the customer can act on the renewal notice")
+        # [6a] proved the warning ARRIVES. It said "top up", and the window
+        # offered no way to. A notice a customer cannot act on from the
+        # surface it appears on is half a feature.
+        page.click("#topup-btn")
+        page.wait_for_selector("#topup-panel:not(.hidden)", timeout=15000)
+        terms = H.rendered_text(page, "#topup-terms")
+        # inner_text returns what is RENDERED, and the stylesheet uppercases
+        # buttons — so this compares case-insensitively rather than against
+        # the case in the source.
+        check("the terms on offer are shown",
+              "month" in terms.lower() and "$" in terms, terms)
+        # They must come from PRICING, not from a constant in the page. Read
+        # the live config and require every term to appear.
+        import json as _json, urllib.request as _u
+        cfg = _json.loads(_u.urlopen(H.API + "/api/v1/config", timeout=10).read())
+        pricing = cfg.get("pricing") or []
+        check("the control plane publishes its pricing", bool(pricing), cfg.keys())
+        missing = [p for p in pricing
+                   if f"${p['usd']:g}" not in terms.replace(".00", "")]
+        check("every term the API sells is offered, at the API's price",
+              not missing,
+              f"{missing} absent from {terms!r} — a price written into a "
+              "client is bug class #11, and here it is money"
+              # The panel's own error path is the other way this ends, and
+              # without it an empty #topup-terms says nothing about which
+              # happened.
+              + (f"; #topup-err says {page.inner_text('#topup-err')!r}"
+                 if page.is_visible("#topup-err") else ""))
+
+        n_before = int(sqlite3.connect(DB).execute(
+            "SELECT COUNT(*) FROM invoices").fetchone()[0])
+        page.click("#topup-terms button")
+        page.wait_for_selector("#topup-detail:not(.hidden)", timeout=20000)
+        addr = page.input_value("#topup-address")
+        check("an address to pay is shown", len(addr) > 10, addr)
+        amount = H.rendered_text(page, "#topup-amount")
+        check("with the amount to send", "$" in amount, amount)
+        n_after = int(sqlite3.connect(DB).execute(
+            "SELECT COUNT(*) FROM invoices").fetchone()[0])
+        check("exactly one invoice was opened", n_after == n_before + 1,
+              f"{n_before} -> {n_after}")
+
+        # Closing must not cancel a payment in flight, and the panel must say
+        # so — somebody who sent coins and closed the window has still paid.
+        check("the panel says closing does not cancel the payment",
+              "does not cancel" in page.inner_text("#topup-note"),
+              page.inner_text("#topup-note"))
+        page.click("#topup-close")
+        page.wait_for_timeout(500)
+        check("closing hides the panel", not page.is_visible("#topup-panel"))
+        n_end = int(sqlite3.connect(DB).execute(
+            "SELECT COUNT(*) FROM invoices").fetchone()[0])
+        check("and opens no further invoice", n_end == n_after,
+              f"{n_after} -> {n_end}")
 
         print("\n[6b] every dialog is actually a dialog")
         # The Devices dialog was marked up as .modal-box and the stylesheet

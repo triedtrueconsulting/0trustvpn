@@ -419,16 +419,36 @@ try:
           row[0]["endpoint"] if row else "no row")
 
     # The claim discipline: nothing may say the tunnel is hidden.
-    deploy = open(os.path.join(H.REPO, "docs", "DEPLOY.md")).read()
-    check("the docs say plainly that DPI identifies this",
-          "deep packet" in deploy.lower() and "not obfuscated" in deploy.lower(),
+    deploy = open(os.path.join(H.REPO, "docs", "DEPLOY.md")).read().lower()
+    check("the docs say plainly that DPI identifies the DEFAULT transport",
+          "deep packet" in deploy and "not obfuscated" in deploy
+          and "by default" in deploy,
           "a VPN implying stealth it does not have is the worst claim to get "
-          "wrong — people route real risk through it")
+          "wrong — people route real risk through it. Obfuscation is now real "
+          "but OPT-IN and per-node, so the unqualified sentence would be as "
+          "wrong in the other direction.")
+    # Obfuscation exists now, so the docs may say so — but every one of its
+    # four limits has to be stated in the same breath. A reader who takes
+    # this for censorship circumvention and gets only three of them is the
+    # person this discipline is for.
+    for phrase, why in (
+        ("not authentication", "every customer on a node holds the same relay key"),
+        ("not traffic-analysis resistance", "sizes, timing and volume are unchanged"),
+        ("not a way through a udp block", "it is UDP in and UDP out"),
+        ("not the default", "it costs throughput and most people gain nothing"),
+    ):
+        check(f"and that obfuscation is {phrase}", phrase in deploy, why)
+
     for page in ("index.html", "help.html", "privacy.html"):
         txt = open(os.path.join(H.REPO, "web", page)).read().lower()
-        bad = [w for w in ("obfuscat", "undetectable", "stealth",
-                           "bypass censorship", "great firewall") if w in txt]
-        check(f"web/{page} claims no stealth", not bad, bad)
+        # "obfuscat" and "stealth" came off this list when the transport
+        # became real; the absolutes did not, and never will. Nothing we run
+        # makes anyone undetectable, and promising a named national firewall
+        # is a promise about someone else's equipment.
+        bad = [w for w in ("undetectable", "untraceable", "unblockable",
+                           "bypass censorship", "great firewall",
+                           "invisible") if w in txt]
+        check(f"web/{page} makes no absolute stealth claim", not bad, bad)
 
     print("\n[9] the sweeper does not delete a token a live node still needs")
     # The sweeper prunes provisioning tokens a day after use, on the reasoning
@@ -477,6 +497,81 @@ try:
                        headers={"X-Provision-Token": sweep_tok})
     check("and the node can still rejoin after a sweep",
           st == 200 and again.get("node_id") == live_node, (st, again))
+
+    print("\n[9c] every ReadWritePaths the enrolment unit names can be mounted")
+    # A real node install died here. 0trust-node-enroll.service runs
+    # ProtectSystem=strict, so systemd bind-mounts each ReadWritePaths entry
+    # BEFORE ExecStart. A path that does not exist fails the unit with
+    # 226/NAMESPACE and the script never runs — and node-runtime-apply.sh's own
+    # `mkdir -p /etc/nftables.d` lives inside that script, so it could never
+    # create the directory it was blocked on. The node retried every 15s forever.
+    #
+    # Nothing caught it because the directory DOES get made on the other two
+    # paths: install.sh's test mode makes its own and bootstrap-node.sh makes its
+    # own. Only `--mode node`, the documented one-command deploy, did not.
+    _unit = open(os.path.join(H.REPO, "systemd",
+                              "0trust-node-enroll.service")).read()
+    _inst = open(os.path.join(H.REPO, "scripts", "install.sh")).read()
+    _rwp_lines = re.findall(r'^ReadWritePaths=(.*)$', _unit, re.M)
+    _rwp_all = " ".join(_rwp_lines)
+    check("[9c] the unit declares ReadWritePaths", bool(_rwp_lines))
+    if _rwp_lines:
+        for _p in _rwp_all.split():
+            # A leading '-' marks the path optional to systemd: it cannot fail
+            # the unit. Anything else must exist before ExecStart.
+            _optional = _p.startswith("-")
+            _path = _p.lstrip("-")
+            _made = (re.search(r'install -d[^\n]*' + re.escape(_path) + r'(?:\s|$)', _inst)
+                     or re.search(r'mkdir -p[^\n]*' + re.escape(_path) + r'(?:\s|$)', _inst)
+                     # The tmpfs paths are made by `mkdir -p "$path"` looping
+                     # over a heredoc mount table, so the literal never appears
+                     # next to a mkdir. Missing that reported two false failures.
+                     or re.search(r'^' + re.escape(_path) + r'\s+\d+[MG]\s*$',
+                                  _inst, re.M))
+            check("[9c] " + _path + ": created by install.sh, or optional to systemd",
+                  bool(_made) or _optional,
+                  _path + " is mandatory in ReadWritePaths and nothing creates it"
+                  " — the unit fails 226/NAMESPACE on a fresh box")
+
+    # The check above asks whether every path NAMED can be mounted. The bug
+    # came back one restart later from the other direction: /etc/stubby is a
+    # path the script WRITES and the unit never named, so ProtectSystem=strict
+    # left it read-only and enrolment died after it had already joined the
+    # mesh. Both directions matter, so both are checked.
+    _apply = open(os.path.join(H.REPO, "scripts",
+                               "node-runtime-apply.sh")).read()
+    _targets = re.findall(r'^[A-Z_]+_DIR="\$\{[A-Z_]+:-\$ROOT(/[^}"]+)\}"',
+                          _apply, re.M)
+    check("[9c] found the directories node-runtime-apply.sh writes",
+          len(_targets) >= 3, _targets)
+    _named = {q.lstrip("-") for q in _rwp_all.split()}
+    for _t in _targets:
+        check("[9c] " + _t + ": writable under ProtectSystem=strict",
+              _t in _named,
+              _t + " is written during enrolment but is not in the unit's"
+              " ReadWritePaths — writes there fail 'Read-only file system'")
+
+    check("[9c] node mode creates /etc/nftables.d before the unit runs",
+          re.search(r'install -d[^\n]*/etc/nftables\.d', _inst) is not None,
+          "install.sh --mode node must create it; node-runtime-apply.sh cannot,"
+          " because systemd blocks the very script that would")
+
+    print("\n[9d] the node's rulesets replace, they do not accumulate")
+    # A node that had restarted eleven times was carrying eleven identical
+    # masquerade pairs. `nft -f` with a bare `table ... { }` APPENDS to a table
+    # that already exists, and node-runtime-apply.sh runs on every enrolment —
+    # which on a RAM-only node means every boot, by design.
+    #
+    # meshd already got this right for its own DNAT table (`delete table` before
+    # re-adding); the two emitters in node-runtime.sh did not.
+    _rt = open(os.path.join(H.REPO, "scripts", "node-runtime.sh")).read()
+    for _tbl in ("ztv_nat", "ztv_egress"):
+        _m = re.search(r'^table inet ' + _tbl + r'\ndelete table inet ' + _tbl
+                       + r'\ntable inet ' + _tbl + r' \{', _rt, re.M)
+        check("[9d] " + _tbl + " is replaced rather than appended to",
+              _m is not None,
+              _tbl + " must emit the create/delete/create idiom, or every boot"
+              " adds another copy of its rules")
 
     print("\n[10] the installer renders a node without touching the box")
     r = subprocess.run(

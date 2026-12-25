@@ -33,19 +33,44 @@ def tempdir(prefix: str) -> str:
     return path
 
 
+# Every port this process has already handed out. See pick_port.
+_issued_ports: set[int] = set()
+
+
 def pick_port() -> int:
     """
     An unused port, chosen by the kernel.
 
     Fixed ports made modules interfere: whatever was still listening from an
     adjacent module answered the next one's requests, and the suite failed
-    intermittently in a way that looked like a product bug. Asking for :0 and
-    reading back what we got removes the class entirely.
+    intermittently in a way that looked like a product bug.
+
+    Asking for :0 does NOT remove that class on its own, which is what the
+    previous version of this docstring claimed. The probe socket is closed
+    before the port is returned, so the kernel is free to offer the very same
+    port to the next call — API_PORT and BTCPAY_PORT below are allocated one
+    after the other and could come back equal — and it can also offer one
+    that a server in an adjacent module is still listening on, because that
+    module's process has not finished exiting. Both were seen: the suite went
+    red with "OSError: [Errno 98] Address already in use" from test_site,
+    which is a flake in the harness reported as a failure of the product.
+
+    So: never repeat a port within this process, and never return one that
+    something is currently answering on.
     """
-    with socket.socket() as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    for _ in range(200):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port in _issued_ports:
+            continue
+        with socket.socket() as probe:
+            probe.settimeout(0.2)
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                continue      # somebody is still listening there
+        _issued_ports.add(port)
+        return port
+    raise RuntimeError("could not find a free port after 200 attempts")
 
 
 API_PORT     = pick_port()
@@ -111,7 +136,7 @@ def env_for_api(db):
     return e
 
 
-def boot(db, workers=1, log_level="warning", env_extra=None):
+def boot(db, workers=1, log_level="warning", env_extra=None, access_log=False):
     os.makedirs(RUN, exist_ok=True)
     e = env_for_api(db)
     e["CONTROL_URL"] = API
@@ -124,8 +149,18 @@ def boot(db, workers=1, log_level="warning", env_extra=None):
                           env=e, stdout=open(f"{RUN}/btcpay.log", "w"), stderr=subprocess.STDOUT)
     _procs.append(bt)
     api = subprocess.Popen(
+        # --no-access-log matches 0trust-api.service, and it is a privacy
+        # control there: two routes carry a secret in the path, so uvicorn's
+        # access line wrote a customer's device pubkey into the journal on
+        # every DELETE. The default log_level="warning" here hid that for a
+        # long time — the flag the product ships has to be the flag the tests
+        # run against, or the suite is testing a configuration nobody deploys.
+        # test_security.py boots without it on purpose, to prove the leak is
+        # real and that the flag is what stops it.
         [py, "-m", "uvicorn", "main:app", "--host", "127.0.0.1",
-         "--port", str(API_PORT), "--workers", str(workers), "--log-level", log_level],
+         "--port", str(API_PORT), "--workers", str(workers),
+         "--log-level", log_level]
+        + ([] if access_log else ["--no-access-log"]),
         cwd=os.path.join(REPO, "api"), env=e,
         stdout=open(f"{RUN}/api.log", "w"), stderr=subprocess.STDOUT)
     _procs.append(api)
@@ -142,6 +177,36 @@ def shutdown():
             try: p.kill()
             except Exception: pass
     _procs.clear()
+    _sweep_run_databases()
+
+
+def _sweep_run_databases():
+    """No unencrypted 0trust database survives a run, anywhere.
+
+    tempdir() already learned this: a module that leaves a database behind
+    leaves account rows and device pubkeys in plaintext on disk, and
+    scripts/audit-verify.sh's backups-encrypted check looks for exactly that
+    and is right to. The run/ directory was the gap — it holds api.log and
+    btcpay.log legitimately, and a test that copied a database into it left
+    one there for good. That is how the check fired on this repository, on a
+    file a test written the same day had put there.
+
+    Logs stay: dump_logs() reads them after a failure, and they carry no
+    customer data. Only databases go. ZTV_KEEP_TMP keeps everything, for the
+    same reason it does in tempdir().
+    """
+    if os.environ.get("ZTV_KEEP_TMP"):
+        return
+    try:
+        names = os.listdir(RUN)
+    except OSError:
+        return
+    for name in names:
+        if name.endswith((".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")):
+            try:
+                os.remove(os.path.join(RUN, name))
+            except OSError:
+                pass
 
 
 def dump_logs():
@@ -305,3 +370,79 @@ def paid_account(months=1):
     assert st == 200, (st, b)
     settle(b["invoice_id"])
     return b["token"], b["invoice_id"]
+
+
+def rendered_text(page, selector, timeout=20000, until=None):
+    """
+    The text a human would actually see in `selector`, once there is any.
+
+    Playwright's click() and wait_for_selector() auto-wait; inner_text() does
+    NOT. It reads whatever is in the DOM at that instant. And both UIs
+    deliberately un-hide a container BEFORE the fetch that fills it, so the
+    customer sees the panel open immediately rather than staring at a dead
+    button:
+
+        terms.textContent = '';
+        panel.classList.remove('hidden');        <- the test's wait returns here
+        const cfg = await (await fetch('/api/config')).json();
+        ... append a button per term                <- content arrives here
+
+    So a test that waits for the container to stop being hidden and then
+    reads it is racing one HTTP round trip against one Playwright call. That
+    passed on an idle machine and failed on a loaded runner, with a failure
+    detail reading `absent from ''` and nothing saying why — the same family
+    as bug classes #10 and #13: green locally, red on a runner, for a reason
+    the test never states. It cost two red CI-equivalent runs and an hour of
+    looking in the wrong place, at the product, which was behaving correctly.
+
+    `until` is for a caller that needs more than "something rendered" — e.g.
+    three healthy nodes, not the first one to arrive. It receives the current
+    text and returns True when the state is the one about to be asserted on.
+
+    On timeout this RETURNS whatever is there rather than raising, so a
+    genuine product failure surfaces as the caller's own check, with the
+    caller's own message, instead of as a Playwright TimeoutError that says
+    only that a selector never settled.
+    """
+    deadline = time.monotonic() + timeout / 1000.0
+    text = ""
+    while True:
+        try:
+            text = page.inner_text(selector)
+        except Exception:
+            text = ""
+        done = bool(until(text)) if until else bool(text.strip())
+        if done or time.monotonic() >= deadline:
+            return text
+        page.wait_for_timeout(100)
+
+
+def go_probe(name, source):
+    """
+    Write a throwaway Go command inside the CLI module; return (dir, pkg).
+
+    It has to live in the module. These probes import internal/obfs so that
+    the test drives the SAME implementation of the wire format the product
+    uses — a second copy in the test would be the one thing CLAUDE.md says
+    never to write — and Go refuses to import an internal package across
+    module boundaries, so a directory in /tmp cannot work.
+
+    The path is unique per process, which the two call sites were not: both
+    used a FIXED path under client/cmd/, so two suite runs at once raced on
+    the same file. One run's cleanup rmtree'd the other's main.go while
+    `go run` was reading it, and that surfaced as the relay checks failing
+    with a Go build error and nothing saying why. Running a single module by
+    hand while CI, or preflight.sh's own internal validate.sh, runs the whole
+    suite is enough to hit it.
+
+    Cleanup is registered with atexit as well as being the caller's to do, so
+    an ordinary interrupt clears it too. A SIGKILL still cannot, which is why
+    .gitignore carries the pattern: otherwise a killed run leaves a file in
+    client/cmd/ that `go vet ./...` then compiles.
+    """
+    d = os.path.join(REPO, "client", "cmd", f"obfsprobe-{name}-{os.getpid()}")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "main.go"), "w") as fh:
+        fh.write(source)
+    atexit.register(shutil.rmtree, d, True)
+    return d, "./cmd/" + os.path.basename(d)

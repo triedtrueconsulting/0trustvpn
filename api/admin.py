@@ -64,6 +64,24 @@ SCRYPT_MAXMEM = 96 * 1024 * 1024
 # deliberately do not have.
 _login_attempts: dict[str, list[float]] = {}
 
+# Every key in that dict is attacker-chosen: one per source address ("a:…")
+# and one per attempted username ("u:…"). Nothing ever removed one. The
+# per-key prune in _rate_limited only touches the key it was asked about, and
+# a source address that appears once is never asked about again — so the dict
+# grew by an entry per address, permanently. The per-IP limit does not help:
+# it caps attempts FROM an address, not the number OF addresses, and a single
+# IPv6 /64 offers 2^64 of them. On the 2GB box that also runs nginx, the API
+# and SQLite, that is a slow but certain way to exhaust memory.
+#
+# So the dict is swept. Above the soft cap, drop every key whose most recent
+# attempt has already aged out of the window — those are counters that can no
+# longer rate-limit anything. If that is not enough (a live spray, every entry
+# fresh), drop the oldest keys down to the cap: forgetting an attacker's
+# counter is a worse outcome than remembering it and a far better one than
+# running out of memory, and the per-username counter and the scrypt cost are
+# both still standing.
+_ATTEMPTS_SOFT_CAP = int(os.environ.get("ZTV_ADMIN_ATTEMPTS_CAP", "20000"))
+
 # Peers whose forwarded-for headers we believe. nginx runs on the same host and
 # sets X-Real-IP from the address it actually saw, so loopback is the default.
 TRUSTED_PROXIES = {
@@ -140,6 +158,22 @@ def _rate_limited(key: str) -> bool:
 
 def _record_attempt(key: str) -> None:
     _login_attempts.setdefault(key, []).append(time.time())
+    if len(_login_attempts) > _ATTEMPTS_SOFT_CAP:
+        _sweep_attempts()
+
+
+def _sweep_attempts() -> None:
+    """Bound _login_attempts. See the note on _ATTEMPTS_SOFT_CAP."""
+    cutoff = time.time() - LOGIN_WINDOW
+    for key in [k for k, hits in _login_attempts.items()
+                if not hits or hits[-1] < cutoff]:
+        del _login_attempts[key]
+    if len(_login_attempts) <= _ATTEMPTS_SOFT_CAP:
+        return
+    # Still over: everything in here is inside the window, so evict by age.
+    by_age = sorted(_login_attempts, key=lambda k: _login_attempts[k][-1])
+    for key in by_age[:len(_login_attempts) - _ATTEMPTS_SOFT_CAP]:
+        del _login_attempts[key]
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +422,50 @@ def overview(admin: dict = Depends(current_admin)):
             "invoices_open": one(
                 "SELECT COUNT(*) FROM invoices WHERE status='pending'"),
         }
+        # --- The conversion funnel ---
+        #
+        # Every figure here is counted from rows the service has to keep
+        # anyway to deliver what a customer paid for: an account's plan and
+        # whether it began as a trial, and an invoice's status. Nothing new
+        # is collected and nothing is per-visitor, which is what lets this
+        # exist at all next to privacy.html §5. There is deliberately no
+        # measurement of visits, clicks or sources: that would need either a
+        # third-party script or a per-visitor identifier, and the site says
+        # in as many words that it has neither. The trade is real and it is
+        # made on purpose — we can see how many people who started a trial
+        # went on to pay, and we cannot see where any of them came from.
+        #
+        # trial_started_at survives conversion (paying sets plan='paid' and
+        # leaves it), so 'converted' is knowable without a new column.
+        trials_started = one("SELECT COUNT(*) FROM accounts WHERE trial_started_at > 0")
+        trials_converted = one(
+            "SELECT COUNT(*) FROM accounts WHERE trial_started_at > 0 AND plan='paid'")
+        invoices_made = one("SELECT COUNT(*) FROM invoices")
+        invoices_paid = one("SELECT COUNT(*) FROM invoices WHERE status='settled'")
+
+        def rate(num, den):
+            # None, not 0: an empty denominator is "no data yet", and a
+            # dashboard that renders that as 0% reads as a broken funnel on
+            # the first day of business.
+            return round(100.0 * num / den, 1) if den else None
+
+        funnel = {
+            "trials_started": trials_started,
+            "trials_converted": trials_converted,
+            "trial_conversion_pct": rate(trials_converted, trials_started),
+            "invoices_created": invoices_made,
+            "invoices_settled": invoices_paid,
+            "checkout_completion_pct": rate(invoices_paid, invoices_made),
+            "paid_direct": one(
+                "SELECT COUNT(*) FROM accounts WHERE plan='paid' AND trial_started_at = 0"),
+            "trials_started_30d": one(
+                "SELECT COUNT(*) FROM accounts WHERE trial_started_at > ?",
+                now - 30 * 86400),
+            "invoices_settled_30d": one(
+                "SELECT COUNT(*) FROM invoices WHERE status='settled' AND settled_at > ?",
+                now - 30 * 86400),
+        }
+
         nodes = [dict(r) for r in conn.execute(
             """SELECT id, region, role, active, ephemeral, public_ip,
                       last_heartbeat, capacity
@@ -401,9 +479,9 @@ def overview(admin: dict = Depends(current_admin)):
     for n in nodes:
         n["healthy"] = bool(n["active"]) and (
             not n["ephemeral"] or n["last_heartbeat"] > stale)
-    return {"accounts": accounts, "revenue": revenue, "devices": devices,
-            "nodes": nodes, "provider": provider, "recent_activity": recent,
-            "now": now}
+    return {"accounts": accounts, "revenue": revenue, "funnel": funnel,
+            "devices": devices, "nodes": nodes, "provider": provider,
+            "recent_activity": recent, "now": now}
 
 
 # ---------------------------------------------------------------------------
@@ -615,9 +693,35 @@ def delete_account(account_id: int, admin: dict = Depends(csrf_guard)):
                             (account_id,)).fetchone()
         if not acct:
             raise HTTPException(404, "No such account")
+        # Explicit, in dependency order, exactly as sweep.py's purge does it
+        # — and for the reason given there: a database created before the
+        # CASCADE clauses existed raises FOREIGN KEY constraint failed, and
+        # here that means a deletion request is refused with a 500 while the
+        # data stays. trial_grants is detached rather than deleted; its FK is
+        # SET NULL and the spent nonce has to outlive the account or the stamp
+        # could be redeemed a second time.
+        #
+        # The note used to say "cascaded: devices, invoices, notices,
+        # hop_pairs" whether or not anything had been. An audit row asserting
+        # a deletion it did not verify is the one kind of claim this product
+        # cannot make, so it now carries the counts.
+        removed = {}
+        for label, sql in (
+            ("hop_pairs", "DELETE FROM hop_pairs WHERE device_id IN "
+                          "(SELECT id FROM devices WHERE account_id = ?)"),
+            ("device_nodes", "DELETE FROM device_nodes WHERE device_id IN "
+                             "(SELECT id FROM devices WHERE account_id = ?)"),
+            ("devices", "DELETE FROM devices WHERE account_id = ?"),
+            ("notice_reads", "DELETE FROM notice_reads WHERE account_id = ?"),
+            ("notices", "DELETE FROM notices WHERE account_id = ?"),
+            ("invoices", "DELETE FROM invoices WHERE account_id = ?"),
+        ):
+            removed[label] = conn.execute(sql, (account_id,)).rowcount
+        conn.execute("UPDATE trial_grants SET account_id = NULL "
+                     "WHERE account_id = ?", (account_id,))
         conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
         audit(conn, admin, "account.delete", f"account:{account_id}",
-              "cascaded: devices, invoices, notices, hop_pairs")
+              "deleted " + ", ".join(f"{n} {k}" for k, n in removed.items()))
     return {"ok": True}
 
 
@@ -628,6 +732,11 @@ def admin_delete_device(device_id: int, admin: dict = Depends(csrf_guard)):
                            (device_id,)).fetchone()
         if not row:
             raise HTTPException(404, "No such device")
+        # Same reasoning as delete_account: hop_pairs and device_nodes both
+        # reference devices, and relying on the CASCADE alone turns a
+        # pre-migration database into a 500 on an ordinary admin action.
+        conn.execute("DELETE FROM hop_pairs WHERE device_id = ?", (device_id,))
+        conn.execute("DELETE FROM device_nodes WHERE device_id = ?", (device_id,))
         conn.execute("DELETE FROM devices WHERE id = ?", (device_id,))
         audit(conn, admin, "device.delete", f"device:{device_id}",
               f"account:{row['account_id']}")
@@ -687,6 +796,21 @@ def add_node(req: NodeRequest, admin: dict = Depends(csrf_guard)):
             f"docs/AUDIT.md before you do.")
     if not req.id.startswith(req.region + "-"):
         raise HTTPException(400, f"Node id should start with '{req.region}-'")
+
+    # The same two validators the node's own /provision path runs, and for the
+    # same reason: this pubkey becomes a `PublicKey =` line in a config that
+    # `wg syncconf` parses AS ROOT on the exit node, and this public_ip is
+    # interpolated into an `nft -f` DNAT rule. CLAUDE.md names the invariant
+    # and lists three request models; this was the fourth ingest path and had
+    # neither check — only `min_length=44, max_length=44`, which is precisely
+    # the guard that invariant exists because it was not enough. Forty-four
+    # characters can include a newline, and one malformed peer breaks
+    # `wg syncconf` for EVERY customer on that node.
+    try:
+        req.pubkey = main._validate_wg_key(req.pubkey)
+        req.public_ip = main._validate_public_ip(req.public_ip)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
     endpoint = f"{req.public_ip}:{req.wg_port}"
     if ":" in req.public_ip and not req.public_ip.startswith("["):
@@ -924,6 +1048,90 @@ def manual_settle(invoice_id: str, admin: dict = Depends(csrf_guard)):
     return {"ok": True, "account_id": acct["id"], "expires_at": new_expiry}
 
 
+class RefundRequest(BaseModel):
+    reason: str = Field("", max_length=200)
+
+
+@router.post("/invoices/{invoice_id}/refund")
+def record_refund(invoice_id: str, req: RefundRequest,
+                  admin: dict = Depends(csrf_guard)):
+    """
+    Record that a settled invoice has been refunded, and take back the time
+    it bought.
+
+    terms.html §4 promises a 30-day refund window. Nothing implemented it. The
+    operator sent the coins back by hand — correctly, since we hold no keys —
+    and the system knew nothing about it, so the account kept every day the
+    payment had paid for. Pay, use the service for twenty-nine days, ask for
+    the money back, keep the subscription. That is not a policy anyone chose;
+    it is what happens when a promise in a contract has no operation behind it.
+
+    This does NOT move any money. It cannot: the whole design is that the
+    control plane holds no spending authority, and `watch` deployments have no
+    processor to issue a refund through. The operator sends the coins from the
+    wallet the payment went to, then records it here so the books and the
+    subscription agree.
+
+    Guarded on stored state rather than on being called once — bug class #7.
+    A second call must not revoke the time twice, and a browser that retries a
+    POST is not an unusual event.
+    """
+    import main
+    import payments as pay
+    now = int(time.time())
+    with _db(write=True) as conn:
+        inv = conn.execute("SELECT * FROM invoices WHERE id = ?",
+                           (invoice_id,)).fetchone()
+        if not inv:
+            raise HTTPException(404, "No such invoice")
+        if inv["status"] == pay.REFUNDED:
+            return {"ok": True, "duplicate": True,
+                    "note": "Already recorded as refunded; nothing changed."}
+        if inv["status"] != main.SETTLED:
+            raise HTTPException(
+                409,
+                f"Invoice is {inv['status']}, not settled — there is nothing "
+                f"to refund. Money only ever arrived for a settled invoice.")
+
+        acct = conn.execute("SELECT * FROM accounts WHERE id = ?",
+                            (inv["account_id"],)).fetchone()
+        if not acct:
+            raise HTTPException(404, "Invoice has no account")
+
+        cur = conn.execute(
+            "UPDATE invoices SET status=? WHERE id=? AND status=?",
+            (pay.REFUNDED, invoice_id, main.SETTLED))
+        if cur.rowcount == 0:
+            # Someone else got there between the read and the write.
+            return {"ok": True, "duplicate": True}
+
+        # Exactly the days this invoice bought, taken off the end. Not "expire
+        # the account": a customer refunding one month of a stack of three
+        # keeps the other two, and settling this invoice added precisely
+        # months * 30 days (manual_settle above, and the webhook path).
+        bought = inv["months"] * 30 * 86400
+        new_expiry = max(0, acct["expires_at"] - bought)
+        status = acct["status"]
+        if status == "active" and new_expiry <= now:
+            status = "expired"
+        conn.execute("UPDATE accounts SET expires_at=?, status=? WHERE id=?",
+                     (new_expiry, status, acct["id"]))
+
+        # The reason is the operator's own words about their own action. No
+        # account token, no address — ops_events and admin_audit never carry
+        # customer data, and a refund address least of all: it is the one
+        # identifier a crypto customer has.
+        audit(conn, admin, "invoice.refund", invoice_id,
+              f"account:{acct['id']} months={inv['months']} "
+              f"expiry {acct['expires_at']} -> {new_expiry}"
+              + (f" reason={req.reason[:120]}" if req.reason else ""))
+
+    return {"ok": True, "account_id": acct["id"], "expires_at": new_expiry,
+            "status": status,
+            "note": "Recorded. This moved no money — send the coins from the "
+                    "wallet the payment arrived in."}
+
+
 @router.get("/payments/health")
 def payment_health(admin: dict = Depends(current_admin)):
     """
@@ -976,6 +1184,9 @@ def get_settings(admin: dict = Depends(current_admin)):
             "choices": spec.get("choices"),
             "group": spec.get("group", "other"),
             "label": spec.get("label", key),
+            # What the service does when this is blank, so the dashboard can
+            # render it rather than showing an empty box that means nothing.
+            "default": spec.get("default", ""),
             "from_db": key in sources,
             **({"updated": sources[key]} if key in sources else {}),
         }
@@ -997,14 +1208,20 @@ def update_settings(req: SettingsUpdate, admin: dict = Depends(csrf_guard)):
     dashboard says one thing and the API does another.
     """
     import payments
-    with _db(write=True) as conn:
-        changed = st.set_many(conn, req.values, admin["username"])
-        if changed:
+    try:
+        with _db(write=True) as conn:
+            changed = st.set_many(conn, req.values, admin["username"])
             # Log which keys moved, never their values: half of these are
             # payment credentials and the audit log is not the place for them.
-            audit(conn, admin, "settings.update", ",".join(sorted(changed)),
-                  f"{len(changed)} setting(s) changed")
-        st.apply_to_environ(conn)
+            if changed:
+                audit(conn, admin, "settings.update", ",".join(sorted(changed)),
+                      f"{len(changed)} setting(s) changed")
+            st.apply_to_environ(conn)
+    except st.SettingError as e:
+        # The operator typed something the setting cannot hold. Say which
+        # field and why, and write nothing — set_many validates the whole
+        # batch before touching the table.
+        raise HTTPException(400, str(e))
     payments.reset_provider()
     return {"ok": True, "changed": sorted(changed)}
 

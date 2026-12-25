@@ -129,9 +129,28 @@ file for the governing law — resolves to a real jurisdiction.
 | Real name | NO | — | — | Not requested |
 | IP address | NO* | — | — | See §4 (nginx logs) |
 | User-Agent | NO* | — | — | See §4 |
-| Account token (hash) | YES | `accounts.token_hash` | Lifetime of subscription | Sole credential |
-| Subscription expiry | YES | `accounts.expires_at` | Lifetime of subscription | Required to enforce duration |
-| Account status | YES | `accounts.status` | Lifetime of subscription | active / expired / banned |
+| Account token (hash) | YES | `accounts.token_hash` | Subscription + 30d, then deleted | Sole credential |
+| Subscription expiry | YES | `accounts.expires_at` | Subscription + 30d, then deleted | Required to enforce duration |
+| Account status | YES | `accounts.status` | Subscription + 30d, then deleted | active / expired / banned |
+| Invoice id and USD amount | YES | `invoices` | Deleted with the account | Refunds, and the only revenue record |
+
+"Subscription + 30d" is `ZTV_ACCOUNT_RETAIN_DAYS`, set to the refund window
+in terms.html §4. `api/sweep.py` deletes the account row and everything
+hanging off it — devices, invoices, notices — once it has been expired that
+long. Verified on a live database by `db-no-stale-expired-accounts`, and
+end to end by `tests/emulation/test_lifecycle.py`.
+
+**An operator should read the consequence of that before launch.** Deleting
+settled invoices with the account means the all-time revenue figure on the
+dashboard decays: money taken from a customer who lapsed more than a month
+ago is no longer counted anywhere in this system. That is the privacy policy
+working as written, not a bug. If the operating jurisdiction requires
+commercial records to be retained — Swiss law obliges a GmbH to keep
+accounting records for ten years — those records have to be kept OUTSIDE this
+database, from the payment side, where they belong. Do not solve it by
+raising the retention here: that would quietly extend how long customer
+records live in order to serve an accounting need, which is the trade this
+whole document exists to refuse.
 
 (* nginx records anonymized IPs in /29 buckets with no User-Agent. See §4.)
 
@@ -199,12 +218,45 @@ itself is persisted** beyond fields enumerated in §3.2.
 ## 4. Web-tier logs (nginx)
 
 The nginx access log is the most likely place for accidental data
-retention. Its current configuration:
+retention. It very nearly was one: this section described the logging in
+`nginx/0trustvpn.com.conf`, and **`scripts/install.sh` generates its own
+config and has never installed that file**. A real deployment therefore fell
+through to the stock `access_log ... combined` in `/etc/nginx/nginx.conf` and
+wrote the full client IP, the User-Agent, the Referer and the complete
+request line to `/var/log/nginx/access.log`, for the fourteen rotations
+Ubuntu's stock logrotate keeps. The checks below could not see it either —
+they looked for `/etc/nginx/sites-enabled/0trustvpn.com.conf`, a filename the
+installer does not create, and a missing file SKIPs. Everything described
+here is now emitted by the installer, and the checks read what it writes.
+
+The http-context part, in `/etc/nginx/conf.d/0trust-zones.conf`:
 
 ```
-log_format anon '$remote_addr_anon - [$time_local] "$request_method $uri" '
+map $remote_addr $remote_addr_anon {
+    ~(?P<ip>\d+\.\d+\.\d+)\.    $ip.0;
+    ~(?P<ip>[^:]+:[^:]+):       $ip::;
+    default                     0.0.0.0;
+}
+
+map $uri $uri_anon {
+    default                                 $uri;
+    "~^/api/v1/devices/.+$"                 /api/v1/devices/-;
+    "~^/api/v1/payment/[^/]+/(?<rest>.*)$"  /api/v1/payment/-/$rest;
+}
+
+log_format anon '$remote_addr_anon - [$time_local] "$request_method $uri_anon" '
                 '$status $body_bytes_sent';
 
+access_log off;
+```
+
+That last line matters as much as the format: it cancels the stock
+`access_log` in `nginx.conf` at the same level. Without it nginx writes every
+request twice — once anonymised, once not — and the second copy is the one
+that would end up in a subpoena response. Each server block then opts back
+in:
+
+```
 access_log /var/log/nginx/0trust-access.log anon buffer=32k flush=5s;
 ```
 
@@ -223,13 +275,70 @@ anonymized IPs.
 - Querystring contents
 - Request body contents
 - Response body contents
+- The secret-bearing part of a path (see below)
+
+### 4.1.1 Paths, and the two that are secrets
+
+The path **is** logged — `$uri_anon`, not `$uri`. `$uri` is nginx's decoded
+path, and two of our routes carry a secret in the path itself:
+
+| Route | What the path segment is |
+|---|---|
+| `DELETE /api/v1/devices/{pubkey}` | the customer's WireGuard public key |
+| `GET /api/v1/payment/{invoice_id}/status`, `/methods` | a bearer capability: it returns a receive address and the amount owed, and is deliberately unauthenticated because the checkout page polls it before the customer holds any credential |
+
+Logging those verbatim put a device key and a payment capability into a file
+kept for two days. The `$uri_anon` map replaces the secret segment with `-`,
+leaving every other path exactly as it was:
+
+```
+"DELETE /api/v1/devices/-"          not  /api/v1/devices/yQDx…LCs=
+"GET /api/v1/payment/-/status"      not  /api/v1/payment/btc-3-EhV2…/status
+"GET /download"                     unchanged
+```
+
+Triage still sees that device deletions are 500ing. It never needed to see
+whose. The same leak existed a second time in uvicorn's own access line; see
+§7. Auditor verification:
+
+```bash
+sudo ./scripts/audit-verify.sh nginx-log-no-secret-paths
+grep -E '^log_format anon' -A2 /etc/nginx/sites-available/0trustvpn.com
+# Expect: $uri_anon, not $uri
+```
+
+### 4.1.2 Why there is no fail2ban jail on the web tier
+
+An auditor will look for one, so here is the reasoning rather than the
+absence. Our access log records `$remote_addr_anon` — the client address with
+its final octet zeroed, §4 above — and fail2ban bans what its filter
+extracts. A jail reading this log could therefore ban only a /24: the
+attacker plus up to 254 people who share their prefix, which on a mobile
+carrier or a university is a lot of customers.
+
+We keep the truncation and skip the jail. The web tier is rate-limited where
+the full address exists but is never written down: six nginx `limit_req_zone`
+zones (tightest on signup at 5r/m and the trial at 3r/m), and the admin
+login's own counter in `api/admin.py`, keyed on source and attempted
+username, held in memory and swept. Neither writes an address anywhere.
+
+fail2ban IS installed and configured, for sshd, on the control plane and on
+every mesh node — `config/fail2ban/0trust.local`, backend `systemd` because
+Ubuntu 24.04 ships no rsyslog and a node's journald is volatile by design.
+sshd logs the full source address to the journal, which never leaves the box
+and on a node does not survive a reboot.
 
 ### 4.2 Retention
 
-`logrotate.d/0trust` rotates the file daily and **keeps two days** with
-gzip compression. Anything older is gone. Auditor verification:
+`/etc/logrotate.d/0trust` rotates the file daily and **keeps two days** with
+gzip compression. Anything older is gone. This file is written by
+`scripts/install.sh`; this section described it for a long time before
+anything created it, and nginx's stock `/etc/logrotate.d/nginx` keeps
+fourteen weekly rotations — so the claim was out by about a factor of fifty.
+Auditor verification:
 
 ```bash
+cat /etc/logrotate.d/0trust          # Expect: daily, rotate 2
 ls -la /var/log/nginx/0trust-access.log*
 # Expect: current file + at most 2 .gz rotations
 ```
@@ -300,22 +409,211 @@ swapon --show
 # Expect: empty (no swap = no chance of paging private keys to disk)
 ```
 
+### 5.4 The control channel, and what routing it over Tor does and does not do
+
+Every mesh node checks in with the control plane every ~30 seconds.
+`ZTV_POLL_JITTER` varies that interval, which hides the **cadence** — nobody
+picks a metronome out of netflow. It does nothing about the **destination**.
+Each node opens a regular connection to the same control-plane address, so a
+party able to observe two nodes' uplinks — a hosting provider that happens to
+have two of them, or anyone sampling flow records at scale — can group the
+boxes into one system without decrypting a byte. Jitter is the wrong tool for
+that; the shared destination is the signal.
+
+`tor/scripts/control-onion.sh` stands up a second onion service for this, and
+`ZTV_CONTROL_PROXY` points meshd's control traffic through a local Tor SOCKS
+port at it. Each node then reaches its own guard relay and the real endpoint
+is inside the circuit, so there is no common destination to correlate on.
+
+Three properties are worth stating precisely, because each is a decision:
+
+- **The address is never published.** Unlike the browsing mirror in
+  `bootstrap.sh`, it appears on no page. It lives in each node's meshd env.
+- **It requires v3 client authorization.** A party who learns the address
+  anyway cannot fetch the descriptor without a key the operator issued. This
+  is the property the public onion cannot have and the reason `/api` stays off
+  that one.
+- **It is an allowlist of four endpoints**, not a proxy of the API. Only
+  `/api/v1/wg/peers`, `/wg/forwards`, `/node/heartbeat` and `/node/provision`
+  exist at that address; the admin dashboard and every customer route return
+  404 there. Verified by driving a real nginx with the generated block.
+
+**There is no fallback to a direct connection.** If Tor is unreachable the
+node stops syncing, keeps serving the tunnels it already has, and goes stale
+in the control plane where an operator can see it. A silent downgrade would
+put the shared-destination signal back on the wire at exactly the moment
+somebody was interfering with Tor, and nothing would report it — the same
+reasoning that makes the node's upstream DNS fail closed rather than retry in
+cleartext (§4d of the privacy policy).
+
+**What this does not do.** It does not make WireGuard undetectable. Customer
+tunnels still run plain WireGuard to the node's public IP, and DPI identifies
+that on sight. This hides the control plane's relationship to its nodes and
+nothing else. No page may imply otherwise.
+
+Auditor verification:
+
+```bash
+# On a node, with the transport enabled:
+grep ZTV_CONTROL_PROXY /etc/0trust/meshd.env     # Expect: a loopback SOCKS port
+journalctl -u 0trust-meshd | grep 'control='     # Expect: "via SOCKS5 …(no direct fallback)"
+ss -tnp | grep meshd                             # Expect: only the SOCKS port, never the control plane
+```
+
+### 5.5 The obfuscated transport, and what it does and does not conceal
+
+A node may optionally run `0trust-obfs`, a relay that lets a customer's
+WireGuard traffic reach it without carrying WireGuard's signature. It is off
+by default on the node (`install.sh --mode node --obfs-port <n>`) and off by
+default in the client (`0trust connect --obfuscate`, or the GUI switch), so
+the ordinary case is unchanged from everything above.
+
+**What it conceals.** WireGuard's handshake initiation is 148 bytes beginning
+`01 00 00 00`. Sealed in a Shadowsocks AEAD packet it is a random 32-byte
+salt followed by ciphertext and a tag, with no fixed bytes anywhere. A DPI
+box cannot classify the protocol.
+
+**What it does not.** Four things, each of which an auditor should confirm we
+state everywhere we mention the feature:
+
+| | |
+| --- | --- |
+| Not authentication | Every client on a node is handed the same relay key — that is what lets the relay open their packets. It is not a secret from anyone who can buy an account. WireGuard remains the only thing authenticating a customer, with or without this. |
+| Not traffic-analysis resistance | Packet sizes, timing and volume are unchanged. A flow to this node still looks like a flow to this node, in the same shape as before. |
+| Not a UDP-block bypass | UDP in, UDP out. A network dropping all outbound UDP drops this too. |
+| Not on by default | It costs an extra userspace hop at each end and 55 bytes of payload. A customer who is not being filtered gains nothing. |
+
+**What it logs: nothing.** The relay writes no file. Its unit is
+`ProtectSystem=strict` with no `ReadWritePaths`, so it has nowhere to write
+even if it tried, and this is deliberate — the only thing it could usefully
+record is which addresses talked to it, which is the log §3.3 says we do not
+keep. A packet that fails to authenticate is dropped in silence and counted
+nowhere: answering it, even with an error, would tell an unauthenticated
+prober that something speaks on that port.
+
+**Privilege.** The relay is a separate unit from meshd, running as a
+`DynamicUser` with `CAP_NET_BIND_SERVICE` and nothing else. meshd holds
+`CAP_NET_ADMIN` over WireGuard, nftables and routing; the relay parses bytes
+an unauthenticated stranger sent to a public port. Those two facts must not
+share a process.
+
+**The open-relay question, which an auditor should press on.** A stock
+Shadowsocks server forwards to whatever destination the packet names. Ours
+holds an allowlist of the node's own loopback WireGuard ports and forwards
+nowhere else; hostname destinations (SOCKS5 ATYP 3) are rejected outright, so
+it never performs a lookup for anybody; and `NewServer` refuses to start on an
+empty allowlist or one naming a non-loopback address. Without that, a key
+every customer holds would make this an open proxy sourced from our node's
+address.
+
+```bash
+# On a node, with the relay enabled:
+systemctl show 0trust-obfs -p CapabilityBoundingSet   # Expect: CAP_NET_BIND_SERVICE only
+systemctl show 0trust-obfs -p ReadWritePaths          # Expect: empty
+grep ZTV_OBFS_WG_PORTS /etc/0trust/obfs.env           # Expect: this node's ports only
+ss -lunp | grep 0trust-obfs                           # Expect: it is actually listening
+```
+
+The end-to-end behaviour is exercised by `tests/emulation/test_obfs.py`,
+which starts the real binary, pushes a real handshake initiation through the
+real client relay, and confirms both that it arrives and that the bytes on
+the wire do not begin `01 00 00 00`. The open-relay guard is checked by
+sending a packet naming a destination the relay was not told about and
+confirming nothing comes back — after first confirming that the allowlisted
+destination does answer, so the check cannot pass on a relay that forwards
+nothing at all.
+
+---
+
+### 5.6 Cryptography, and what a quantum computer would do to it
+
+Stated plainly because it is the question a careful customer asks and the
+answer is not reassuring: **0trust is not post-quantum secure.**
+
+What is in use:
+
+| Layer | Primitive | Against a quantum adversary |
+|---|---|---|
+| WireGuard handshake | Curve25519 ECDH | broken by Shor's algorithm |
+| WireGuard data | ChaCha20-Poly1305 | sound — 256-bit symmetric |
+| Device keypair | X25519 (`crypto/ecdh`) | broken by Shor |
+| Obfuscation relay | AES-256-GCM | sound |
+| Release / canary / support keys | Ed25519 | broken by Shor |
+| Backup encryption (`age`) | X25519 | broken by Shor |
+| Payment addresses | secp256k1 (BIP84) | broken by Shor |
+| TLS to the control plane | TLS 1.2/1.3, no curve pinned | whatever OpenSSL negotiates; on Ubuntu 24.04 that is classical |
+
+The symmetric half is fine: Grover's algorithm gives at best a square-root
+speedup, so a 256-bit key retains roughly 128-bit security. Every key
+exchange and signature above is classical, and that is where the exposure
+is.
+
+The threat this creates is **harvest now, decrypt later**: an adversary who
+can record traffic at a node's uplink today — the adversary §2.5 and §5.3 are
+written around — stores the ciphertext and decrypts it when a
+cryptographically relevant quantum computer exists. WireGuard's forward
+secrecy does not help, because every one of its two-minute rekeys is another
+Curve25519 exchange.
+
+**What we do about it: WireGuard's per-peer pre-shared key.** The control
+plane generates 32 bytes per device (`devices.psk`, from
+`secrets.token_bytes`, the same thing `wg genpsk` produces) and hands the
+same value to the client and to the exit node. WireGuard mixes it into the
+handshake, so recovering the Curve25519 private keys is no longer sufficient:
+an attacker needs the curve break *and* the PSK, and the PSK is never
+derivable from recorded traffic because it never appears in it.
+
+What that is not: real post-quantum security. The PSK reaches the client over
+TLS, which is itself classical, so an adversary who recorded the registration
+response *and* breaks TLS has both halves. It raises the cost from one break
+to two and removes the traffic-only path entirely. Genuine PQ protection
+needs a hybrid KEM — ML-KEM-768 alongside X25519 — which means Rosenpass in
+front of WireGuard or waiting for upstream, and is not what this is.
+
+The PSK is **per device and opt-in from the client side**, for a reason worth
+recording: WireGuard refuses the handshake outright when one side has a PSK
+and the other does not. There is no graceful degradation. So the node is told
+to expect one only after the client has declared it writes one
+(`supports_psk` on register and rotate), and a client that downgrades has its
+stored key cleared on the next registration. Configuring a PSK for a client
+that ignores it would produce a tunnel that comes up, reports success and
+passes nothing — worse than no PSK, and unattributable.
+
+Checked by `test_routing.py` [7b], which asserts that both ends receive the
+same key, that each device gets its own, that a reconnect does not change it,
+that rotation carries it through to the new exit, and that a downgrade clears
+it on the node side. Each of those goes red under a mutation that breaks the
+agreement between the two ends.
+
 ---
 
 ## 6. Control-plane database (SQLite)
 
 The full schema is in `api/main.py`. Tables and their content:
 
+Every table, not a selection — the four that were missing from this list were
+missing because they hold no customer data, and three of them had no retention
+at all as a result. An auditor reconciling this table against the schema in
+`api/main.py` should find each name here, with an answer.
+
 | Table | Customer-identifying content? | Retention |
 |-------|-------------------------------|-----------|
-| `accounts` | Token hash, plan, expiry | Lifetime of subscription; unpaid signups deleted after 7 days |
-| `devices` | Pubkey + customer label | Until removed or account expired 7+ days |
-| `invoices` | Amount, status, checkout URL | Account lifetime; failed invoices GC'd after 30 days |
+| `accounts` | Token hash, plan, expiry | Deleted 30 days after expiry — the refund window in terms.html §4; unpaid signups deleted after 7 days |
+| `devices` | Pubkey + customer label | Released 7 days after the account expires; deleted with the account |
+| `invoices` | Amount, status, checkout URL | Deleted with the account; failed invoices GC'd after 30 days |
 | `hop_pairs` | Entry/exit node refs, port | 24h auto-rotation |
 | `mesh_nodes` | Node ID, pubkey, public IP | Persistent for static nodes; ephemeral nodes pruned 1h after last heartbeat |
 | `provision_tokens` | Token hash + region/role | Burned on use; row deleted 24h after that |
-| `trial_grants` | A random nonce we generated | 24h — long enough that a solved stamp cannot be reused, then gone |
+| `trial_grants` | A random nonce we generated | 24h — long enough that a solved stamp cannot be reused, then gone. Detached from the account before the account is deleted, so a stamp cannot be redeemed twice |
 | `device_nodes` | Which nodes may see a device's pubkey | Rewritten on every connect; deleted with the device |
+| `notices` | The text of a message to one account, or to all | Deleted with the account it addresses |
+| `notice_reads` | That an account has read a notice | Deleted with the account |
+| `ops_events` | **No** — node ids, provider names and counts, never an account id | 90 days (`ZTV_OPS_EVENT_RETAIN_DAYS`) |
+| `admin_audit` | **No** — the operator's own actions on the dashboard | 365 days (`ZTV_ADMIN_AUDIT_RETAIN_DAYS`) |
+| `admin_sessions` | **No** — a hash of the operator's session cookie | Deleted a day after the session expires, and on the next login |
+| `admins` | **No** — the operator's username and password hash | For as long as the operator exists |
+| `settings` | **No** — deployment configuration the dashboard owns | For as long as the setting is set |
+| `address_index` | **No** — a single counter, the next derivation index | Permanent by necessity: reusing an index reuses a receive address |
 
 Two of these deserve a note, because "we keep the minimum" only means
 something if abandoned data actually leaves.
@@ -354,19 +652,50 @@ The API logs to journald via systemd. Configured retention:
 
 What gets logged:
 
-- **Uvicorn access lines** are disabled (`--no-access-log` would be
-  cleaner — currently filtered out at the log-format level).
-- **FastAPI route exceptions** include the route path but not request
-  bodies. Stack traces never include token values because the auth
-  dependency hashes tokens before they hit any logger.
-- **DB integrity errors** could conceivably leak a row's content; the
-  control plane wraps DB calls in narrow try/except blocks to prevent
-  this. See `api/main.py` lines [TODO]–[TODO].
+- **Uvicorn access lines are off** — `--no-access-log` in
+  `systemd/0trust-api.service`. This is a privacy control, not tidiness.
+  The access line is the request path, and two of our paths carry a secret
+  in the path itself: `DELETE /api/v1/devices/{pubkey}` is the customer's
+  WireGuard public key, and `GET /api/v1/payment/{invoice_id}/status` is a
+  bearer capability that returns a receive address and an amount owed.
+  Earlier revisions of this document said the access lines were "filtered
+  out at the log-format level". Nothing did any such filtering: the unit ran
+  uvicorn at `--log-level info`, and every device removal wrote that
+  customer's key into the journal, percent-encoded, for the seven days
+  `MaxRetentionSec` keeps. The claim is corrected here, the flag is in the
+  unit, and `audit-verify.sh api-no-access-log` fails if it is ever removed.
+- **FastAPI route exceptions** produce a Python traceback: the exception
+  type, its message, and the *source lines* of the frames. Not the frames'
+  local variables, and not the parameters bound into a SQL statement —
+  CPython's default traceback formatter emits neither. Request bodies are
+  not logged at all.
+- **DB integrity errors** surface as `sqlite3.IntegrityError`, whose message
+  names the constraint that failed — `UNIQUE constraint failed:
+  invoices.id`, `NOT NULL constraint failed: devices.pubkey`. The table and
+  the column, never the value. There is no exception handler suppressing
+  these and there does not need to be; the operator needs the traceback and
+  it carries no customer data.
+- **Account tokens** are hashed by the auth dependency before anything can
+  log them, so a token cannot reach the journal by way of a stack trace.
 
-Auditor verification:
+Auditor verification — run the two checks rather than typing a grep, because
+the grep most people reach for is the one that missed the leak above:
 
 ```bash
-journalctl -u 0trust-api --since "1 hour ago" | grep -iE "(token|pubkey|secret)"
+sudo ./scripts/audit-verify.sh api-log api-no-access-log
+# Expect: api-log-no-tokens PASS, api-log-no-pubkeys PASS,
+#         api-no-access-log PASS
+```
+
+`api-log-no-pubkeys` matches a 44-character WireGuard key wherever it
+appears and in either encoding — raw, or percent-encoded as it would arrive
+in a URL. It previously matched only the JSON shape `"pubkey": "…"`, which
+is the one place a key is never logged, since bodies are not. If you want to
+run it by hand:
+
+```bash
+journalctl -u 0trust-api --since "1 hour ago" \
+  | grep -oE '([A-Za-z0-9]|%2[BbFf]|[+/]){43}(=|%3[Dd])'
 # Expect: empty
 ```
 
@@ -430,6 +759,7 @@ is fixed; a backup cannot contain data the schema doesn't store.
 | Service | Hosted by | What it sees |
 |---------|-----------|--------------|
 | BTCPay Server | 0trust (separate host) | Crypto addresses, TX IDs, USD amounts. Sends webhook to control plane on settle. |
+| **Cloudflare** | Cloudflare, Inc. (US) | **Everything it carries, in clear.** TLS terminates at their edge, so for every request they front they see the URL, the headers and the visitor's real IP. For the marketing site that is which pages were read and from where. **If `/api/v1/` is served from a proxied hostname they also see `X-Account-Token` — the whole customer credential — and the admin session cookie and password on login.** The VPN tunnel is NOT in this path: it runs device → mesh node over WireGuard and never touches Cloudflare. Disclosed in privacy.html §5a. The origin restores the true client address from `CF-Connecting-IP` (`scripts/cloudflare-ips.sh`), trusted only from Cloudflare's published ranges, so rate limiting, the admin lockout and the anonymised log key on the visitor rather than an edge. Verified by `cdn-disclosed` and `cdn-realip-not-wildcard`. |
 | Let's Encrypt | LE / EFF | The domain `0trustvpn.com`. No customer data. |
 | DNS provider | (operator's choice) | DNS queries for `0trustvpn.com`. No customer data. |
 | Quad9 (`9.9.9.9`) | Upstream for the in-tunnel resolver, over DNS-over-TLS (RFC 7858, port 853), authenticated against `dns.quad9.net` | Customer DNS queries, sourced from the exit node's address. Not attributable to an account, and not readable by anyone between the node and Quad9. Configurable per deployment (`ZTV_DNS_TLS_UPSTREAM`); `ZTV_DNS_ENCRYPTED=0` reverts to cleartext UDP 53 and the resolver config says so in a comment. Verified by `node-dns-encrypted-upstream`. |
@@ -439,6 +769,35 @@ is fixed; a backup cannot contain data the schema doesn't store.
 | A Monero remote node (operator's choice) | Blocks for the view-only wallet to scan | That an IP is scanning the chain. It cannot see the wallet's keys, its balance, or which outputs are the operator's. Configured on `monero-wallet-rpc` itself (`--daemon-address`), not by the control plane. |
 | Hosting provider | (operator's choice) | Network metadata visible at the IP layer; no application data. |
 | cdnjs.cloudflare.com | n/a | RESOLVED — the landing page now self-hosts vendored JS from `/vendor/`. See `scripts/vendor-third-party.sh`. |
+| Web analytics | **none** | There is no analytics provider, no tag manager and no pixel, on any page including `/surf`. This is not an omission to be filled in later; see below. |
+
+### 9.1 Measurement, and what it deliberately cannot see
+
+An auditor should expect a commercial service to measure its funnel, and
+should ask what that measurement collects. The answer here is that the
+operations dashboard counts rows the service already holds, and nothing else:
+
+| Figure | Counted from | New data collected |
+|--------|--------------|--------------------|
+| Trials started / converted | `accounts.trial_started_at`, `accounts.plan` | none |
+| Paid without a trial | the same two columns | none |
+| Invoices created / settled | `invoices.status` | none |
+
+Both tables are documented in §3 and §6 and exist to deliver what a customer
+paid for. `accounts.trial_started_at` survives conversion, which is what makes
+trial-to-paid conversion knowable without adding a column — or a cookie.
+
+What the operator therefore **cannot** answer, and has no mechanism to
+answer: how many people visited any page, where they came from, what they
+clicked, or whether a given visitor ever returned. Measuring that needs
+either a third-party script or a per-visitor identifier, and the service has
+neither. privacy.html §5 states this to customers in the same terms.
+
+The honest limitation for an auditor to record: this arrangement is enforced
+by there being no code that does otherwise, not by a technical control. The
+checks that would notice one appearing are `no third parties` in
+`tests/emulation/test_site.py`, which fails on any off-origin script,
+stylesheet, image, icon or preconnect on any page, and the CSP.
 
 ---
 
@@ -490,6 +849,7 @@ document. If one fails, the claim above it is the one that needs answering.
 | `nginx-conf-exists` | nginx config present |
 | `nginx-no-user-agent` | Access log format does not include User-Agent |
 | `nginx-anonymizes-ip` | Access log uses anonymized client IP |
+| `nginx-log-no-secret-paths` | Access log collapses secret-bearing paths |
 
 **§5. MESH-NODE BEHAVIOR**
 
@@ -497,7 +857,11 @@ document. If one fails, the claim above it is the one that needs answering.
 |-------|--------------------|
 | `node-egress-filter` | Abuse egress filter is loaded (mesh nodes) |
 | `node-nat-table` | Exit NAT table is loaded (mesh nodes) |
+| `cdn-disclosed` | A CDN in front of the origin is disclosed to customers |
+| `cdn-realip-not-wildcard` | The CDN trust list cannot be the whole internet |
 | `node-dns-no-query-log` | In-tunnel resolver keeps no query log (mesh nodes) |
+| `node-dns-listening` | In-tunnel resolver is actually answering (mesh nodes) |
+| `node-code-current` | Node runs the code in the checkout, not an older copy (mesh nodes) |
 | `node-dns-encrypted-upstream` | Upstream DNS leaves the node over TLS (mesh nodes) |
 
 **§3. CONTROL-PLANE DATABASE**
@@ -506,6 +870,7 @@ document. If one fails, the claim above it is the one that needs answering.
 |-------|--------------------|
 | `db-no-abandoned-signups` | No unpaid signups retained past 7 days |
 | `db-no-stale-trial-nonces` | No trial nonces retained past 24h |
+| `db-no-stale-expired-accounts` | Expired accounts purged after the refund window |
 
 **§4. WEB-TIER**
 
@@ -538,6 +903,7 @@ document. If one fails, the claim above it is the one that needs answering.
 |-------|--------------------|
 | `api-log-no-tokens` | Recent API log has no account-token leakage |
 | `api-log-no-pubkeys` | Recent API log has no WireGuard pubkeys |
+| `api-no-access-log` | API unit does not log request paths |
 | `api-journald-retention` | journald retention ≤ 7 days |
 
 **§8. BACKUPS**
@@ -552,7 +918,7 @@ document. If one fails, the claim above it is the one that needs answering.
 | Check | What a pass proves |
 |-------|--------------------|
 | `no-cdnjs` | Landing page does not reference cdnjs or other CDNs |
-| `vendor-sri-pinned` | All vendored scripts have SRI integrity attributes |
+| `vendor-sri-pinned` | Vendored scripts carry SRI that matches the file |
 | `canary-fresh` | Warrant canary is within its published signing deadline |
 
 `tests/emulation/test_audit.py` asserts this table and the script cannot drift

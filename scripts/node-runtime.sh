@@ -93,6 +93,14 @@ EOF
 ztv_nat_ruleset() {
     local iface="$1"
     cat <<EOF
+# Replace the table, never add to it. \`nft -f\` with a bare \`table ... { }\`
+# APPENDS to one that already exists, and this runs on every enrolment — so a
+# node that had restarted eleven times was carrying eleven identical
+# masquerade pairs. Harmless to packets, unbounded over time, and a node is
+# built to reboot often. The no-op \`table\` line first is the standard idiom:
+# it creates the table when absent so the delete cannot fail on a fresh box.
+table inet ztv_nat
+delete table inet ztv_nat
 table inet ztv_nat {
   chain postrouting {
     type nat hook postrouting priority 100;
@@ -113,6 +121,9 @@ EOF
 # lose a VPS, and every rule here pre-empts one. See docs/ABUSE.md.
 ztv_egress_ruleset() {
     cat <<EOF
+# Replaced, not appended — see ztv_nat_ruleset above for why.
+table inet ztv_egress
+delete table inet ztv_egress
 table inet ztv_egress {
   chain forward {
     type filter hook forward priority 0; policy accept;
@@ -160,11 +171,27 @@ ztv_dnsmasq_conf() {
     cat <<EOF
 # 0trust mesh resolver. Managed by scripts/node-runtime.sh.
 
-# Answer ONLY on the mesh gateway. Without bind-interfaces dnsmasq would also
-# answer on the public address, turning the node into an open resolver — free
-# DNS amplification for whoever finds it, and an abuse report within the day.
+# Answer ONLY on the mesh gateway. Left to itself dnsmasq binds the wildcard
+# and would also answer on the public address, turning the node into an open
+# resolver — free DNS amplification for whoever finds it, and an abuse report
+# within the day.
+#
+# bind-dynamic rather than bind-interfaces, and the difference is the whole
+# resolver on this box. bind-interfaces binds the listed addresses ONCE, at
+# startup. The mesh gateway lives on wg0, which meshd creates AFTER enrolment
+# has configured and restarted dnsmasq, so that address never exists yet:
+# dnsmasq exits with "failed to create listening socket for 10.64.0.1: Cannot
+# assign requested address" and nothing ever starts it again. Customers then
+# connect to a tunnel whose only resolver is dead, and every name lookup
+# fails while the client reports itself connected.
+#
+# bind-dynamic watches for interfaces appearing and binds the address when
+# wg0 shows up. It still binds ONLY what listen-address names — verified on
+# a live kernel, where the socket table after the interface appears holds
+# 10.64.0.1:53 and nothing on 0.0.0.0 or the public address — so the
+# open-resolver property this comment exists for is unchanged.
 listen-address=$listen${listen6:+,$listen6}
-bind-interfaces
+bind-dynamic
 
 # Never consult /etc/resolv.conf (systemd-resolved's stub) or /etc/hosts:
 # the upstreams below are the whole story.
@@ -254,6 +281,29 @@ ztv_mesh_ip6() {
 # --- meshd environment -----------------------------------------------------
 # $1 control url  $2 node psk  $3 node id  $4 role  $5 iface  $6 port
 # $7 mesh gateway (CIDR)  $8 nft table name
+# ztv_obfs_env <key> <listen> <wg-ports>
+#
+# The relay's environment. The key is here and nowhere else on the node —
+# never an argument, because `ps` shows arguments to every account on the box.
+ztv_obfs_env() {
+    cat <<EOF
+ZTV_OBFS_KEY=$1
+ZTV_OBFS_LISTEN=$2
+ZTV_OBFS_WG_PORTS=$3
+EOF
+}
+
+# ztv_obfs_ports <wg-port>
+#
+# What the relay is allowed to forward to: this node's own WireGuard listener
+# and the multi-hop entry range, both on loopback. Derived in one place so the
+# relay's allowlist cannot drift from the ports the node actually opens —
+# a mismatch gives a customer a tunnel that never handshakes, with the node
+# heartbeating healthy throughout.
+ztv_obfs_ports() {
+    printf '%s,52000-59999\n' "$1"
+}
+
 ztv_meshd_env() {
     cat <<EOF
 CONTROL_URL=$1
@@ -268,5 +318,6 @@ MESH_NETWORK=$ZTV_CLIENT_NET
 MESH_NETWORK6=$ZTV_CLIENT_NET6
 ZTV_NFT_TABLE=$8
 POLL_INTERVAL=30
+${ZTV_CONTROL_PROXY:+ZTV_CONTROL_PROXY=$ZTV_CONTROL_PROXY}
 EOF
 }

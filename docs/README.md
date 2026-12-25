@@ -91,7 +91,7 @@ USER ──▶│ 0trust.  │ ───────────▶   │  Contr
 │   └── runbook.md            Operations playbook
 ├── mobile/
 │   ├── android/              Complete Kotlin/Compose app (wireguard-android)
-│   └── ios/                  Skeleton — out of scope for v0.1 (QR-export path)
+│   └── ios/                  SwiftUI app + WireGuardKit packet tunnel; never compiled
 ├── support/                  PGP-based support workflow
 │   ├── scripts/generate-key.sh    Generate support PGP key + WKD layout
 │   └── templates/auto-reply.txt   Auto-responder text
@@ -125,6 +125,7 @@ USER ──▶│ 0trust.  │ ───────────▶   │  Contr
     ├── LAUNCH.md             Concrete operator launch playbook
     ├── AUDIT.md              No-logs audit pack for third-party auditors
     ├── ABUSE.md              DMCA / spam / law-enforcement handling runbook
+    ├── REQUESTS.md           Data requests, deletions, refunds, breaches
     └── DR.md                 Disaster recovery procedures (6 scenarios)
 ```
 
@@ -164,9 +165,14 @@ FastAPI app on `127.0.0.1:8080`. Endpoints:
 | GET    | `/api/v1/health`                  | none            | Liveness probe                       |
 | GET    | `/api/v1/config`                  | none            | Public offer: trial length + label, device cap, currencies |
 
-**Token model.** A 16-char Crockford-base32 string in 4-char groups
-(e.g. `7K2M-9X4P-AQ8R-J3WN`) ≈ 80 bits of entropy. Stored only as SHA-256
-hash. There is no recovery flow — by design.
+**Token model.** A 16-char string in 4-char groups (e.g. `7K2M-9X4P-AQ8R-J3WN`)
+— exactly 80 bits of entropy, stored only as a SHA-256 hash. There is no
+recovery flow, by design. The alphabet is A-Z and 2-9 with I, O, 0 and 1
+removed, so a token read off a screen cannot be mistyped into a *different
+valid* one. That is close to Crockford base32 but not the same set: Crockford
+also drops L and U, which these tokens use. The separators and the case are
+cosmetic — the server strips and upper-cases before hashing, so every client
+takes a paste in any of those spellings.
 
 **Database.** SQLite (WAL mode) at `/var/lib/0trust/0trust.db`. Migrate to
 Postgres when you have >10k active accounts.
@@ -449,12 +455,24 @@ three jurisdictions baked in, auto-connect on boot, Material 3 dark
 theme matching the web design system. See `mobile/android/README.md`
 for build/sign/F-Droid/Play submission.
 
-**iOS deliberately out of scope.** The QR-export path works for iOS
-users with the official WireGuard app from the App Store. Building a
-branded iOS app requires the Apple Developer Program ($99/yr), explicit
-Apple approval of the Network Extension entitlement, and App Store
-review for VPN apps — all of which are real money and weeks of process.
-Revisit after launch when revenue justifies it.
+**iOS: the app is written, and nothing has compiled it.** `mobile/ios/`
+is a complete SwiftUI client with its own WireGuardKit packet-tunnel
+extension, generated from `project.yml` by XcodeGen and built by
+`mobile/ios/build.sh`. There is no Swift toolchain in the environment
+it was written in and SwiftUI and NetworkExtension have no Linux SDK,
+so the first `xcodebuild` on a Mac is the real gate — expect to fix
+compile errors there. `build.sh --check` runs the parts that do not
+need a Mac.
+
+What stands between that and the App Store is not engineering: the
+Apple Developer Program ($99/yr, organisation enrolment, which needs a
+D-U-N-S number), Apple's approval of the `packet-tunnel-provider`
+entitlement — not self-serve, weeks, and refusable — and App Review
+under Guideline 5.4. Those are on the Day 1 list in `docs/LAUNCH.md`
+precisely because they are the longest lead item and they ship last.
+Until they land, the QR-export path into the official WireGuard app is
+the supported way onto iOS, and `web/download.html` says so rather than
+advertising an app nobody can install.
 
 ### 7. Warrant canary (`canary/`)
 
@@ -570,12 +588,12 @@ report can reference specific findings.
 |-----------|------------|
 | Server seizure (single node) | Multi-hop: seizing the entry yields ciphertext + client IP; seizing the exit yields destinations but no client IP. Either way, no traffic correlation from one box. |
 | Server seizure (two nodes, collusion) | This is the unbreakable case — if the adversary controls both your entry and exit node, they can correlate. Mitigate by jurisdictional diversity and hop-pair rotation. |
-| Traffic correlation by ISP | WireGuard handshakes are timing-correlatable in principle. Mitigate with `PersistentKeepalive=25` (constant chatter) and consider obfuscation in v0.2. |
+| Traffic correlation by ISP | WireGuard handshakes are timing-correlatable in principle. `PersistentKeepalive=25` gives constant chatter so tunnel traffic does not idle in a pattern mirroring what you are doing. The optional obfuscated transport (`--obfuscate`) removes the protocol fingerprint but explicitly NOT this — sizes and timing are unchanged. Traffic-analysis resistance beyond keepalives is a research problem and we do not claim it. |
 | Identity linkage | No email/phone/name; tokens uncorrelated with payments. |
 | Payment trace | Bitcoin under the default `watch` provider, one freshly derived address per invoice, so payments here are not trivially linked to each other — but the chain is public and exchange KYC links coins to a person regardless. Monero, which would close that, needs BTCPay. web/privacy.html says exactly this. |
 | Subpoena | We genuinely have no user records to hand over. The peer table maps pubkey→mesh IP; nothing connects to a real identity. |
 | Rogue mesh node | Per-node PSK rotation; nodes can read peer/forward manifests but not account data, payment data, or token hashes. |
-| Web fingerprinting | Static HTML, no third-party JS (except qrcodejs, on the TODO list to self-host), strict CSP, anonymized logs. |
+| Web fingerprinting | Static HTML and no third-party origin at all: qrcodejs is served from `/vendor/`, the brand faces from `/fonts/`. CSP is `default-src 'self'` (`'unsafe-inline'` for style and script, because the pages carry inline blocks — external files with a nonce is the roadmap item, not self-hosting). The access log is anonymized to a /24 or /48, drops the User-Agent and the Referer, and collapses the two paths that carry a secret; two days' retention. Both the CSP header and the whole logging configuration were missing from the config `install.sh` generates until they were added — this row described the reference file, which the installer has never used. |
 | DoS on signup | Nginx rate limit: 5 signups/min/IP. |
 
 ## Deployment

@@ -151,10 +151,19 @@ try:
           sorted(set(regions["regions"][0]) - kt))
 
     pub = H.genkey()
+    # supports_psk, because the real Android client sends it — see the note
+    # in test_ios.py: without it the live peer has no preshared_key and the
+    # Kotlin model is checked against a shape no handset is served.
     st, reg = H.call("POST", "/api/v1/wg/register", headers=hdr, body={
-        "pubkey": pub, "device_name": "android-test", "region": "zur"})
+        "pubkey": pub, "device_name": "android-test", "region": "zur",
+        "supports_psk": True})
     check("wg/register responds", st == 200, reg)
     kt = serial_names(kotlin_class("WgRegisterResponse"))
+    # There is no exemption list any more. `mtu` and `obfuscation` were on
+    # one, on the reasoning that the app could not host a relay in its packet
+    # path; it can, the relay runs in the app process, and both keys are read.
+    # An exemption that stops being true is worse than none, because it keeps
+    # excusing the field long after the reason has gone.
     missing = set(reg) - kt
     check("WgRegisterResponse reads every key the API sends", not missing,
           sorted(missing))
@@ -173,7 +182,8 @@ try:
     req_fields = serial_names(kotlin_class("WgRegisterRequest"))
     st, _ = H.call("POST", "/api/v1/wg/register", headers=hdr,
                    body={k: {"pubkey": H.genkey(), "device_name": "shape-test",
-                             "region": "zur", "exit_region": None}[k]
+                             "region": "zur", "exit_region": None,
+                             "supports_psk": True}[k]
                          for k in req_fields})
     check("a body built from WgRegisterRequest's own field names is accepted",
           st == 200, f"HTTP {st} — the request type names fields the API does not")
@@ -452,6 +462,69 @@ try:
                    if produced else "?"
         check("the download page links the file the build produces",
               offered == expected, f"page offers {offered}, build writes {expected}")
+
+    print("\n[7b] sideloading Android, and the token that cannot be recovered")
+    dl_a = open(os.path.join(H.REPO, "web", "download.html")).read().lower()
+    check("the page prepares people for the unknown-sources refusal",
+          "unknown source" in dl_a and "install apps" in dl_a,
+          "the APK link is right there and Android refuses the first attempt; "
+          "an unexplained refusal reads as a broken download")
+    # The sharpest one, and specific to this product: the account token is
+    # unrecoverable by design, so a forced uninstall is not an inconvenience.
+    check("and tells them to write the token down BEFORE installing",
+          "write your account token down" in dl_a,
+          "the token is the only credential and nobody can recover it — not "
+          "even the operator. Uninstalling the app destroys it, and an "
+          "Android update signed with a different key forces exactly that.")
+    # The keystore is what makes that risk real, so the launch checklist has
+    # to name it — generate-keys.sh does not produce it.
+    launch = open(os.path.join(H.REPO, "docs", "LAUNCH.md")).read().lower()
+    check("the launch checklist names the Android keystore",
+          "keystore" in launch and "keytool" in launch,
+          "generate-keys.sh does not make this one — it comes from the JDK, "
+          "and nothing listed it")
+    check("and says what losing it costs the CUSTOMER",
+          "account token" in launch and "uninstall" in launch,
+          "losing it is not just an ops inconvenience: customers would have "
+          "to uninstall to update, and that destroys their account")
+
+    print("\n[8] the unsigned-Windows decision, and the page that carries it")
+    # 0trust ships the MSI without an Authenticode certificate. That is a
+    # decision, not an oversight — but it lands on the customer as a
+    # SmartScreen block and an "Unknown publisher" box, and a privacy product
+    # that lets people meet that unprepared has taught them to click through
+    # scary warnings. So the page has to say it BEFORE they download.
+    dl = open(os.path.join(H.REPO, "web", "download.html")).read()
+    low = dl.lower()
+    check("the download page warns Windows users before they download",
+          "smartscreen" in low and "unknown publisher" in low,
+          "an unexplained warning on first run is how customers learn to "
+          "ignore the ones that matter")
+    check("and tells them how to get past it",
+          "run anyway" in low, dl[:200])
+    check("and points at the check that DOES prove the bytes",
+          "checksums signed with our pgp key" in low
+          or ("pgp" in low and "checksum" in low),
+          "with no code signature the PGP-signed SHA256SUMS is the only "
+          "integrity check a customer has left")
+
+    # The two must move together. If the MSI is ever signed, this page has to
+    # stop apologising for a warning that no longer appears — that is
+    # claim-vs-reality drift in the other direction, and nothing else would
+    # catch it.
+    build = open(os.path.join(H.REPO, "installer", "windows", "build.ps1")).read()
+    apologises = "smartscreen" in low
+    has_ack = "-UnsignedOnPurpose" in build or "UnsignedOnPurpose" in build
+    check("build.ps1 has a way to say unsigned was deliberate", has_ack,
+          "otherwise every build ends in a red 'do not ship', which is right "
+          "for an accident and wrong for a decision")
+    check("and it still shouts by default, for whoever did NOT mean it",
+          "Do not ship these unless" in build, build[-400:])
+    check("the page's warning and the unsigned build agree with each other",
+          apologises,
+          "download.html no longer warns about SmartScreen. If the MSI is now "
+          "signed that is correct — delete this check with it. If it is not, "
+          "customers meet the warning with no explanation.")
 
 finally:
     H.shutdown()

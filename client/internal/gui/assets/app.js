@@ -7,6 +7,7 @@ const $ = (id) => document.getElementById(id);
 // True when the kill-switch setting has changed under a tunnel that is
 // already up, so the running tunnel does not yet reflect it.
 let ksPending = false;
+let obPending = false;
 
 let state = null;
 let pollHandle = null;
@@ -40,6 +41,37 @@ function render() {
   // what the client will actually write on the next connect. ksPending
   // carries the one thing state cannot tell us — that the running tunnel was
   // built before the setting changed, so the change is not in force yet.
+  // The toggle shows the SETTING; the hint shows what is actually running.
+  // They disagree whenever the node this tunnel landed on has no relay, and
+  // the honest thing is to show both rather than let the tick mark imply a
+  // property the traffic does not have.
+  const ob = $('ob-toggle'), obLabel = $('ob-label'), obHint = $('ob-hint');
+  if (ob) {
+    ob.checked = !!state.obfuscate;
+    obLabel.textContent = state.obfuscate ? 'on' : 'off';
+    if (state.relay_active) {
+      obHint.textContent =
+        'On — packets are sealed so this does not look like WireGuard. ' +
+        'Slower. It does not hide who you are connected to, or how much.';
+    } else if (state.obfuscate && state.tunnel_up) {
+      obHint.textContent =
+        'Requested, but this node runs no relay — the tunnel is connected ' +
+        'directly and IS identifiable as WireGuard.';
+    } else if (state.obfuscate) {
+      obHint.textContent =
+        'Will be used on the next connect, if the node you land on offers it.';
+    } else {
+      obHint.textContent =
+        'Off — full speed. Deep packet inspection can identify this as a ' +
+        'VPN. Turn on only if your network filters WireGuard.';
+    }
+    if (obPending) {
+      obHint.textContent =
+        'Saved — applies on the next connect. The running tunnel still uses ' +
+        'the transport it was built with.';
+    }
+  }
+
   const ks = $('ks-toggle'), ksLabel = $('ks-label'), ksHint = $('ks-hint');
   if (ks) {
     ks.checked = !!state.kill_switch;
@@ -118,9 +150,15 @@ function render() {
   $('kv-exp').textContent = state.expires_at
     ? new Date(state.expires_at * 1000).toISOString().slice(0, 10)
     : '—';
-  const cap = state.max_devices || 8;
+  // No `|| 8`. The cap is 8 paid and 2 on trial, and printing the paid
+  // number when the API did not send one told trial customers they had six
+  // slots spare until the next register returned 409 — CLAUDE.md's recurring
+  // bug class #11, which has shipped three times. If max_devices is absent,
+  // say so rather than guessing.
   $('kv-dev').textContent =
-    state.device_count != null ? `${state.device_count} / ${cap}` : '—';
+    state.device_count == null ? '—'
+      : state.max_devices ? `${state.device_count} / ${state.max_devices}`
+      : `${state.device_count}`;
 }
 
 function formatRotate(ts) {
@@ -176,8 +214,17 @@ function toast(msg, kind = 'info') {
 
 async function refresh() {
   try {
+    const was = state && state.logged_in;
     state = await api('/api/state');
     render();
+    // The signed-out -> signed-in transition, detected in ONE place rather
+    // than bolted onto each button that can cause it. There are two today
+    // (sign in, claim a trial) and adding a third should not be a chance to
+    // forget this. Notices are on a 120-second timer, so without it a
+    // customer who signs in, reads their expiry and closes the window inside
+    // two minutes never saw the renewal warning sweep.py posted — and that
+    // banner is the only way one reaches anyone.
+    if (!was && state.logged_in) refreshNotices();
   } catch (e) {
     console.warn('state poll failed:', e);
   }
@@ -206,11 +253,20 @@ let noticeHandle = null;
 async function refreshNotices() {
   const box = $('notices');
   if (!box) return;
+  // Signed out, there is nothing to ask for and nowhere to show it. This used
+  // to fire on every cold start before anyone had logged in, which 401'd and
+  // put a red line in the console on every single session — noise that hides
+  // the errors worth seeing.
+  if (!state || !state.logged_in) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
   let list;
   try {
     list = await api('/api/notices');
   } catch (e) {
-    return;   // not signed in, or the control plane is unreachable
+    return;   // the control plane is unreachable; try again on the next poll
   }
   if (!Array.isArray(list) || list.length === 0) {
     box.classList.add('hidden');
@@ -284,7 +340,7 @@ $('login-btn').addEventListener('click', async () => {
   try {
     await api('/api/login', { method: 'POST', body: JSON.stringify({ token }) });
     toast('Signed in');
-    await refresh();
+    await refresh();   // picks up notices on the transition
   } catch (e) {
     $('login-err').textContent = e.message;
     $('login-err').classList.remove('hidden');
@@ -298,6 +354,7 @@ $('logout-btn').addEventListener('click', async () => {
     toast('Signed out');
     state = { logged_in: false };
     render();
+    refreshNotices();   // clears the banner; the next account's are not these
   } catch (e) {
     toast(e.message, 'error');
   }
@@ -317,6 +374,7 @@ $('toggle-btn').addEventListener('click', async () => {
       };
       const r = await api('/api/connect', { method: 'POST', body: JSON.stringify(body) });
       ksPending = false;   // this tunnel was built with the current setting
+      obPending = false;
       toast(r.multihop ? `Connected — multi-hop via ${r.entry_node} → ${r.exit_node}` : 'Connected');
     }
     await refresh();
@@ -434,9 +492,12 @@ async function loadDevices() {
     return;
   }
 
-  const cap = (state && state.max_devices) || 8;
+  // Same reason as kv-dev above: never substitute the paid cap for a cap the
+  // control plane did not send.
+  const cap = state && state.max_devices;
   $('devices-count').textContent =
-    `${devices.length} of ${cap} slots used` +
+    (cap ? `${devices.length} of ${cap} slots used`
+         : `${devices.length} registered`) +
     (state && state.plan === 'trial' ? ' (trial)' : '');
 
   list.textContent = '';
@@ -499,6 +560,144 @@ $('devices-btn').addEventListener('click', async () => {
 });
 $('devices-close').addEventListener('click', () => {
   $('devices-modal').classList.add('hidden');
+});
+
+// ---------------------------------------------------------------------------
+// Extend subscription
+// ---------------------------------------------------------------------------
+//
+// The renewal warning reaches the customer here — this window is the only
+// place a notice is shown on desktop — and until now there was nothing to do
+// about it from here. The terms and prices are read from /api/config, never
+// written into this file: the same constant copied into four clients is how
+// the device cap came to be wrong in three of them.
+
+let topupPoll = null;
+
+function stopTopupPoll() {
+  if (topupPoll) { clearInterval(topupPoll); topupPoll = null; }
+}
+
+$('topup-btn').addEventListener('click', async () => {
+  const panel = $('topup-panel'), terms = $('topup-terms');
+  $('topup-err').classList.add('hidden');
+  $('topup-detail').classList.add('hidden');
+  terms.textContent = '';
+  panel.classList.remove('hidden');
+
+  let pricing = [];
+  try {
+    const cfg = await (await fetch('/api/config')).json();
+    pricing = (cfg && cfg.pricing) || [];
+  } catch (e) { /* handled below */ }
+
+  if (!pricing.length) {
+    // No invented fallback. A wrong price here is a customer sending the
+    // wrong amount, and the invoice is what decides it anyway.
+    $('topup-err').textContent =
+      'Could not reach the control plane for current prices. Try again, ' +
+      'or renew on the website with the same account token.';
+    $('topup-err').classList.remove('hidden');
+    return;
+  }
+  for (const t of pricing) {
+    const b = document.createElement('button');
+    b.className = 'btn-ghost';
+    b.textContent = `${t.months} month${t.months === 1 ? '' : 's'} — $${t.usd}`;
+    b.addEventListener('click', () => openInvoice(t.months, b));
+    terms.appendChild(b);
+  }
+});
+
+async function openInvoice(months, btn) {
+  const err = $('topup-err'), detail = $('topup-detail');
+  err.classList.add('hidden');
+  // Disable every term while one is in flight. Two clicks here is two
+  // invoices, and the customer pays whichever they happen to send to.
+  const all = [...$('topup-terms').querySelectorAll('button')];
+  all.forEach(b => b.disabled = true);
+  // Remember the real label. The finally below used to rebuild it as
+  // `${months} months`, dropping the "— $13" the button was created with, so
+  // clicking a term once left it permanently cheaper-looking than its
+  // neighbours and the customer could no longer see what it cost.
+  const label = btn.textContent;
+  btn.textContent = 'opening…';
+  try {
+    const r = await api('/api/topup', {
+      method: 'POST', body: JSON.stringify({ months }),
+    });
+    const m = (r.methods && r.methods[0]) || null;
+    $('topup-amount').textContent = m && m.amount
+      ? `Send ${m.amount} ${m.currency}  ($${r.amount_usd} for ${months} month${months === 1 ? '' : 's'})`
+      : `$${r.amount_usd} for ${months} month${months === 1 ? '' : 's'}`;
+    if (m && m.address) {
+      $('topup-address').value = m.address;
+      $('topup-address').classList.remove('hidden');
+    } else if (r.checkout_url) {
+      $('topup-address').value = r.checkout_url;
+    } else {
+      throw new Error('this deployment returned no way to pay');
+    }
+    detail.classList.remove('hidden');
+    $('topup-status').textContent = 'waiting for payment…';
+    stopTopupPoll();
+    topupPoll = setInterval(() => pollInvoice(r.invoice_id), 20000);
+    pollInvoice(r.invoice_id);
+  } catch (e) {
+    err.textContent = e.message;
+    err.classList.remove('hidden');
+  } finally {
+    all.forEach(b => b.disabled = false);
+    btn.textContent = label;
+  }
+}
+
+async function pollInvoice(id) {
+  try {
+    const s = await (await fetch(
+      '/api/topup/status?invoice=' + encodeURIComponent(id))).json();
+    const settled = /settled|paid|complete/i.test(s.status || '');
+    $('topup-status').textContent = settled
+      ? 'Paid — your account has been extended.'
+      : (s.required
+          ? `Payment ${s.status} — ${s.confirmations} of ${s.required} `
+            + `confirmations so far.`
+          : `Payment ${s.status || 'not seen yet'} — still watching.`);
+    if (settled) { stopTopupPoll(); await refresh(); }
+  } catch (e) { /* transient; the next tick tries again */ }
+}
+
+$('topup-close').addEventListener('click', () => {
+  // Stopping the poll does NOT cancel the invoice, and the panel says so.
+  stopTopupPoll();
+  $('topup-panel').classList.add('hidden');
+});
+
+// ---------------------------------------------------------------------------
+// DPI protection (obfuscation)
+// ---------------------------------------------------------------------------
+
+$('ob-toggle').addEventListener('change', async (e) => {
+  const want = e.target.checked;
+  const hint = $('ob-hint');
+  e.target.disabled = true;
+  try {
+    await api('/api/obfuscate', {
+      method: 'POST', body: JSON.stringify({ enabled: want }),
+    });
+    // Same reasoning as the kill switch: the transport is chosen when the
+    // tunnel is built, so flipping it under a live one would mean dropping
+    // the connection of someone who clicked a checkbox.
+    obPending = !!(state && state.tunnel_up);
+    toast(want ? 'DPI protection enabled' : 'DPI protection disabled');
+  } catch (err) {
+    e.target.checked = !want;
+    obPending = false;
+    hint.textContent = err.message;
+  } finally {
+    e.target.disabled = false;
+    await refresh();
+  }
 });
 
 // ---------------------------------------------------------------------------

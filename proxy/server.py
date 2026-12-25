@@ -37,7 +37,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 
 from guards import (
     ALLOWED_METHODS, FETCH_TIMEOUT, MAX_BODY_BYTES, MAX_REDIRECTS,
-    Blocked, check_url, content_type_allowed,
+    Blocked, check_url, content_type_allowed, pinned_opener, vet,
 )
 from rewrite import rewrite_css, rewrite_html
 
@@ -166,10 +166,16 @@ def fetch(url: str, method: str = "GET") -> tuple[str, bytes, str, int]:
     Fetch a vetted URL, following redirects manually with a guard check on
     each hop. Returns (final_url, body, content_type, status).
     """
-    opener = urllib.request.build_opener(_NoRedirect)
     current = url
     for _ in range(MAX_REDIRECTS + 1):
-        current = check_url(current, BLOCKLIST)
+        # vet() returns the addresses it approved, and the opener is built to
+        # connect to one of them. check_url() alone resolved the name, vetted
+        # it, and then let urllib resolve it a second time — so a domain
+        # serving a short TTL could answer publicly for the check and
+        # 169.254.169.254 for the fetch. Vetting an address and then
+        # connecting to whatever DNS says next is not vetting.
+        current, addrs = vet(current, BLOCKLIST)
+        opener = pinned_opener(addrs[0], _NoRedirect)
         req = urllib.request.Request(
             current, method=method,
             headers={
@@ -194,8 +200,26 @@ def fetch(url: str, method: str = "GET") -> tuple[str, bytes, str, int]:
             current = urllib.parse.urljoin(current, e.location)
             continue
         except urllib.error.HTTPError as e:
-            body = e.read(MAX_BODY_BYTES)
-            return current, body, e.headers.get("Content-Type", "text/html"), e.code
+            # An error response is still a response, and it gets the same
+            # rails. This branch used to return the origin's Content-Type
+            # unchecked, so any site could hand us a payload of any type by
+            # serving it with a 404: application/pdf, application/zip,
+            # video/mp4, application/octet-stream — none of which the success
+            # path will carry — and we would serve it from our own origin.
+            # The CSP's `script-src 'none'` is what kept that from being an
+            # XSS on 0trustvpn.com rather than anything on this path, and a
+            # security rail that only holds on 2xx is not a rail.
+            ct = e.headers.get("Content-Type", "text/html")
+            if not content_type_allowed(ct):
+                raise Blocked(
+                    f"The proxy does not serve {ct.split(';')[0]} content")
+            # One byte past the cap, as above, so an oversized body is
+            # refused rather than silently truncated and rendered as though
+            # it were the whole page.
+            body = e.read(MAX_BODY_BYTES + 1)
+            if len(body) > MAX_BODY_BYTES:
+                raise Blocked("That page is larger than the 5 MB proxy limit")
+            return current, body, ct, e.code
         except urllib.error.URLError as e:
             raise Blocked(f"Could not reach that site ({e.reason})")
         except TimeoutError:
@@ -415,8 +439,23 @@ def healthz():
     return {"status": "ok", "ts": int(time.time())}
 
 
+# Deliberately `def`, not `async def`.
+#
+# The body of this handler blocks: fetch() is urllib, and it will sit on a
+# socket for FETCH_TIMEOUT (12s) per hop across up to MAX_REDIRECTS+1 hops,
+# then read up to 5 MB from whatever trickle the origin is sending. As an
+# `async def` all of that ran ON the event loop, so a single visitor pointing
+# ?url= at a slow host froze that worker — every other visitor's request,
+# including the front page, waited behind it. Two of them (the unit runs
+# --workers 2) took /surf down completely, from an unauthenticated GET that
+# anybody can send. This is the most exposed thing we run and the cheapest
+# possible denial of service against it.
+#
+# A plain `def` hands the whole handler to Starlette's threadpool, so a slow
+# origin occupies one thread instead of the entire worker. trial_label()'s
+# 2s call to the control plane rides along in the same thread.
 @app.get(PREFIX, response_class=HTMLResponse)
-async def surf(request: Request):
+def surf(request: Request):
     raw = request.query_params.get("url", "").strip()
     if not raw:
         return page("Surf", f"""

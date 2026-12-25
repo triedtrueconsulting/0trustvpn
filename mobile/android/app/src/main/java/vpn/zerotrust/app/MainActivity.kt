@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -118,6 +119,7 @@ class MainActivity : ComponentActivity() {
                             onDisconnect = { requestDisconnect() },
                             onSelectEntry = { viewModel.selectEntry(it) },
                             onSelectExit = { viewModel.selectExit(it) },
+                            onSetObfuscate = { viewModel.setObfuscate(it) },
                             onLogout = { viewModel.logout() },
                             onRefreshDevices = { viewModel.refreshDevices() },
                             onRemoveDevice = { viewModel.removeDevice(it) },
@@ -162,10 +164,26 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             state.registerDevice().fold(
                 onSuccess = { cfg ->
-                    val text = cfg.toLibraryConfig().toWgQuickString()
-                    ZeroTrustVpnService.connect(this@MainActivity, text)
+                    // Rendering the config can still throw — a malformed
+                    // AllowedIPs set, an endpoint the library rejects — and
+                    // by this point registerDevice may already have started
+                    // the obfuscation relay. Without this the service is
+                    // never told to connect, so nothing ever tells the relay
+                    // to stop, and it sits holding a socket to the node with
+                    // no tunnel in front of it.
+                    runCatching { cfg.toLibraryConfig().toWgQuickString() }.fold(
+                        onSuccess = { text ->
+                            ZeroTrustVpnService.connect(this@MainActivity, text)
+                        },
+                        onFailure = { err ->
+                            ObfsRelayHolder.stop()
+                            state.updateTunnelState(
+                                ConnState.Failed, err.message ?: "bad tunnel config")
+                        },
+                    )
                 },
                 onFailure = { err ->
+                    ObfsRelayHolder.stop()
                     state.updateTunnelState(ConnState.Failed, err.message ?: "register failed")
                 },
             )
@@ -274,6 +292,7 @@ fun MainScreen(
     onDisconnect: () -> Unit,
     onSelectEntry: (String) -> Unit,
     onSelectExit: (String?) -> Unit,
+    onSetObfuscate: (Boolean) -> Unit,
     onLogout: () -> Unit,
     onRefreshDevices: () -> Unit,
     onRemoveDevice: (String) -> Unit,
@@ -318,6 +337,7 @@ fun MainScreen(
             ui = ui,
             onSelectEntry = onSelectEntry,
             onSelectExit = onSelectExit,
+            onSetObfuscate = onSetObfuscate,
         )
         AccountCard(ui = ui)
         DevicesCard(
@@ -411,6 +431,7 @@ private fun RoutingCard(
     ui: UiState,
     onSelectEntry: (String) -> Unit,
     onSelectExit: (String?) -> Unit,
+    onSetObfuscate: (Boolean) -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -461,6 +482,45 @@ private fun RoutingCard(
                         if (multihop) "Traffic enters one country, exits another"
                         else "Single-hop — your tunnel terminates at the entry node",
                         color = ZT_InkFnt,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(
+                    checked = ui.obfuscate,
+                    onCheckedChange = onSetObfuscate,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = ZT_Amber,
+                        checkedTrackColor = ZT_BgElev,
+                        checkedBorderColor = ZT_Amber,
+                    ),
+                )
+                Spacer(Modifier.width(12.dp))
+                Column {
+                    Text("DPI protection", color = ZT_Ink, fontSize = 15.sp)
+                    // The switch shows the SETTING; this line shows what is
+                    // actually happening. They disagree whenever the node
+                    // this tunnel landed on runs no relay, and showing only
+                    // the switch would let a tick mark imply the traffic is
+                    // unrecognizable when it is plain WireGuard.
+                    Text(
+                        when {
+                            ui.obfuscationActive ->
+                                "On — packets are sealed, so this does not look " +
+                                "like WireGuard. Slower."
+                            ui.obfuscate && ui.tunnel == ConnState.Connected ->
+                                "Requested, but this node runs no relay — connected " +
+                                "directly and identifiable as WireGuard."
+                            ui.obfuscate ->
+                                "Applies on the next connect, if the node you land " +
+                                "on offers it."
+                            else ->
+                                "Off — full speed. Your network can tell this is a VPN."
+                        },
+                        color = if (ui.obfuscate && !ui.obfuscationActive &&
+                                    ui.tunnel == ConnState.Connected) ZT_Terra else ZT_InkFnt,
                         fontSize = 12.sp,
                     )
                 }
@@ -559,6 +619,20 @@ private fun AccountCard(ui: UiState) {
             kv("Devices", if (acct.maxDevices > 0)
                               "${acct.deviceCount} / ${acct.maxDevices}"
                           else "${acct.deviceCount}")
+
+            // Where to renew. The desktop client can open an invoice itself
+            // (`0trust topup`); this app deliberately does not, because a
+            // purchase flow for a subscription inside a store app is a
+            // decision with App Store and Play billing consequences that
+            // belong to the operator, not to this code. What it must not do
+            // is show a countdown to zero and leave the customer to work out
+            // what to do about it — the service's own expiry notice names
+            // this address, so the app says the same thing.
+            Text(
+                "Renew at 0trustvpn.com with this same token — paid time " +
+                "stacks on whatever is left, and nothing needs reinstalling.",
+                color = ZT_InkDim, fontSize = 12.sp,
+            )
         }
     }
 }
@@ -693,8 +767,30 @@ private fun DevicesCard(
  * warning is amber, urgent is terracotta — the same three the control plane
  * stores and the desktop GUI renders.
  */
+/**
+ * The renewal link out of a notice body, or null.
+ *
+ * The phone shows the sweeper's expiry warning and had nowhere to send the
+ * customer: no command line for `0trust topup`, and the website's Begin flow
+ * opens a NEW account rather than extending this one. The control plane now
+ * names a page in the notice itself, so the URL is read from the message
+ * rather than written down a second time here — change it in sweep.py and the
+ * app follows.
+ *
+ * Deliberately narrow: our own host only, and a path of unreserved characters
+ * only. A notice is operator-supplied text, and a banner that will open any
+ * URL a message asks it to is a phishing surface handed to whoever can post
+ * one. No '@', so the host cannot be turned into userinfo for somewhere else.
+ */
+private val NOTICE_LINK = Regex("""0trustvpn\.com(/[A-Za-z0-9/_.-]*)""")
+
+internal fun noticeLink(body: String): String? =
+    NOTICE_LINK.find(body)?.let { "https://0trustvpn.com" + it.groupValues[1] }
+
 @Composable
 private fun NoticeBanner(notice: NoticeResponse, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val link = remember(notice.body) { noticeLink(notice.body) }
     val accent = when (notice.severity) {
         "urgent"  -> ZT_Terra
         "warning" -> ZT_Amber
@@ -726,6 +822,22 @@ private fun NoticeBanner(notice: NoticeResponse, onDismiss: () -> Unit) {
             if (notice.body.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
                 Text(notice.body, color = ZT_InkDim, fontSize = 12.sp)
+            }
+            if (link != null) {
+                Spacer(Modifier.height(8.dp))
+                TextButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(link))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }
+                    },
+                    contentPadding = PaddingValues(0.dp),
+                ) {
+                    Text("Open $link", color = ZT_Amber, fontSize = 12.sp,
+                         fontWeight = FontWeight.SemiBold)
+                }
             }
         }
         TextButton(onClick = onDismiss) {

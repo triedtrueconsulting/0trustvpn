@@ -71,6 +71,33 @@ ENV["RELEASE_SIGNER_KEY"] = fpr
 # <pre> block and invents artifacts like "0trust-0.1.0-linux-amd64</pre>". The
 # same greediness was in release.sh's own extraction and would have made it
 # refuse every release.
+print("\n[0] the release pipeline's own output directories stay out of git")
+# release.sh documents staging/ as where artifacts built on OTHER hosts get
+# dropped — the MSI from a Windows box, the APK from a build machine — and
+# releases/<version>/ as its own output. Following that runbook must not
+# commit binaries.
+#
+# The rule used to be per-extension (*.deb, *.AppImage, *.exe), which is the
+# worst possible state: a staged .deb was ignored while the APK and the bare
+# Linux/macOS binaries beside it were not, so the file types nobody had
+# thought to list were exactly the ones that got through, silently, into a
+# public repo. Found by doing it — a `git add -A` committed two APKs, 53MB,
+# and pushed them.
+#
+# Checked with git itself rather than by reading .gitignore, because what
+# matters is the decision git actually makes.
+for d, why in (("staging", "artifacts built on other hosts are dropped here"),
+               ("releases", "release.sh writes its output here")):
+    probes = [f"{d}/0trust-0.1.0.apk", f"{d}/0trust-0.1.0-linux-amd64",
+              f"{d}/0trust-0.1.0-x64.msi", f"{d}/SHA256SUMS",
+              f"{d}/0.1.0/0trust-0.1.0-linux-arm64"]
+    missed = [p for p in probes
+              if subprocess.run(["git", "check-ignore", "-q", p],
+                                cwd=H.REPO).returncode != 0]
+    check(f"{d}/ is ignored wholesale ({why})", not missed,
+          f"git would commit: {missed} — an extension-by-extension rule lets "
+          f"through whatever nobody listed")
+
 page = open(os.path.join(H.REPO, "web", "download.html")).read()
 MANIFEST = {"SHA256SUMS", "SHA256SUMS.asc", "pubkey.asc", "build-info.txt"}
 offered = sorted(set(re.findall(r'/releases/[\d.]+/([A-Za-z0-9._+-]+)', page))
@@ -154,12 +181,88 @@ if r.returncode == 0:
 
     print("\n[4] verify-release.sh, the way a customer runs it")
     v = run(["./scripts/verify-release.sh", "--release-dir", RELEASE_DIR], cwd=WORK)
-    check("the release verifies", v.returncode == 0,
-          (v.stdout[-800:] + v.stderr[-800:]))
-    check("and says so", "VERIFIED" in v.stdout, v.stdout[-300:])
-    check("it counts every artifact, not just the binaries",
-          f"all {len(listed)} files match" in v.stdout,
-          v.stdout[-300:])
+    check("every artifact's checksum matches",
+          f"{len(listed)} file(s) match" in v.stdout,
+          v.stdout[-400:] + v.stderr[-400:])
+    check("no artifact is reported missing when they are all here",
+          "not in this directory" not in v.stdout, v.stdout[-300:])
+    # Exit 2, not 0, while EXPECTED_KEY is a placeholder — see [6].
+    check("it does not report success it did not establish",
+          v.returncode == 2,
+          f"rc={v.returncode}: with no fingerprint pinned, check 3 of the "
+          f"three this script advertises did not run")
+
+    print("\n[4b] the customer who downloaded ONE binary")
+    # The realistic case, and the documented default ("verify ./0trust-*").
+    # sha256sum -c checks every file the manifest names, so five absent
+    # platforms produced "one or more files don't match SHA256SUMS" — which
+    # reads as tampering, on an untampered download. A verifier that cries
+    # wolf on the normal case is one people stop running.
+    partial = os.path.join(WORK, "partial")
+    os.makedirs(partial, exist_ok=True)
+    for f in ("SHA256SUMS", "SHA256SUMS.asc", "pubkey.asc"):
+        shutil.copy(os.path.join(RELEASE_DIR, f), partial)
+    names = sorted(listed)
+    one = next((f for f in names if f.startswith("0trust-linux-amd64")), names[0])
+    shutil.copy(os.path.join(RELEASE_DIR, one), partial)
+
+    v = run(["./scripts/verify-release.sh", "--release-dir", partial], cwd=WORK)
+    check("the one binary that IS there is checked",
+          "1 file(s) match" in v.stdout, v.stdout[-400:] + v.stderr[-400:])
+    check("and the absent ones are named as absent, not as a mismatch",
+          "not in this directory" in v.stdout and "MISMATCH" not in v.stdout
+          and "don't match" not in v.stdout,
+          f"an ordinary download must not read as tampering:\n"
+          f"{v.stdout[-500:]}{v.stderr[-300:]}")
+
+    print("\n[4e] the download page shows output this script can produce")
+    # download.html walks the customer through downloading ONE binary and then
+    # showed "[✓] all files match SHA256SUMS" — a line that session could never
+    # produce, because sha256sum -c failed on the five platforms they did not
+    # download. The page documented a run that could not happen, which is the
+    # same claim-vs-reality failure as any other, on the page that asks people
+    # to check our work.
+    dl = open(os.path.join(H.REPO, "web", "download.html")).read()
+    for _line in ("1 file(s) match SHA256SUMS",
+                  "not in this directory"):
+        check(f"download.html quotes a line the script really prints: {_line!r}",
+              _line in dl,
+              "the page shows output the verifier does not produce")
+    check("and no longer claims 'all files match' after a one-binary download",
+          "all files match SHA256SUMS" not in dl,
+          "that line cannot appear when only one of the artifacts is present")
+    # The other direction: the strings the page quotes have to come out of the
+    # script, not just look plausible.
+    vsrc = open(os.path.join(H.REPO, "scripts", "verify-release.sh")).read()
+    for _line in ("file(s) match SHA256SUMS", "not in this directory",
+                  "DO NOT RUN", "VERIFIED.  Safe to run."):
+        check(f"verify-release.sh can actually print {_line!r}",
+              _line in vsrc,
+              "download.html quotes it; if the script cannot say it, one of "
+              "the two is wrong")
+
+    print("\n[4c] a tampered binary in a partial download is still caught")
+    victim = os.path.join(partial, one)
+    keep = open(victim, "rb").read()
+    open(victim, "wb").write(keep + b"\x00tampered")
+    v = run(["./scripts/verify-release.sh", "--release-dir", partial], cwd=WORK)
+    check("it fails", v.returncode != 0, v.stdout[-300:])
+    check("and names the file and says not to run it",
+          one in (v.stdout + v.stderr) and "DO NOT RUN" in (v.stdout + v.stderr),
+          (v.stdout + v.stderr)[-400:])
+    open(victim, "wb").write(keep)
+
+    print("\n[4d] a directory with none of the listed files")
+    empty = os.path.join(WORK, "nothing")
+    os.makedirs(empty, exist_ok=True)
+    for f in ("SHA256SUMS", "SHA256SUMS.asc", "pubkey.asc"):
+        shutil.copy(os.path.join(RELEASE_DIR, f), empty)
+    v = run(["./scripts/verify-release.sh", "--release-dir", empty], cwd=WORK)
+    check("verifying nothing is a failure, not a pass",
+          v.returncode != 0,
+          "zero files checked must never report VERIFIED")
+    check("and it says what to do", "Download the binary" in v.stderr,
+          v.stderr[-300:])
 
     print("\n[5] a tampered artifact is caught")
     victim = next((f for f in offered if f.endswith(".deb")), None) or offered[0]
@@ -176,11 +279,22 @@ if r.returncode == 0:
     # repo, so the script warns rather than fails — assert it at least says so
     # out loud, because a silent pass here would be the worst outcome.
     v = run(["./scripts/verify-release.sh", "--release-dir", RELEASE_DIR], cwd=WORK)
-    pinned = "EXPECTED_KEY placeholder" not in v.stderr
+    blob = v.stdout + v.stderr
     check("the verifier is explicit about its unpinned key",
-          pinned or "placeholder still in this script" in v.stderr,
-          "it neither pins a fingerprint nor warns that it does not — a "
+          "placeholder" in blob or "cannot tell you the signer" in blob,
+          "it neither pins a fingerprint nor says that it does not — a "
           "customer would think the key had been checked")
+    # The part that was wrong: it warned on stderr and then printed
+    # "VERIFIED. Safe to run." and exited 0. A check that could not run,
+    # reported as one that passed — and the green line is the one a customer
+    # reads. The signature being valid says the file was not altered after
+    # signing; it says nothing about who signed it.
+    check("and does not print an unqualified VERIFIED alongside that warning",
+          "Safe to run" not in blob,
+          "the last line a customer sees said the release was safe while the "
+          "identity of the signer had not been established")
+    check("nor exits 0, so a wrapper cannot read it as verified",
+          v.returncode == 2, f"rc={v.returncode}")
 
 print("\n[9] pinning the real fingerprints, without inventing one")
 # Four placeholders across three files plus the verifier, and they are NOT the
@@ -299,6 +413,136 @@ before = read("web/download.html")
 r = applier("--release", all_fprs["release"])
 check("re-running changes nothing", r.returncode == 0
       and read("web/download.html") == before)
+
+print("\n[10] built here, signed elsewhere, published from git")
+# The release key never touches a build host, so the build is cut unsigned
+# (RELEASE_UNSIGNED=1), stored on a builds branch in git, signed on the
+# operator's machine by sign-release.sh, and copied into the web root by
+# publish-releases.sh. Each step runs here for real, against a scratch repo
+# standing in for origin.
+# Earlier sections edit files in WORK on purpose (pinning fingerprints);
+# put it back to the committed tree, as an operator's build host would be.
+subprocess.run(["git", "reset", "-q", "--hard"], cwd=WORK, capture_output=True)
+subprocess.run(["git", "clean", "-fdq"], cwd=WORK, capture_output=True)
+UNS = os.path.join(TMP, "release-unsigned")
+uenv = {**ENV, "RELEASE_DIR": UNS, "RELEASE_UNSIGNED": "1"}
+uenv.pop("RELEASE_SIGNER_KEY", None)
+r = subprocess.run(["./scripts/release.sh", VERSION], cwd=WORK, env=uenv,
+                   capture_output=True, text=True, timeout=900)
+check("release.sh builds with RELEASE_UNSIGNED=1 and no key", r.returncode == 0,
+      r.stdout[-600:] + r.stderr[-600:])
+check("it writes SHA256SUMS", os.path.exists(os.path.join(UNS, "SHA256SUMS")))
+check("and no signature, rather than a fake one",
+      not os.path.exists(os.path.join(UNS, "SHA256SUMS.asc"))
+      and not os.path.exists(os.path.join(UNS, "pubkey.asc")))
+info = open(os.path.join(UNS, "build-info.txt")).read() if os.path.exists(
+    os.path.join(UNS, "build-info.txt")) else ""
+check("build-info says it is not signed", "NOT SIGNED" in info, info[:300])
+# Provenance: the Go version recorded is the one the binaries were built with,
+# read back out of a binary rather than trusted.
+_bin = os.path.join(UNS, f"0trust-{VERSION}-linux-amd64")
+_built = subprocess.run(["go", "version", _bin], capture_output=True, text=True,
+                        cwd=os.path.join(WORK, "client")).stdout.split()[-1:] or ["?"]
+_said = re.search(r"Go version:\s+(\S+)", info)
+check("build-info records the Go that actually built the binaries",
+      _said is not None and _said.group(1) == _built[0],
+      f"build-info {_said.group(1) if _said else None} vs binary {_built[0]}")
+v = run(["./scripts/verify-release.sh", "--release-dir", UNS], cwd=WORK)
+check("verify-release.sh does not pass an unsigned release", v.returncode != 0,
+      v.stdout[-300:])
+r = subprocess.run(["./scripts/release.sh", VERSION], cwd=WORK,
+                   env={k: x for k, x in uenv.items() if k != "RELEASE_UNSIGNED"},
+                   capture_output=True, text=True, timeout=120)
+check("without the flag, a missing key is still refused", r.returncode != 0
+      and "RELEASE_SIGNER_KEY" in r.stderr, r.stderr[-300:])
+
+# A scratch "origin" with the builds branch, and a checkout of the code.
+ORIGIN = os.path.join(TMP, "origin.git")
+subprocess.run(["git", "init", "-q", "--bare", ORIGIN], capture_output=True)
+subprocess.run(["git", "remote", "add", "scratch", ORIGIN], cwd=WORK, capture_output=True)
+subprocess.run(["git", "push", "-q", "scratch", "HEAD:refs/heads/main"], cwd=WORK,
+               capture_output=True, timeout=300)
+B = os.path.join(TMP, "builds")
+subprocess.run(["git", "init", "-q", "-b", "claude/app-builds", B], capture_output=True)
+shutil.copytree(UNS, os.path.join(B, "releases", VERSION))
+subprocess.run(["git", "add", "-A"], cwd=B, capture_output=True)
+subprocess.run(["git", "commit", "-qm", "unsigned build"], cwd=B, env=gitenv, capture_output=True)
+subprocess.run(["git", "push", "-q", ORIGIN, "claude/app-builds"], cwd=B,
+               capture_output=True, timeout=300)
+subprocess.run(["git", "fetch", "-q", "scratch",
+                "+refs/heads/claude/app-builds:refs/remotes/scratch/claude/app-builds"],
+               cwd=WORK, capture_output=True, timeout=300)
+REF = "scratch/claude/app-builds"
+
+WEBROOT = os.path.join(TMP, "www")
+os.makedirs(WEBROOT)
+shutil.copy(os.path.join(WORK, "web", "download.html"), WEBROOT)
+p = run(["./scripts/publish-releases.sh", "--ref", REF, "--no-fetch",
+         "--webroot", WEBROOT], cwd=WORK)
+pub = os.path.join(WEBROOT, "releases", VERSION)
+check("publish-releases.sh copies the release into the web root",
+      os.path.exists(os.path.join(pub, "SHA256SUMS")), p.stdout[-400:] + p.stderr[-400:])
+check("every file it published matches SHA256SUMS",
+      subprocess.run(["sha256sum", "--quiet", "-c", "SHA256SUMS"], cwd=pub,
+                     capture_output=True).returncode == 0)
+check("it says out loud that the release is unsigned", "NOT signed" in p.stderr,
+      p.stderr[-300:])
+check("no half-written staging directory is left behind",
+      not [d for d in os.listdir(os.path.join(WEBROOT, "releases")) if d.startswith(".")])
+
+# Tamper with the branch: one byte in one artifact. Nothing may be published.
+victim = next(f for f in sorted(os.listdir(os.path.join(B, "releases", VERSION)))
+              if f.startswith("0trust-") and "linux" in f)
+with open(os.path.join(B, "releases", VERSION, victim), "ab") as fh:
+    fh.write(b"\0")
+subprocess.run(["git", "commit", "-qam", "tampered"], cwd=B, env=gitenv, capture_output=True)
+subprocess.run(["git", "push", "-q", "-f", ORIGIN, "claude/app-builds"], cwd=B, capture_output=True)
+subprocess.run(["git", "fetch", "-q", "scratch",
+                "+refs/heads/claude/app-builds:refs/remotes/scratch/claude/app-builds"],
+               cwd=WORK, capture_output=True)
+before = open(os.path.join(pub, victim), "rb").read()
+p = run(["./scripts/publish-releases.sh", "--ref", REF, "--no-fetch",
+         "--webroot", WEBROOT], cwd=WORK)
+check("a branch whose files do not match SHA256SUMS is refused",
+      p.returncode == 1 and "does not match" in p.stderr, p.stderr[-300:])
+check("and the release already on the site is left exactly as it was",
+      open(os.path.join(pub, victim), "rb").read() == before)
+subprocess.run(["git", "reset", "-q", "--hard", "HEAD~1"], cwd=B, capture_output=True)
+subprocess.run(["git", "push", "-q", "-f", ORIGIN, "claude/app-builds"], cwd=B, capture_output=True)
+subprocess.run(["git", "fetch", "-q", "scratch",
+                "+refs/heads/claude/app-builds:refs/remotes/scratch/claude/app-builds"],
+               cwd=WORK, capture_output=True)
+
+# The operator's half: sign on the machine with the key, from the branch.
+s_ = run(["./scripts/sign-release.sh", VERSION, "--key", fpr, "--ref", REF,
+          "--branch", "claude/app-builds"], cwd=WORK)
+check("sign-release.sh signs the build-host release", s_.returncode == 0,
+      s_.stdout[-500:] + s_.stderr[-500:])
+signed_ref = "claude/app-builds-signed"
+has = subprocess.run(["git", "rev-parse", "--verify", "-q", signed_ref], cwd=WORK,
+                     capture_output=True, text=True)
+check("it commits locally and pushes only when asked", has.returncode == 0,
+      s_.stdout[-300:])
+if has.returncode == 0:
+    p = run(["./scripts/publish-releases.sh", "--ref", signed_ref, "--no-fetch",
+             "--webroot", WEBROOT], cwd=WORK)
+    check("publishing the signed commit puts the signature on the site",
+          os.path.exists(os.path.join(pub, "SHA256SUMS.asc")), p.stderr[-300:])
+    check("and the signed SHA256SUMS does not list itself",
+          "SHA256SUMS" not in [l.split("  ", 1)[-1].strip() for l in
+                               open(os.path.join(pub, "SHA256SUMS"))]
+          if os.path.exists(os.path.join(pub, "SHA256SUMS")) else False)
+    v = run(["./scripts/verify-release.sh", "--release-dir", pub], cwd=WORK)
+    # A customer downloading the whole directory, with the key imported.
+    check("and verify-release.sh accepts what the site now serves",
+          v.returncode in (0, 2), v.stdout[-400:])
+    wt = subprocess.run(["git", "worktree", "list"], cwd=WORK, capture_output=True, text=True)
+    check("sign-release.sh leaves no worktree behind",
+          len(wt.stdout.strip().splitlines()) == 1, wt.stdout)
+    bad = run(["./scripts/sign-release.sh", VERSION, "--key", "0" * 40, "--ref", REF],
+              cwd=WORK)
+    check("it refuses a key whose secret half is not on this machine",
+          bad.returncode != 0 and "not on this machine" in bad.stderr, bad.stderr[-200:])
 
 print(f"\n  {len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

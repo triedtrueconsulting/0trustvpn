@@ -200,6 +200,327 @@ try:
           f"service={ps.get('service')} regions={states}")
 
     # ================= 6. SWEEPER =================
+    print("\n[retention] an expired account is actually deleted, eventually")
+    # privacy.html §8: "expired records are purged by an automated sweeper".
+    # docs/AUDIT.md §3.1 gives the token hash, expiry and status a retention
+    # of "lifetime of subscription". Neither was true — the only
+    # DELETE FROM accounts in sweep.py was the abandoned-signup one, so a
+    # customer who let their subscription lapse kept a row indefinitely. Two
+    # documents and the code disagreeing, on a retention promise, which is
+    # the failure this whole product is built to not have.
+    import sqlite3 as _sq3
+    rc = _sq3.connect(DB); rc.row_factory = _sq3.Row
+    rc.execute("PRAGMA foreign_keys=ON")
+
+    def mkacct_in(conn, hashval, expires_at, status="expired", plan="paid"):
+        cur = conn.execute(
+            """INSERT INTO accounts (token_hash, created_at, expires_at,
+                                     status, plan)
+               VALUES (?,?,?,?,?)""",
+            (hashval, int(time.time()) - 400 * 86400, expires_at, status, plan))
+        return cur.lastrowid
+
+    def mkacct(hashval, expires_at, status="expired", plan="paid"):
+        cur = rc.execute(
+            """INSERT INTO accounts (token_hash, created_at, expires_at,
+                                     status, plan)
+               VALUES (?,?,?,?,?)""",
+            (hashval, int(time.time()) - 400 * 86400, expires_at, status, plan))
+        return cur.lastrowid
+
+    now_i = int(time.time())
+    retain = 30 * 86400
+    old_id = mkacct("retention-long-expired", now_i - retain - 86400)
+    recent_id = mkacct("retention-just-expired", now_i - 86400)
+    live_id = mkacct("retention-still-live", now_i + 30 * 86400, "active")
+    # An expired account with a device and an invoice, so the cascade is
+    # exercised rather than assumed.
+    with_deps = mkacct("retention-with-deps", now_i - retain - 86400)
+    rc.execute("""INSERT INTO devices (account_id, pubkey, device_name, mesh_ip,
+                                       created_at, last_seen)
+                  VALUES (?,?,?,?,?,?)""",
+               (with_deps, "retention-test-pubkey", "laptop", "10.99.0.9",
+                now_i - 400 * 86400, now_i - 400 * 86400))
+    rc.execute("""INSERT INTO invoices (id, account_id, months, amount_usd,
+                                        currency, status, created_at)
+                  VALUES (?,?,?,?,?,?,?)""",
+               ("retention-test-invoice", with_deps, 1, 5.0, "USD",
+                "settled", now_i - 400 * 86400))
+    rc.commit(); rc.close()
+
+    sw = subprocess.run([sys.executable, os.path.join(H.REPO, "api", "sweep.py")],
+                        capture_output=True, text=True, timeout=120,
+                        env={**os.environ, "ZTV_DB_PATH": DB})
+    check("the sweeper ran cleanly with accounts to purge",
+          sw.returncode == 0, sw.stderr[-400:])
+
+    rc = _sq3.connect(DB); rc.row_factory = _sq3.Row
+    def alive(aid):
+        return rc.execute("SELECT 1 FROM accounts WHERE id = ?",
+                          (aid,)).fetchone() is not None
+
+    check("an account expired past the refund window is gone",
+          not alive(old_id),
+          "privacy.html §8 says these are purged; the row was still there")
+    check("one that expired yesterday is kept — the refund window has not run",
+          alive(recent_id),
+          "terms.html §4 gives customers 30 days to ask for their money back")
+    check("a live subscription is untouched", alive(live_id))
+    check("and the one with dependents went too", not alive(with_deps))
+    check("its device went with it",
+          rc.execute("SELECT 1 FROM devices WHERE pubkey = ?",
+                     ("retention-test-pubkey",)).fetchone() is None,
+          "a device row outliving its account is a customer record we said "
+          "we deleted")
+    check("and so did its invoice",
+          rc.execute("SELECT 1 FROM invoices WHERE id = ?",
+                     ("retention-test-invoice",)).fetchone() is None)
+    rc.close()
+
+    # ----------------------------------------------------------------------
+    # Every table that references accounts has to be named in that purge.
+    #
+    # trial_grants was not, and it is the one whose FK is ON DELETE SET NULL
+    # instead of CASCADE, so the block's own comment ("even though every one
+    # of these FKs carries ON DELETE CASCADE") did not describe it. On the
+    # current schema SQLite covers for the omission; on a database created
+    # before the clause was added the FK defaults to NO ACTION and the
+    # DELETE raises, which takes the REST of the sweep down with it — bug
+    # class #8, in the block that cites bug class #8.
+    #
+    # A structural check rather than a case, because the next table with an
+    # FK to accounts is the one nobody will remember to add here.
+    # ----------------------------------------------------------------------
+    # ----------------------------------------------------------------------
+    # The three tables that had no retention, swept for real.
+    #
+    # docs/AUDIT.md §10 now gives each of them a window. A window a document
+    # states and a sweeper does not enforce is the drift this product exists
+    # to not have, so this runs the sweeper and looks at the rows.
+    # ----------------------------------------------------------------------
+    print("\n[retention] ops events, admin audit and admin sessions are bounded")
+    rc = _sq3.connect(DB)
+    rc.execute("INSERT INTO ops_events (created_at, kind, severity, subject, "
+               "detail, delivered) VALUES (?,?,?,?,?,1)",
+               (now_i - 200 * 86400, "node.down", "warn", "zur-01", "old"))
+    rc.execute("INSERT INTO ops_events (created_at, kind, severity, subject, "
+               "detail, delivered) VALUES (?,?,?,?,?,1)",
+               (now_i - 3600, "node.up", "info", "zur-01", "recent"))
+    rc.execute("INSERT INTO admin_audit (admin_id, username, action, target, "
+               "detail, at) VALUES (1,'op','account.ban','a:1','old',?)",
+               (now_i - 400 * 86400,))
+    rc.execute("INSERT INTO admin_audit (admin_id, username, action, target, "
+               "detail, at) VALUES (1,'op','account.ban','a:2','recent',?)",
+               (now_i - 86400,))
+    rc.execute("INSERT INTO admins (id, username, password_hash, created_at) "
+               "VALUES (9,'sweeptest','x',?)", (now_i - 400 * 86400,))
+    rc.execute("INSERT INTO admin_sessions (token_hash, admin_id, created_at, "
+               "expires_at, last_seen) VALUES ('sweep-expired',9,?,?,?)",
+               (now_i - 40 * 86400, now_i - 30 * 86400, now_i - 30 * 86400))
+    rc.execute("INSERT INTO admin_sessions (token_hash, admin_id, created_at, "
+               "expires_at, last_seen) VALUES ('sweep-live',9,?,?,?)",
+               (now_i, now_i + 3600, now_i))
+    rc.commit(); rc.close()
+
+    sw3 = subprocess.run([sys.executable, os.path.join(H.REPO, "api", "sweep.py")],
+                         capture_output=True, text=True, timeout=120,
+                         env={**os.environ, "ZTV_DB_PATH": DB})
+    check("the sweeper ran cleanly with the new prunes in it",
+          sw3.returncode == 0, sw3.stderr[-500:])
+
+    rc = _sq3.connect(DB)
+    def _gone(sql, *a):
+        return rc.execute(sql, a).fetchone() is None
+
+    check("an ops event past its window is gone",
+          _gone("SELECT 1 FROM ops_events WHERE detail = 'old'"),
+          "docs/AUDIT.md §10 gives ops_events 90 days")
+    check("and a recent one is kept — the operator still needs the narrative",
+          not _gone("SELECT 1 FROM ops_events WHERE detail = 'recent'"))
+    check("an admin audit row past its window is gone",
+          _gone("SELECT 1 FROM admin_audit WHERE detail = 'old'"),
+          "docs/AUDIT.md §10 gives admin_audit 365 days")
+    check("and a recent one is kept",
+          not _gone("SELECT 1 FROM admin_audit WHERE detail = 'recent'"))
+    check("an expired admin session's token hash is gone",
+          _gone("SELECT 1 FROM admin_sessions WHERE token_hash = 'sweep-expired'"),
+          "an expired session cannot authenticate anything; the row is only a "
+          "credential at rest for whoever seizes the box")
+    check("and a live session survives — the operator is not logged out",
+          not _gone("SELECT 1 FROM admin_sessions WHERE token_hash = 'sweep-live'"))
+    rc.close()
+
+    print("\n[retention] the purge names every dependent of accounts")
+    import re as _re
+    main_src = open(os.path.join(H.REPO, "api", "main.py")).read()
+    sweep_src = open(os.path.join(H.REPO, "api", "sweep.py")).read()
+
+    referring = set()
+    table = None
+    for line in main_src.splitlines():
+        m = _re.match(r"CREATE TABLE IF NOT EXISTS (\w+)", line.strip())
+        if m:
+            table = m.group(1)
+        if table and "REFERENCES accounts(id)" in line:
+            referring.add(table)
+    check("the schema scan found the dependents it is supposed to check",
+          {"devices", "invoices", "notice_reads", "trial_grants"} <= referring,
+          f"found {sorted(referring)} — the scan has drifted from the schema "
+          f"and would pass by seeing nothing")
+
+    purge = sweep_src.split("6b. Purge accounts")[1].split("7. Prune")[0]
+    # Comments stripped first. With them left in, this check passed against a
+    # sweep.py whose only mention of trial_grants was the paragraph EXPLAINING
+    # why trial_grants has to be handled — the check reading its own
+    # justification back and calling it a pass. CLAUDE.md's bug class #17,
+    # reproduced while writing the check meant to prevent it.
+    purge = "\n".join(ln for ln in purge.splitlines()
+                       if not ln.lstrip().startswith("#"))
+    missing = [t for t in sorted(referring)
+               if not _re.search(rf"\b{t}\b", purge)]
+    check("the account purge handles every table referencing accounts",
+          not missing,
+          f"not handled in sweep.py section 6b: {missing}. Each one either "
+          f"raises FOREIGN KEY constraint failed on a pre-CASCADE database, "
+          f"or leaves a customer row behind that privacy.html says is gone.")
+
+    # And the concrete failure, on the schema shape that actually breaks.
+    print("\n[retention] the purge survives a pre-migration foreign key")
+    old_db = os.path.join(H.RUN, "premigration.db")
+    shutil.copy(DB, old_db)
+    rc = _sq3.connect(old_db)
+    rc.execute("PRAGMA foreign_keys=OFF")
+    # Recreate trial_grants the way a database predating the ON DELETE clause
+    # still has it. CREATE TABLE IF NOT EXISTS will not alter it back.
+    rc.execute("ALTER TABLE trial_grants RENAME TO trial_grants_old")
+    rc.execute("""CREATE TABLE trial_grants (
+      nonce TEXT PRIMARY KEY, issued_at INTEGER NOT NULL,
+      redeemed_at INTEGER NOT NULL,
+      account_id INTEGER REFERENCES accounts(id), source TEXT)""")
+    rc.execute("INSERT INTO trial_grants SELECT * FROM trial_grants_old")
+    rc.execute("DROP TABLE trial_grants_old")
+    doomed_id = mkacct_in(rc, "retention-premigration", now_i - retain - 86400)
+    # Redeemed recently, so section 7's own 24h prune leaves it alone and
+    # the purge's handling of it is what the assertions below actually see.
+    # The two windows do not overlap at the shipped defaults — a trial stamp
+    # is a day old and its account is purged 37 days on — but
+    # ZTV_TRIAL_NONCE_RETAIN_SECS is an operator setting, and raising it past
+    # the refund window makes this the ordinary case rather than a contrived
+    # one.
+    rc.execute("INSERT INTO trial_grants VALUES (?,?,?,?,?)",
+               ("premigration-nonce", now_i - 600, now_i - 600,
+                doomed_id, "web"))
+    rc.commit(); rc.close()
+
+    sw2 = subprocess.run([sys.executable, os.path.join(H.REPO, "api", "sweep.py")],
+                         capture_output=True, text=True, timeout=120,
+                         env={**os.environ, "ZTV_DB_PATH": old_db})
+    check("the sweeper does not die on a pre-migration trial_grants FK",
+          sw2.returncode == 0,
+          f"exit {sw2.returncode} — one un-detached dependent stops account "
+          f"expiry, device release and node cleanup for good:\n"
+          f"{sw2.stderr[-600:]}")
+    rc = _sq3.connect(old_db)
+    check("and the account it was blocking is gone",
+          rc.execute("SELECT 1 FROM accounts WHERE id = ?",
+                     (doomed_id,)).fetchone() is None,
+          "the purge ran but left the row it was there to remove")
+    # This database is a copy made for one assertion. The harness sweeps
+    # run/ on shutdown, but the module that made the mess should clear it.
+    import atexit as _atexit
+    _atexit.register(lambda: os.path.exists(old_db) and os.remove(old_db))
+
+    check("the spent stamp survives, detached — a replay must still fail",
+          rc.execute("SELECT account_id FROM trial_grants WHERE nonce = ?",
+                     ("premigration-nonce",)).fetchone() == (None,),
+          "deleting the nonce with the account would let a stamp redeemed "
+          "just before the purge mint a second trial")
+    orphans = rc.execute(
+        """SELECT nonce FROM trial_grants WHERE account_id IS NOT NULL
+             AND account_id NOT IN (SELECT id FROM accounts)""").fetchall()
+    check("no stamp is left pointing at an account that no longer exists",
+          not orphans, f"dangling account_id on {[o[0] for o in orphans]}")
+    rc.close()
+
+    print("\n[alerts] the disk alarm can fire more than once in a lifetime")
+    # ops_alerts had no test of any kind, and it is the module that decides
+    # whether the operator hears about an outage. Its rule is "transitions,
+    # not states" — an event when something CHANGES, so silence means nothing
+    # has. check_disk implemented half of that: it recorded a warning on the
+    # way down and nothing at all on the way back up, so the last disk event
+    # stayed disk.critical forever and a machine that filled, was cleaned and
+    # filled again was silent the second time. On the one alert whose own
+    # docstring calls a full disk a total outage arriving with no warning.
+    import sqlite3 as _sq, importlib as _il, shutil as _sh
+    sys.path.insert(0, os.path.join(H.REPO, "api"))
+    import ops_alerts as _oa
+    _il.reload(_oa)
+
+    ac = _sq.connect(DB); ac.row_factory = _sq.Row
+
+    class _Usage:
+        def __init__(self, free_pct):
+            self.total = 100 * 1024 * 1024 * 1024
+            self.free = int(self.total * free_pct / 100.0)
+            self.used = self.total - self.free
+
+    real_usage = _sh.disk_usage
+
+    def at(free_pct):
+        """Run check_disk as though the filesystem were this full."""
+        _sh.disk_usage = lambda _p: _Usage(free_pct)
+        try:
+            _oa.check_disk(ac, DB)
+            ac.commit()
+        finally:
+            _sh.disk_usage = real_usage
+
+    def disk_events():
+        return [r["kind"] for r in ac.execute(
+            "SELECT kind FROM ops_events WHERE kind LIKE 'disk.%' ORDER BY id")]
+
+    ac.execute("DELETE FROM ops_events WHERE kind LIKE 'disk.%'"); ac.commit()
+
+    at(50)
+    check("a healthy disk says nothing", disk_events() == [], disk_events())
+
+    at(8)
+    check("crossing the warning line warns once",
+          disk_events() == ["disk.low"], disk_events())
+    at(8)
+    check("and does not repeat every hour",
+          disk_events() == ["disk.low"], disk_events())
+
+    at(2)
+    check("getting worse is a new transition",
+          disk_events() == ["disk.low", "disk.critical"], disk_events())
+
+    at(60)
+    check("recovering closes the loop",
+          disk_events() == ["disk.low", "disk.critical", "disk.recovered"],
+          disk_events())
+    at(70)
+    check("and recovery does not repeat either",
+          disk_events() == ["disk.low", "disk.critical", "disk.recovered"],
+          disk_events())
+
+    # The one that was broken. Without a recovery event the last disk row
+    # stays disk.critical and this second emergency is swallowed.
+    at(2)
+    check("a SECOND emergency is reported, not swallowed",
+          disk_events() == ["disk.low", "disk.critical", "disk.recovered",
+                            "disk.critical"],
+          f"{disk_events()} — the alarm fired once in the machine's lifetime")
+
+    # And the invariant this table exists under, checked on the rows it just
+    # wrote: infrastructure detail only, never an account.
+    rows = list(ac.execute(
+        "SELECT subject, detail FROM ops_events WHERE kind LIKE 'disk.%'"))
+    check("the disk alerts carry no customer data",
+          all(r["subject"] == "control-plane" for r in rows),
+          [dict(r) for r in rows][:2])
+    ac.close()
+
     print("\n[6] sweeper against live data")
     c = sqlite3.connect(DB)
     # a dead ephemeral node that still has a live hop_pair

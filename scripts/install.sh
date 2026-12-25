@@ -26,6 +26,14 @@
 #
 # Idempotent: safe to re-run to pick up new code or repair a half-finished run.
 #
+# Run it with no flags at all and it asks for what it needs:
+#
+#   sudo ./scripts/install.sh
+#
+# Every question is also a flag, so the second deployment needs no questions.
+# On anything without a terminal — cloud-init, CI, `curl | bash` — it does not
+# ask, because a prompt there blocks the boot; it prints which flag is missing.
+#
 #   sudo ./scripts/install.sh --mode test
 #   sudo ./scripts/install.sh --mode production --domain 0trustvpn.com \
 #                             --email you@example.com
@@ -41,9 +49,17 @@
 #   --control-url <url>      (node) the control plane to join
 #   --provision-token <tok>  (node) minted on the control plane — see
 #                            api/mint-provision-token.py or the dashboard
+#   --provision-token-file <p>  (node) read it from a file instead, so the
+#                            credential is not in argv, `ps` or the shell
+#                            history. ZTV_PROVISION_TOKEN does the same for
+#                            cloud-init.
 #   --region <code>          (node) zur | rey | buc
 #   --role entry|exit|both   (node) default both
 #   --wg-port <port>         (node) default 51820
+#   --obfs-port <port>       (node) run the obfuscated transport relay on this
+#                            UDP port. 443 blends with QUIC in netflow. Default
+#                            0 = off; the node is fine without it and clients
+#                            that land there simply connect directly.
 #   --swap <size>            (test/production) make a swapfile, e.g. 4G.
 #                            REFUSED on a node: swap can page the WireGuard
 #                            private key to persistent disk, which is the one
@@ -51,18 +67,226 @@
 #   --skip-preflight         skip the host checks (disk, ports, DNS,
 #                            WireGuard support) that run before anything
 #                            is changed
+#   --cloudflare             (production) Cloudflare proxies this origin.
+#                            Installs the realip config so nginx takes the
+#                            client address from CF-Connecting-IP, and only
+#                            from Cloudflare's own ranges. Without it every
+#                            rate limit, the admin lockout and the access log
+#                            see a Cloudflare edge instead of the visitor.
+#   --cloudflare-lock-origin (production) the above, and firewall 80/443 to
+#                            Cloudflare's ranges so nobody reaches the origin
+#                            directly. Implies --cloudflare.
+#   --backup-key <age1...>   (production) encrypt nightly backups to this age
+#                            PUBLIC key and enable the timer. Without it the
+#                            backup unit stays installed and disabled, as it
+#                            always has — there is no key to encrypt to.
+#   --non-interactive        never ask questions; fail on a missing value
+#                            instead. Implied whenever stdin is not a terminal,
+#                            so cloud-init and CI already behave this way.
 #   --dry-run                render everything, touch no system state
 # ============================================================================
 set -euo pipefail
 
 MODE="" DOMAIN="" EMAIL=""
+REFRESH_NODE_FILES=0
+# auto = ask only on a terminal. `never` = the flag-driven path, which is what
+# --non-interactive sets. `always` = ask even with no terminal, which exists so
+# the emulation suite can drive the questions with a pipe; without a seam like
+# this the interactive path would be the one part of the installer no test
+# ever executes, which is bug class #14 exactly.
+#
+# Assigned HERE, above the flag loop, and not beside the functions that use
+# it: it lived down there at first, which meant --non-interactive set it and
+# then this line quietly set it back. The flag looked supported and did
+# nothing.
+INTERACTIVE="${ZTV_INTERACTIVE:-auto}"
 DO_FIREWALL=1 DO_SSH=1 DRY_RUN=0 DO_VPN=1 SKIP_PREFLIGHT=0
+# Cloudflare in front of the origin. Off by default: turning it on when it is
+# not true would have nginx believe a CF-Connecting-IP header from an address
+# that is not Cloudflare's, and the script refuses to write a list it could
+# not fetch, so the wrong answer here fails loudly rather than quietly.
+BEHIND_CLOUDFLARE=0 CF_LOCK_ORIGIN=0
+# Addresses allowed to reach the operations dashboard. Empty means
+# loopback only, i.e. reachable through an ssh tunnel and nowhere else.
+ADMIN_ALLOW=()
 # Set when a post-install check found the box not actually serving.
 INSTALL_DEGRADED=0
 # Set when the mesh step could not bring the WireGuard interfaces up, so the
 # closing summary describes the box that exists rather than the one intended.
 VPN_BROKEN=0
-CONTROL_URL="" PROVISION_TOKEN="" REGION="" NODE_ROLE="both" WG_PORT="51820"
+# install_fail2ban_jail — our sshd jail, on the control plane and every node.
+#
+# The package alone was doing less than it looked like: install.sh added
+# `fail2ban` to the control plane's package list and wrote no configuration at
+# all, so what protected the box was whatever the distro happened to enable
+# by default — and mesh nodes, which open ssh to the internet exactly the
+# same way, did not get the package either. config/fail2ban/0trust.local is
+# ours, says what it covers, and says why there is no web-tier jail.
+install_fail2ban_jail() {
+    [[ $DO_FIREWALL -eq 1 ]] || return 0
+    if [[ $DRY_RUN -eq 1 ]]; then
+        note "would install /etc/fail2ban/jail.d/0trust.local (sshd jail)"
+        return 0
+    fi
+    command -v fail2ban-server >/dev/null 2>&1 || {
+        note "fail2ban is not installed — skipping the sshd jail"
+        return 0
+    }
+    install -d /etc/fail2ban/jail.d
+    install -m 0644 "$REPO_DIR/config/fail2ban/0trust.local" \
+            /etc/fail2ban/jail.d/0trust.local
+    systemctl enable fail2ban >/dev/null 2>&1 || true
+    systemctl restart fail2ban >/dev/null 2>&1 || true
+    # Started is not running, and running is not jailing. `fail2ban-client
+    # status sshd` fails outright if the jail did not load, which is what a
+    # typo in the file or a backend the host cannot use looks like — and the
+    # unit would report active either way.
+    #
+    # But it also fails while the server is still coming up. `systemctl
+    # restart` returns when the UNIT is active, not when fail2ban's socket is
+    # listening and its jails are started: on a 1 vCPU VPS the daemon logged
+    # "Server ready" two seconds after the unit. Checking immediately reported
+    # "the sshd jail did NOT load — ssh is unprotected" against a jail that
+    # was simply still starting.
+    #
+    # A false alarm about a missing security control is its own defect. It
+    # sends the operator to debug a working jail, and it spends the credibility
+    # of the message for the day the jail really is broken.
+    local _i
+    for _i in $(seq 1 20); do
+        fail2ban-client status sshd >/dev/null 2>&1 && break
+        sleep 1
+    done
+    if fail2ban-client status sshd >/dev/null 2>&1; then
+        ok "fail2ban: sshd jail active (5 tries / 10m -> 1h ban)"
+    else
+        note "fail2ban is running but the sshd jail did NOT load —
+       ssh is unprotected. Check: fail2ban-client -d"
+    fi
+}
+
+# harden_sshd <label> — key-only ssh, if and only if a key is already trusted.
+#
+# Was production-only. Mesh nodes run `ufw allow 22/tcp` and got none of it,
+# which left password auth open on the boxes that carry customer traffic and
+# have no operator watching them.
+# install_auto_updates — unattended security patching, on every role.
+#
+# A mesh node exposes sshd and a WireGuard port to the whole internet and is
+# designed to run untouched for months: the whole point of the RAM-only build
+# is that nobody logs into it. "Nobody logs in" and "nobody patches it" are
+# the same sentence unless something applies updates on its own, and a box
+# that has not taken a security update since it was provisioned is the most
+# ordinary way a fleet gets owned.
+#
+# Security origins only. A node that upgrades everything on its own is a node
+# whose WireGuard or nftables behaviour can change overnight without anyone
+# watching, and this deployment's correctness rests on both.
+#
+# Automatic REBOOT is deliberately off, and the two roles want it off for
+# opposite reasons. On the control plane a surprise reboot is an outage.
+# On a node a reboot is cheap by design — the disk is tmpfs and boot IS a
+# rejoin — but it still drops every tunnel the node was carrying, and doing
+# that at 06:00 unannounced to paying customers is a decision for the
+# operator, not the package. The summary reports when one is pending.
+install_auto_updates() {
+    local role="$1"
+    if [[ $DRY_RUN -eq 1 ]]; then
+        note "would enable unattended security upgrades ($role)"
+        return 0
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get install -y -qq unattended-upgrades >/dev/null 2>&1 || {
+        note "unattended-upgrades did not install — this box will not self-patch"
+        return 0
+    }
+    cat > /etc/apt/apt.conf.d/51-0trust-unattended <<'UUEOF'
+// 0trust: security updates only, applied automatically, never rebooting.
+// See install_auto_updates() in scripts/install.sh for why each line is here.
+Unattended-Upgrade::Origins-Pattern {
+    "origin=Ubuntu,archive=${distro_codename}-security";
+    "origin=UbuntuESMApps,archive=${distro_codename}-apps-security";
+    "origin=UbuntuESM,archive=${distro_codename}-infra-security";
+};
+// Nothing here reboots itself. A node reboot is a rejoin and costs little,
+// but it still drops live tunnels; the operator picks the moment.
+Unattended-Upgrade::Automatic-Reboot "false";
+// Removes kernels and headers that no longer have a package depending on
+// them. Left off, /boot on a small VPS fills and then apt fails silently
+// for everything else.
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+// No mail: there is no mail transport on these boxes and a unit that fails
+// to send every night is noise that trains an operator to ignore it.
+Unattended-Upgrade::Mail "";
+UUEOF
+    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'AUEOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+AUEOF
+    systemctl enable --now unattended-upgrades.service >/dev/null 2>&1 || true
+    # `systemctl enable` returning 0 says nothing about whether the config
+    # parses — same standard the rest of this installer is held to.
+    if unattended-upgrades --dry-run --debug >/dev/null 2>&1; then
+        ok "unattended security upgrades enabled ($role, no auto-reboot)"
+    else
+        note "unattended-upgrades is installed but refused a dry run;"
+        note "check: unattended-upgrades --dry-run --debug"
+    fi
+}
+
+harden_sshd() {
+    [[ $DO_SSH -eq 1 ]] || return 0
+    if [[ $DRY_RUN -eq 1 ]]; then
+        note "would disable ssh password auth (if a key is already authorized)"
+        return 0
+    fi
+    # Turning off password auth on a box you are holding open WITH a password
+    # locks you out of your own server. Only ever do this when a key is
+    # already trusted.
+    # A key that is PRESENT is not a key that WORKS, and the difference costs
+    # the operator their server. PuTTYgen's "Save public key" writes RFC4716 —
+    # multi-line, with BEGIN/END headers — which sshd ignores and which a
+    # non-empty test happily accepts. Paste that, harden on it, and the next
+    # login is refused with no way back in.
+    #
+    # The same rule this product already applies to WireGuard keys: validated
+    # as a real key, not merely by length. `ssh-keygen -l -f` parses the file
+    # and fails on anything sshd would not read.
+    local _k _usable=0 _present=0
+    for _k in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
+        [[ -s "$_k" ]] || continue
+        _present=1
+        if ssh-keygen -l -f "$_k" >/dev/null 2>&1; then _usable=1; break; fi
+    done
+
+    if (( _usable )); then
+        sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+        sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
+        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+        ok "ssh password auth disabled ($1)"
+    elif (( _present )); then
+        # "No key" is a step not taken; "a key that will not parse" is a step
+        # taken WRONG. Treating the second as the first is how an operator
+        # finds out by being locked out.
+        note "an authorized_keys file exists but no usable key could be read from
+       it — leaving password auth ON. From PuTTYgen, copy the one-line text
+       in its \"Public key for pasting into OpenSSH authorized_keys file\"
+       box, not the file its \"Save public key\" button writes.
+       Check with: ssh-keygen -l -f /root/.ssh/authorized_keys"
+    else
+        note "no authorized_keys found — leaving password auth ON so you keep access"
+    fi
+}
+
+# ZTV_PROVISION_TOKEN lets cloud-init and CI pass the token without it
+# appearing in argv. A --provision-token flag still wins over it.
+CONTROL_URL="" PROVISION_TOKEN="${ZTV_PROVISION_TOKEN:-}" REGION="" NODE_ROLE="both" WG_PORT="51820"
+OBFS_PORT="0" WG_PORT_GIVEN=0
+# An age PUBLIC key (age1…) to encrypt nightly backups to. Empty leaves the
+# backup timer installed and disabled, which is what it has always been.
+BACKUP_RECIPIENT=""
 SWAP_SIZE=""
 
 WALLET_BTC="${WALLET_BTC:-}"
@@ -99,17 +323,33 @@ while [[ $# -gt 0 ]]; do
         --domain) DOMAIN="${2:-}"; shift 2 ;;
         --email) EMAIL="${2:-}"; shift 2 ;;
         --no-firewall) DO_FIREWALL=0; shift ;;
+        --non-interactive|--no-prompt) INTERACTIVE=never; shift ;;
         --skip-preflight) SKIP_PREFLIGHT=1; shift ;;
         --no-ssh-hardening) DO_SSH=0; shift ;;
         --no-vpn) DO_VPN=0; shift ;;
+        --admin-allow) ADMIN_ALLOW+=("${2:-}"); shift 2 ;;
+        --cloudflare) BEHIND_CLOUDFLARE=1; shift ;;
+        --cloudflare-lock-origin) BEHIND_CLOUDFLARE=1; CF_LOCK_ORIGIN=1; shift ;;
         --wallet) WALLET_BTC="${2:-}"; shift 2 ;;
+        --backup-key) BACKUP_RECIPIENT="${2:-}"; shift 2 ;;
         --control-url) CONTROL_URL="${2:-}"; shift 2 ;;
         --provision-token) PROVISION_TOKEN="${2:-}"; shift 2 ;;
+        # A token on the command line is in the shell history afterwards and
+        # in `ps` for any local user while the install runs. It is IP-pinned
+        # on first use and revocable, so the exposure is bounded rather than
+        # fatal, but neither is a reason to put a credential in argv when a
+        # file costs one flag. cloud-init should use ZTV_PROVISION_TOKEN.
+        --provision-token-file)
+            [[ -r "${2:-}" ]] || { echo "  cannot read ${2:-}" >&2; exit 1; }
+            PROVISION_TOKEN="$(tr -d '\r\n[:space:]' < "$2")"; shift 2 ;;
         --region) REGION="${2:-}"; shift 2 ;;
         --role) NODE_ROLE="${2:-}"; shift 2 ;;
-        --wg-port) WG_PORT="${2:-}"; shift 2 ;;
+        --wg-port) WG_PORT="${2:-}"; WG_PORT_GIVEN=1; shift 2 ;;
+        --obfs-port) OBFS_PORT="${2:-}"; shift 2 ;;
+        --no-obfs) OBFS_PORT=0; shift ;;
         --swap) SWAP_SIZE="${2:-}"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
+        --refresh-node-files) REFRESH_NODE_FILES=1; shift ;;
         -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
         *) echo "unknown flag: $1" >&2; exit 64 ;;
     esac
@@ -128,11 +368,401 @@ run() {
     else "$@"; fi
 }
 
-[[ "$MODE" == "test" || "$MODE" == "production" || "$MODE" == "node" ]] \
-    || die "--mode must be test, production or node (see --help)"
+# ============================================================================
+# INTERACTIVE SETUP
+# ============================================================================
+#
+# Everything the installer needs, asked for, when it was not given on the
+# command line. Deploying a VPS should not require knowing the flag list in
+# advance — and the flags stay, because a second deployment should not require
+# answering the questions again.
+#
+# THE RULE THAT MATTERS: never prompt unless stdin is a terminal. cloud-init,
+# CI, `curl … | bash` and Ansible all run this with no terminal attached, and
+# a read(1) there does not ask anybody anything — it either gets EOF and takes
+# an empty answer, or blocks forever holding the boot. Both are worse than the
+# error message the flag-driven path already prints. `--non-interactive`
+# forces that path even on a terminal, for a human who wants the failure.
+can_prompt() {
+    case "$INTERACTIVE" in
+        never) return 1 ;;
+        always) return 0 ;;
+        *) [[ -t 0 && -t 1 ]] ;;
+    esac
+}
+
+# ask <var> <prompt> <default> [validator] [help]
+#
+# Loops until the answer validates. An empty answer takes the default; a
+# default of "" with a validator means the question must be answered.
+ask() {
+    local __var="$1" __prompt="$2" __default="$3" __check="${4:-}" __help="${5:-}"
+    local __ans __shown
+    [[ -n "$__help" ]] && printf '%s    %s%s\n' "$DIM" "$__help" "$NC"
+    while true; do
+        __shown="$__prompt"
+        [[ -n "$__default" ]] && __shown="$__prompt [$__default]"
+        printf '%s  ? %s: %s' "$YLW" "$__shown" "$NC"
+        # EOF is not an empty answer. Input ending mid-questionnaire used to
+        # take the default, or re-ask a required question and hit EOF again,
+        # and again — an installer that hangs forever instead of exiting. Any
+        # loop reading from stdin needs this; there is no terminal to notice
+        # the spin.
+        if ! IFS= read -r __ans; then
+            [[ -n "$__default" ]] && { printf -v "$__var" '%s' "$__default"; return 0; }
+            printf '\n'
+            die "input ended while waiting for: $__prompt"
+        fi
+        [[ -z "$__ans" ]] && __ans="$__default"
+        if [[ -z "$__ans" ]]; then
+            printf '%s    (required)%s\n' "$RED" "$NC"
+            continue
+        fi
+        if [[ -n "$__check" ]] && ! "$__check" "$__ans"; then
+            continue
+        fi
+        printf -v "$__var" '%s' "$__ans"
+        return 0
+    done
+}
+
+# ask_yn <var> <prompt> <default y|n> [help] — sets the var to 1 or 0.
+ask_yn() {
+    local __var="$1" __prompt="$2" __default="$3" __help="${4:-}" __ans
+    [[ -n "$__help" ]] && printf '%s    %s%s\n' "$DIM" "$__help" "$NC"
+    while true; do
+        printf '%s  ? %s [%s/%s]: %s' "$YLW" "$__prompt" \
+               "$([[ $__default == y ]] && echo Y || echo y)" \
+               "$([[ $__default == n ]] && echo N || echo n)" "$NC"
+        if ! IFS= read -r __ans; then
+            printf -v "$__var" '%s' "$([[ $__default == y ]] && echo 1 || echo 0)"
+            return 0
+        fi
+        [[ -z "$__ans" ]] && __ans="$__default"
+        case "${__ans,,}" in
+            y|yes) printf -v "$__var" '%s' 1; return 0 ;;
+            n|no)  printf -v "$__var" '%s' 0; return 0 ;;
+            *) printf '%s    answer y or n%s\n' "$RED" "$NC" ;;
+        esac
+    done
+}
+
+# --- validators. Each prints WHY it refused, then the loop re-asks. ---------
+# They are the same rules the flag path enforces further down; the point is to
+# say so before the install starts rather than after it has written half a box.
+
+v_mode() {
+    case "$1" in
+        test|production|node) return 0 ;;
+        *) printf '%s    must be: test, production or node%s\n' "$RED" "$NC"; return 1 ;;
+    esac
+}
+
+v_domain() {
+    if [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ && "$1" == *.* ]]; then
+        return 0
+    fi
+    printf '%s    a bare hostname, e.g. 0trustvpn.com — no https://, no trailing path%s\n' "$RED" "$NC"
+    return 1
+}
+
+v_email() {
+    [[ "$1" == *@*.* && "$1" != *" "* ]] && return 0
+    printf '%s    that does not look like an email address%s\n' "$RED" "$NC"
+    return 1
+}
+
+v_url() {
+    [[ "$1" =~ ^https?://[^[:space:]/]+ ]] && return 0
+    printf '%s    a URL, e.g. https://0trustvpn.com%s\n' "$RED" "$NC"
+    return 1
+}
+
+v_region() {
+    [[ "$1" =~ ^[a-z]{2,8}$ ]] && return 0
+    printf '%s    a short lowercase code: zur, rey or buc%s\n' "$RED" "$NC"
+    return 1
+}
+
+v_role() {
+    case "$1" in
+        entry|exit|both) return 0 ;;
+        *) printf '%s    must be: entry, exit or both%s\n' "$RED" "$NC"; return 1 ;;
+    esac
+}
+
+v_port() {
+    [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )) && return 0
+    printf '%s    a port number, 1-65535%s\n' "$RED" "$NC"
+    return 1
+}
+
+v_port0() {
+    [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 0 && $1 <= 65535 )) && return 0
+    printf '%s    a port number, or 0 to turn it off%s\n' "$RED" "$NC"
+    return 1
+}
+
+# The relay cannot share the WireGuard port — it would take the tunnel's own
+# listener away. The flag path refuses the pair too, but refusing it only
+# THERE means the operator answers every remaining question and is then
+# dropped back to the shell with nothing installed and no way to correct one
+# answer. Catch it where it is typed.
+v_obfs_port() {
+    v_port0 "$1" || return 1
+    if [[ "$1" != "0" && "$1" == "$WG_PORT" ]]; then
+        printf '%s    that is the WireGuard port — pick another, or 0 to turn it off%s\n' \
+               "$RED" "$NC"
+        return 1
+    fi
+    return 0
+}
+
+v_token() {
+    [[ "$1" =~ ^[A-Za-z0-9_-]{8,}$ ]] && return 0
+    printf '%s    that is not a provisioning token — they look like ztvp-xxxxxxxx%s\n' "$RED" "$NC"
+    return 1
+}
+
+v_swap() {
+    [[ "$1" == "none" ]] && return 0
+    [[ "$1" =~ ^[0-9]+[MG]$ ]] && return 0
+    printf '%s    a size like 2G or 512M, or "none"%s\n' "$RED" "$NC"
+    return 1
+}
+
+# An age recipient is a public key and safe to paste. The PRIVATE half must
+# never reach this machine: the entire point of encrypting the backups is that
+# whoever takes this server cannot read them.
+v_age() {
+    [[ "$1" == "skip" ]] && return 0
+    [[ "$1" =~ ^age1[0-9a-z]{58}$ ]] && return 0
+    if [[ "$1" == AGE-SECRET-KEY-* ]]; then
+        printf '%s    that is the PRIVATE key. Paste the public one (age1…) —\n' "$RED"
+        printf '    the secret half must never be on this server, or the backups\n'
+        printf '    are readable by anyone who takes it.%s\n' "$NC"
+        return 1
+    fi
+    printf '%s    an age public key looks like age1 followed by 58 characters%s\n' "$RED" "$NC"
+    return 1
+}
+
+# The wallet is checked by the real thing — validate_wallet, including the
+# pin in scripts/wallet.pin — in a subshell so a refusal re-asks instead of
+# exiting the installer.
+v_wallet() {
+    [[ "$1" == "later" ]] && return 0
+    ( validate_wallet "$1" ) >/dev/null 2>&1 && return 0
+    printf '%s%s' "$RED" "$NC"
+    ( validate_wallet "$1" ) 2>&1 | sed 's/^/    /' || true
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# collect_missing — fill in whatever the command line did not give us.
+#
+# Called BEFORE the validation block below, never instead of it: a prompted
+# answer goes through exactly the same checks a flag does, so there is one
+# definition of a valid value and the interactive path cannot drift into
+# accepting something the flag path refuses.
+# ---------------------------------------------------------------------------
+collect_missing() {
+    local need=0
+    [[ -z "$MODE" ]] && need=1
+    case "$MODE" in
+        production) [[ -z "$DOMAIN" || -z "$EMAIL" ]] && need=1 ;;
+        node) [[ -z "$CONTROL_URL" || -z "$PROVISION_TOKEN" || -z "$REGION" ]] && need=1 ;;
+    esac
+    [[ $need -eq 0 ]] && return 0
+
+    if ! can_prompt; then
+        # Say WHY it is not asking. "production needs --domain" on a box where
+        # the operator expected to be asked is a confusing message on its own.
+        note "not a terminal — no questions will be asked; pass the flags instead"
+        return 0
+    fi
+
+    printf '\n%s  0trust installer%s\n' "$GRN" "$NC"
+    printf '%s  Answer these and the box configures itself. Everything here is\n' "$DIM"
+    printf '  also a command-line flag (--help) so a second deployment needs no\n'
+    printf '  questions. Ctrl-C now changes nothing.%s\n\n' "$NC"
+
+    [[ -z "$MODE" ]] && ask MODE "What is this box" "" v_mode \
+"production = the control plane: website, API, admin dashboard, payments.
+     node       = a mesh server that carries customer traffic.
+     test       = everything on one VPS to try it out. Not for customers."
+
+    case "$MODE" in
+      production) collect_production ;;
+      node)       collect_node ;;
+      test)       collect_test ;;
+    esac
+    confirm_plan
+}
+
+collect_production() {
+    printf '\n%s  --- control plane ---%s\n' "$GRN" "$NC"
+    [[ -z "$DOMAIN" ]] && ask DOMAIN "Domain" "" v_domain \
+"Must already point at THIS server's public IP — Let's Encrypt checks it
+     during the install, and a certificate cannot be issued before DNS is right."
+    [[ -z "$EMAIL" ]] && ask EMAIL "Email for certificate expiry notices" "" v_email \
+"Goes to Let's Encrypt only. It is not published and no customer sees it."
+
+    if [[ -z "$WALLET_BTC" ]]; then
+        printf '\n%s  --- taking money ---%s\n' "$GRN" "$NC"
+        ask WALLET_BTC "Bitcoin extended PUBLIC key (zpub/xpub), or \"later\"" \
+            "later" v_wallet \
+"This is what makes paid signup work on day one. It is a PUBLIC key: the
+     installer derives a fresh receive address per invoice and can never spend.
+     Never paste a private key or a seed phrase here.
+     \"later\" installs fine — signup stays free-trial only until you set it."
+        [[ "$WALLET_BTC" == "later" ]] && WALLET_BTC=""
+    fi
+
+    if [[ -z "$BACKUP_RECIPIENT" ]]; then
+        printf '\n%s  --- backups ---%s\n' "$GRN" "$NC"
+        ask BACKUP_RECIPIENT "age public key to encrypt nightly backups to, or \"skip\"" \
+            "skip" v_age \
+"Without one the backup timer stays installed and switched OFF, which is
+     where it has always been left — and the database holds every account's
+     subscription expiry. A token alone cannot rebuild that, so losing this
+     box without a backup means every paying customer loses what they bought.
+     Generate the key on YOUR machine, not here:
+       age-keygen -o 0trust-backup.key      # keep this file safe and offline
+       grep 'public key' 0trust-backup.key  # paste that age1... value below
+     Only the public half goes on this server. That is deliberate: whoever
+     takes the server must not be able to read the backups it made."
+        [[ "$BACKUP_RECIPIENT" == "skip" ]] && BACKUP_RECIPIENT=""
+    fi
+
+    printf '\n%s  --- this machine ---%s\n' "$GRN" "$NC"
+    if [[ -z "$SWAP_SIZE" ]]; then
+        local _sw
+        ask _sw "Swap file to create" "none" v_swap \
+"A 1GB VPS wants some. Safe here — unlike on a mesh node, where swap could
+     page a WireGuard key to disk and the installer refuses it outright."
+        [[ "$_sw" != "none" ]] && SWAP_SIZE="$_sw"
+    fi
+    ask_yn DO_FIREWALL "Configure the firewall (ufw + fail2ban)" y \
+"Say no only if your provider already firewalls this box for you."
+    ask_yn DO_SSH "Disable ssh password login" y \
+"Only takes effect if an ssh key is already authorized — otherwise it is
+     skipped, because turning it off while you are holding the box open with
+     a password locks you out of your own server."
+}
+
+collect_node() {
+    printf '\n%s  --- joining the mesh ---%s\n' "$GRN" "$NC"
+    [[ -z "$CONTROL_URL" ]] && ask CONTROL_URL "Control plane URL" \
+        "https://0trustvpn.com" v_url \
+"The production box this node reports to."
+    [[ -z "$REGION" ]] && ask REGION "Region code" "zur" v_region \
+"zur = Zurich, rey = Reykjavik, buc = Bucharest. It must match the region
+     the provisioning token was minted for, or the control plane refuses."
+    [[ -z "$PROVISION_TOKEN" ]] && ask PROVISION_TOKEN "Provisioning token" "" v_token \
+"Mint it on the control plane — the dashboard's Nodes tab prints it, or:
+       sudo -u 0trust python3 /opt/0trust/api/mint-provision-token.py \\
+            --region <code> --role both --uses 20 --ttl 31536000
+     Use an enrolment token (--uses above 1): this box keeps nothing across a
+     reboot, so it has to re-register itself every time it starts."
+
+    ask NODE_ROLE "Role" "${NODE_ROLE:-both}" v_role \
+"both = accepts customers and exits their traffic. Leave it unless you are
+     deliberately splitting entry from exit."
+    # Offer 443, not the 51820 the flag defaults to. Recommending one value
+    # in the help text and defaulting to another is how an operator ends up
+    # taking the default and getting the thing the text told them not to.
+    local _wgdflt="$WG_PORT"
+    [[ $WG_PORT_GIVEN -eq 0 ]] && _wgdflt=443
+    ask WG_PORT "WireGuard UDP port" "$_wgdflt" v_port \
+"443 is recommended: UDP 443 is where QUIC lives, so at the flow level this
+     looks like ordinary web traffic rather than announcing itself on 51820.
+     It does NOT defeat deep packet inspection — that is the next question."
+    if [[ "$OBFS_PORT" == "0" ]]; then
+        local _ob _dflt=8443
+        [[ "$WG_PORT" != "443" ]] && _dflt=443
+        ask _ob "DPI-protection relay port (0 = off)" "$_dflt" v_obfs_port \
+"Lets customers turn on obfuscation, which removes WireGuard's signature so
+     deep packet inspection cannot identify the tunnel. Off by default for
+     them either way; this just makes it available on this node. Costs a
+     little throughput only for customers who switch it on. Cannot be the
+     same port as WireGuard above."
+        OBFS_PORT="$_ob"
+    fi
+    ask_yn DO_FIREWALL "Configure the firewall (ufw + fail2ban)" y
+    ask_yn DO_SSH "Disable ssh password login" y \
+"Same caveat as always: skipped unless a key is already authorized."
+}
+
+collect_test() {
+    printf '\n%s  --- test box ---%s\n' "$GRN" "$NC"
+    note "No TLS, one machine wearing three region codes, and multi-hop that"
+    note "routes correctly but hides nothing. Fine to try the product on;"
+    note "never point a customer at it."
+    ask_yn DO_VPN "Stand up a real on-box mesh (3 WireGuard interfaces)" y \
+"No gives you the old behaviour: placeholder rows, no tunnel to connect to."
+    ask_yn DO_FIREWALL "Configure the firewall" y
+}
+
+# confirm_plan — show what is about to happen and get a yes.
+#
+# The installer writes packages, a service user, secrets, a database and
+# firewall rules. An operator who mistyped the domain three questions ago
+# should find out here, not from a certificate failure halfway through.
+confirm_plan() {
+    printf '\n%s  --- about to install ---%s\n' "$GRN" "$NC"
+    printf '    mode          %s\n' "$MODE"
+    case "$MODE" in
+      production)
+        printf '    domain        %s\n' "$DOMAIN"
+        printf '    cert email    %s\n' "$EMAIL"
+        printf '    backups       %s\n' \
+               "$([[ -n "$BACKUP_RECIPIENT" ]] && echo "nightly, encrypted to ${BACKUP_RECIPIENT:0:12}…" \
+                                               || echo "OFF — nothing is backed up")"
+        printf '    payments      %s\n' \
+               "$([[ -n "$WALLET_BTC" ]] && echo "watch (BTC, address per invoice)" \
+                                         || echo "not configured — free trial only")"
+        [[ -n "$SWAP_SIZE" ]] && printf '    swap          %s\n' "$SWAP_SIZE"
+        ;;
+      node)
+        printf '    control plane %s\n' "$CONTROL_URL"
+        printf '    region/role   %s / %s\n' "$REGION" "$NODE_ROLE"
+        printf '    wireguard     udp %s\n' "$WG_PORT"
+        printf '    DPI relay     %s\n' \
+               "$([[ "$OBFS_PORT" != "0" ]] && echo "udp $OBFS_PORT" || echo "off")"
+        printf '    disk          tmpfs — keys and node id are RAM only\n'
+        ;;
+      test)
+        printf '    on-box mesh   %s\n' "$([[ $DO_VPN -eq 1 ]] && echo yes || echo "no (placeholder rows)")"
+        ;;
+    esac
+    printf '    firewall      %s\n' "$([[ $DO_FIREWALL -eq 1 ]] && echo yes || echo no)"
+    [[ "$MODE" != "test" ]] && \
+        printf '    ssh hardening %s\n' "$([[ $DO_SSH -eq 1 ]] && echo yes || echo no)"
+    printf '\n'
+    local go
+    ask_yn go "Go ahead" y
+    [[ $go -eq 1 ]] || die "nothing was changed"
+    printf '\n'
+}
+
+# --refresh-node-files needs no mode, and must not be asked for one: it
+# updates a node that already exists and reads everything it needs back off
+# that node. Requiring --mode here would make shipping a one-line node fix
+# cost the same six answers as the original install. Every other check below
+# is already gated on $MODE, so an empty mode skips them.
+[[ $REFRESH_NODE_FILES -eq 1 ]] || collect_missing
+
+if [[ $REFRESH_NODE_FILES -eq 0 ]]; then
+    [[ "$MODE" == "test" || "$MODE" == "production" || "$MODE" == "node" ]] \
+        || die "--mode must be test, production or node (see --help)"
+fi
 if [[ "$MODE" == "node" ]]; then
     [[ -n "$CONTROL_URL" ]] || die "node needs --control-url https://<control plane>"
-    [[ -n "$PROVISION_TOKEN" ]] || die "node needs --provision-token (mint one on the control plane: api/mint-provision-token.py, or the dashboard)"
+    [[ -n "$PROVISION_TOKEN" ]] || die "node needs a provisioning token. Mint one on the control plane
+    (api/mint-provision-token.py, or the dashboard), then pass it as
+    --provision-token, --provision-token-file <path>, or the
+    ZTV_PROVISION_TOKEN environment variable."
     [[ -n "$REGION" ]] || die "node needs --region (zur|rey|buc)"
     [[ "$CONTROL_URL" =~ ^https?://[^[:space:]/]+ ]] \
         || die "--control-url must be a URL, e.g. https://0trustvpn.com"
@@ -145,6 +775,13 @@ if [[ "$MODE" == "node" ]]; then
     case "$NODE_ROLE" in entry|exit|both) ;; *) die "--role must be entry|exit|both" ;; esac
     [[ "$WG_PORT" =~ ^[0-9]+$ ]] && (( WG_PORT >= 1 && WG_PORT <= 65535 )) \
         || die "--wg-port must be 1-65535"
+    [[ "$OBFS_PORT" =~ ^[0-9]+$ ]] && [[ "$OBFS_PORT" -ge 0 && "$OBFS_PORT" -le 65535 ]] \
+        || die "--obfs-port must be 0-65535"
+    # Both ends check this. The control plane refuses the pair too, because a
+    # relay on the WireGuard port would take the tunnel's own listener away
+    # and the node would look fine while answering nobody.
+    [[ "$OBFS_PORT" == "0" || "$OBFS_PORT" != "$WG_PORT" ]] \
+        || die "--obfs-port cannot be the same as --wg-port ($WG_PORT)"
     # Not a matter of taste. A mesh node keeps its WireGuard private key on
     # tmpfs so it never touches persistent storage, and web/privacy.html,
     # web/audit.html and docs/AUDIT.md 5.3 all tell customers so. Swap is a
@@ -162,14 +799,240 @@ if [[ "$MODE" == "production" ]]; then
     [[ "$DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ && "$DOMAIN" == *.* ]] \
         || die "--domain must be a bare FQDN, e.g. 0trustvpn.com (no scheme, no path)"
 fi
+
+# --- who may reach the operations dashboard --------------------------------
+# The dashboard can ban a customer, refund an invoice (revoking the days it
+# bought), add a mesh node, and read the node roster. And /api/v1/admin/setup
+# is guarded on nothing but "no operator exists yet", so on a deployment
+# nobody has signed into, whoever reaches it first OWNS the control plane.
+#
+# The rendered config used to carry the restriction commented out, under a
+# comment that said "Restricted by default" — so every deployment served the
+# dashboard and the setup endpoint to the open internet while the config read
+# as though it did not. Same shape as the access-log defect: the property was
+# in the reference text and not in the bytes.
+#
+# A wildcard is refused rather than honoured. "allow 0.0.0.0/0; deny all;" is
+# an allowlist that permits everything, which is worse than no allowlist
+# because it reads like protection — the same fail-closed reasoning as
+# cloudflare-ips.sh refusing to write a list it could not verify.
+for _a in ${ADMIN_ALLOW[@]+"${ADMIN_ALLOW[@]}"}; do
+    case "$_a" in
+        0.0.0.0/0|::/0|0.0.0.0|"*")
+            die "--admin-allow $_a allows the whole internet, which is what
+       this flag exists to prevent. Leave it off to keep the dashboard on
+       loopback and reach it over an ssh tunnel:
+         ssh -L 8443:127.0.0.1:443 root@<host>   then https://localhost:8443/admin" ;;
+    esac
+    # An address or a CIDR, v4 or v6. nginx would reject anything else at
+    # reload time, which is after the install has finished changing the box.
+    [[ "$_a" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]] \
+        || [[ "$_a" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ ]] \
+        || die "--admin-allow $_a is not an address or a CIDR (e.g. 203.0.113.7 or 203.0.113.0/24)"
+done
 [[ $DRY_RUN -eq 1 || $EUID -eq 0 ]] || die "must run as root (try: sudo $0 ...)"
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# ----------------------------------------------------------------------------
+# The node-side files that live OUTSIDE the checkout.
+#
+# These are copied into /usr/local and /etc/systemd/system rather than sourced
+# from the git tree, because they run at boot and a node should not depend on
+# a working tree still being there. The consequence, which nothing handled for
+# a long time: `git pull` in the checkout changes NOTHING a node executes.
+# A real node sat on install-time copies for weeks while the tree it was
+# pulled into had moved on — its nftables rules accumulated a masquerade pair
+# per enrolment (24 of them) and its resolver still carried the bind mode that
+# dies at boot, both already fixed upstream. Both looked fixed, because the
+# checkout said so.
+#
+# So the list lives here once, and `--refresh-node-files` re-runs exactly this
+# function. A second copy of the list in an update script is the drift this
+# function exists to end.
+install_node_files() {
+# ------------------------------------------------------------------
+log "Installing meshd and the enrolment unit"
+# ------------------------------------------------------------------
+if [[ $DRY_RUN -eq 0 ]]; then
+    install -d "$LIBDIR"
+    install -m 0755 "$REPO_DIR/wireguard/0trust-meshd.py" /usr/local/bin/0trust-meshd
+    # Copied rather than sourced from the checkout: this runs at boot, and
+    # a node should not depend on a git working tree still being there.
+    install -m 0644 "$REPO_DIR/scripts/node-runtime.sh" "$LIBDIR/node-runtime.sh"
+    install -m 0755 "$REPO_DIR/scripts/node-runtime-apply.sh" \
+            "$LIBDIR/node-runtime-apply.sh"
+    install -m 0755 "$REPO_DIR/scripts/node-enroll.sh" /usr/local/bin/0trust-node-enroll
+    # The enrolment unit runs ProtectSystem=strict and names this in
+    # ReadWritePaths, so systemd bind-mounts it before the script starts.
+    # A path that does not exist fails the whole unit with 226/NAMESPACE
+    # and the script never runs at all — and node-runtime-apply.sh's own
+    # `mkdir -p` is inside that script, so it can never create the
+    # directory it is blocked on. Nothing else in node mode makes it:
+    # test mode and bootstrap-node.sh each created their own, which is
+    # why this only ever broke the one-command node deploy.
+    install -d -m 0755 /etc/nftables.d
+    # Same reason, and the stubby package may not have unpacked yet
+    # when this runs. ProtectSystem=strict makes the rest of /etc
+    # read-only, so a path the enrolment script writes but the unit
+    # does not name fails as "Read-only file system" — which is how
+    # /etc/stubby surfaced, one restart after /etc/nftables.d.
+    install -d -m 0755 /etc/stubby
+    install -m 0644 "$REPO_DIR/systemd/0trust-node-enroll.service" \
+            /etc/systemd/system/0trust-node-enroll.service
+    install -m 0644 "$REPO_DIR/systemd/0trust-meshd.service" \
+            /etc/systemd/system/0trust-meshd.service
+    if [[ "$OBFS_PORT" != "0" ]]; then
+        OBFS_ARCH="$(dpkg --print-architecture)"
+        OBFS_BIN="$REPO_DIR/client/dist/0trust-obfs-linux-$OBFS_ARCH"
+        # A release tarball ships this prebuilt. A git checkout does not,
+        # so build it here when the toolchain is present rather than
+        # sending the operator away mid-install — but never install a
+        # relay we could not produce, because the control plane would
+        # then advertise a transport this node cannot serve.
+        if [[ ! -x "$OBFS_BIN" ]] && command -v go >/dev/null 2>&1; then
+            log "  building 0trust-obfs for linux/$OBFS_ARCH"
+            ( cd "$REPO_DIR/client" && CGO_ENABLED=0 GOOS=linux GOARCH="$OBFS_ARCH" \
+                go build -trimpath -ldflags "-s -w" \
+                    -o "dist/0trust-obfs-linux-$OBFS_ARCH" ./cmd/0trust-obfs ) \
+                || die "0trust-obfs would not build — see the output above"
+        fi
+        [[ -x "$OBFS_BIN" ]] || die \
+"no 0trust-obfs binary for linux/$OBFS_ARCH and no Go toolchain to build one.
+   Either install golang-go and re-run, or build it elsewhere and drop it at
+     client/dist/0trust-obfs-linux-$OBFS_ARCH
+   Or re-run with --no-obfs: the node works fine without the relay, and
+   clients that land here simply connect directly."
+        install -m 0755 "$OBFS_BIN" /usr/local/bin/0trust-obfs
+        install -m 0644 "$REPO_DIR/systemd/0trust-obfs.service" \
+                /etc/systemd/system/0trust-obfs.service
+    fi
+    systemctl daemon-reload
+    systemctl enable 0trust-node-enroll.service >/dev/null 2>&1 || true
+    systemctl enable 0trust-meshd.service >/dev/null 2>&1 || true
+    [[ "$OBFS_PORT" != "0" ]] \
+        && { systemctl enable 0trust-obfs.service >/dev/null 2>&1 || true; }
+fi
+ok "0trust-node-enroll.service, 0trust-meshd.service"
+[[ "$OBFS_PORT" != "0" ]] && ok "0trust-obfs.service (udp/$OBFS_PORT)"
+# A trailing `[[ ... ]] && cmd` is the function's return value, so with obfs
+# off this returned 1 and `set -e` aborted the install at the call site —
+# silently, with no message, immediately after the files were copied. The
+# same shape as the PRIMARY_IF abort: a test used as the last statement of a
+# block becomes that block's exit status.
+return 0
+}
+
 PREFIX="${ZTV_PREFIX:-/opt/0trust}"
 ETC="${ZTV_ETC:-/etc/0trust}"
 VARLIB="${ZTV_VARLIB:-/var/lib/0trust}"
 WEBROOT="${ZTV_WEBROOT:-/var/www/0trust}"
 VENV="$PREFIX/api/.venv"
+
+# ============================================================================
+# --refresh-node-files: bring an ALREADY-INSTALLED node up to this checkout
+# ============================================================================
+#
+# `git pull` on a node changes nothing the node runs. install_node_files()
+# copies into /usr/local and /etc/systemd/system precisely so that boot does
+# not depend on a working tree still being there — a good decision with a
+# consequence nothing handled: there was no supported way to ship a node-side
+# fix at all. A real node ran install-time copies while the checkout it was
+# pulled into had moved on, so a masquerade pair accumulated per enrolment
+# (24 rules) and the resolver still carried the bind mode that dies at boot.
+# Both were already fixed upstream. Both looked fixed, because the operator
+# had pulled and the tree said so.
+#
+# This re-runs exactly install_node_files() — one definition of the list —
+# then restarts the units and CHECKS the result rather than announcing it.
+# Enrolment generates a fresh WireGuard key, so customers on this node
+# re-handshake: a brief interruption, by design, and the same thing a reboot
+# does.
+if [[ $REFRESH_NODE_FILES -eq 1 ]]; then
+    [[ $DRY_RUN -eq 1 || $EUID -eq 0 ]] || die "--refresh-node-files needs root"
+    ETC_NODE="${ZTV_ETC_NODE:-/etc/0trust-node.env}"
+    LIBDIR="${ZTV_LIBDIR:-/usr/local/lib/0trust}"
+    MESHD_ENV="${ZTV_MESHD_ENV:-/etc/0trust/meshd.env}"
+
+    [[ -f "$ETC_NODE" ]] || die \
+"$ETC_NODE is not there, so this box is not an installed 0trust node.
+       --refresh-node-files updates a node that already exists; it does not
+       install one. For a new node use --mode node."
+
+    # OBFS_PORT decides whether the relay binary and unit belong to this node,
+    # and the node recorded it at install time. Reading it back is what stops
+    # a refresh from quietly adding or removing the relay.
+    OBFS_PORT="$(grep -hoP '^OBFS_PORT=\K.*' "$ETC_NODE" 2>/dev/null || true)"
+    OBFS_PORT="${OBFS_PORT:-0}"
+    log "Refreshing node files from $REPO_DIR (obfs port: $OBFS_PORT)"
+
+    install_node_files
+
+    if [[ $DRY_RUN -eq 0 ]]; then
+        log "Restarting enrolment and meshd"
+        systemctl restart 0trust-node-enroll.service \
+            || die "enrolment failed after the refresh — journalctl -u 0trust-node-enroll"
+        systemctl restart 0trust-meshd.service \
+            || die "meshd failed after the refresh — journalctl -u 0trust-meshd"
+        [[ "$OBFS_PORT" != "0" ]] && { systemctl restart 0trust-obfs.service \
+            || die "the obfuscation relay failed after the refresh — journalctl -u 0trust-obfs"; }
+        sleep 3
+    fi
+
+    # ------------------------------------------------------------------
+    log "Verifying"
+    # ------------------------------------------------------------------
+    # Bug class #16: `systemctl restart` returning 0 is not evidence. Both
+    # things this refresh exists to fix are observable, so look at them.
+    REFRESH_BAD=0
+    if [[ $DRY_RUN -eq 1 ]]; then
+        note "dry run — nothing was copied, so there is nothing to verify"
+    else
+        # 1. NAT rules replaced, not appended. Two is correct: one v4
+        #    masquerade and one v6. More means the table is still being added
+        #    to on every enrolment.
+        NAT_N="$(nft list table inet ztv_nat 2>/dev/null | grep -c masquerade || true)"
+        if [[ "${NAT_N:-0}" == "2" ]]; then
+            ok "NAT: 1 v4 + 1 v6 masquerade rule, table replaced not appended"
+        else
+            note "NAT: $NAT_N masquerade rules in ztv_nat, expected 2."
+            note "     The table is still being appended to. Check that"
+            note "     $LIBDIR/node-runtime.sh is the copy you just installed."
+            REFRESH_BAD=1
+        fi
+
+        # 2. The resolver is answering on the mesh gateway. This is the one
+        #    that cannot be read off a config file: the config was never the
+        #    part that looked wrong — dnsmasq was simply dead.
+        MESH_GW="$(grep -hoP '^MESH_GATEWAY=\K[^/]*' "$MESHD_ENV" 2>/dev/null || true)"
+        MESH_GW="${MESH_GW:-10.64.0.1}"
+        if ss -lunH 2>/dev/null | awk '{print $4}' | grep -qxF "$MESH_GW:53"; then
+            ok "resolver: dnsmasq is answering on $MESH_GW"
+        else
+            note "resolver: nothing is listening on $MESH_GW:53."
+            note "     Clients are handed this as their only DNS, so every"
+            note "     lookup in the tunnel fails while the client reports"
+            note "     itself connected. journalctl -u dnsmasq"
+            REFRESH_BAD=1
+        fi
+    fi
+
+    if [[ $DRY_RUN -eq 1 ]]; then
+        # Not "refreshed and verified": nothing was copied and nothing was
+        # checked. An installer claiming a verification it skipped is the
+        # defect this script already carries a fix for (bug class #16).
+        printf '\n%s  Refresh rendered (dry run). Nothing was copied or checked.%s\n\n' \
+               "$GRN" "$NC"
+        exit 0
+    fi
+    if [[ $REFRESH_BAD -eq 0 ]]; then
+        printf '\n%s  Node files refreshed and verified.%s\n\n' "$GRN" "$NC"
+        exit 0
+    fi
+    printf '\n%s  Files were copied, but the checks above did not pass.%s\n\n' "$YLW" "$NC"
+    exit 1
+fi
+
 NGINX_SITE="${ZTV_NGINX_SITE:-/etc/nginx/sites-available/0trust}"
 
 # Before anything is written: a bad --wallet must stop the install, not be
@@ -263,7 +1126,15 @@ preflight_host() {
     # the operator should hear it now rather than after the install claims a
     # mesh it could not build.
     if [[ "$MODE" == "node" || ( "$MODE" == "test" && $DO_VPN -eq 1 ) ]]; then
-        if ! ip link add dev ztvwgprobe type wireguard >/dev/null 2>&1; then
+        if ! command -v ip >/dev/null 2>&1; then
+            # Distinguished from the kernel case on purpose. Both make the
+            # probe below fail, and collapsing them tells an operator whose
+            # box is missing a package to go and buy a different VPS.
+            printf '%s[!] iproute2 is not installed — cannot probe WireGuard%s\n' "$RED" "$NC" >&2
+            note "this is a missing package, not a kernel limitation:"
+            note "  apt-get install -y iproute2"
+            [[ "$MODE" == "node" ]] && fatal=1
+        elif ! ip link add dev ztvwgprobe type wireguard >/dev/null 2>&1; then
             printf '%s[!] this kernel cannot create a WireGuard interface%s\n' "$RED" "$NC" >&2
             note "common on LXC and OpenVZ VPSes. A node needs a KVM host."
             [[ "$MODE" == "node" ]] && fatal=1
@@ -323,8 +1194,12 @@ if [[ "$MODE" == "node" ]]; then
     # stubby is the DNS-over-TLS stub dnsmasq forwards to; ca-certificates is
     # what authenticates the resolver to it, so neither is optional.
     NODE_PACKAGES=(wireguard wireguard-tools nftables dnsmasq stubby python3
-                   curl ca-certificates)
-    [[ $DO_FIREWALL -eq 1 ]] && NODE_PACKAGES+=(ufw)
+                   curl ca-certificates iproute2)
+    # fail2ban here for the same reason as on the control plane: sshd is the
+    # one service on a node that takes credentials from the whole internet.
+    # It was missing, while `ufw allow 22/tcp` below opens that port on every
+    # node we run.
+    [[ $DO_FIREWALL -eq 1 ]] && NODE_PACKAGES+=(ufw fail2ban)
     if [[ $DRY_RUN -eq 0 ]]; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
@@ -371,6 +1246,13 @@ JCONF
     ok "/etc/wireguard, /etc/0trust, /var/0trust are tmpfs; swap off; journald volatile"
 
     # ------------------------------------------------------------------
+    log "Hardening ssh on this node"
+    # ------------------------------------------------------------------
+    install_fail2ban_jail
+    harden_sshd "node"
+    install_auto_updates "node"
+
+    # ------------------------------------------------------------------
     log "Enrolment credentials"
     # ------------------------------------------------------------------
     # The one file on real disk. Root-only, and named so nobody mistakes it
@@ -389,6 +1271,7 @@ CONTROL_URL=$CONTROL_URL
 REGION=$REGION
 NODE_ROLE=$NODE_ROLE
 WG_PORT=$WG_PORT
+OBFS_PORT=$OBFS_PORT
 ZTV_PROVISION_TOKEN=$PROVISION_TOKEN
 ENV
         chmod 600 "$ETC_NODE"
@@ -398,24 +1281,7 @@ ENV
     # ------------------------------------------------------------------
     log "Installing meshd and the enrolment unit"
     # ------------------------------------------------------------------
-    if [[ $DRY_RUN -eq 0 ]]; then
-        install -d "$LIBDIR"
-        install -m 0755 "$REPO_DIR/wireguard/0trust-meshd.py" /usr/local/bin/0trust-meshd
-        # Copied rather than sourced from the checkout: this runs at boot, and
-        # a node should not depend on a git working tree still being there.
-        install -m 0644 "$REPO_DIR/scripts/node-runtime.sh" "$LIBDIR/node-runtime.sh"
-        install -m 0755 "$REPO_DIR/scripts/node-runtime-apply.sh" \
-                "$LIBDIR/node-runtime-apply.sh"
-        install -m 0755 "$REPO_DIR/scripts/node-enroll.sh" /usr/local/bin/0trust-node-enroll
-        install -m 0644 "$REPO_DIR/systemd/0trust-node-enroll.service" \
-                /etc/systemd/system/0trust-node-enroll.service
-        install -m 0644 "$REPO_DIR/systemd/0trust-meshd.service" \
-                /etc/systemd/system/0trust-meshd.service
-        systemctl daemon-reload
-        systemctl enable 0trust-node-enroll.service >/dev/null 2>&1 || true
-        systemctl enable 0trust-meshd.service >/dev/null 2>&1 || true
-    fi
-    ok "0trust-node-enroll.service, 0trust-meshd.service"
+    install_node_files
 
     # ------------------------------------------------------------------
     log "Firewall"
@@ -425,6 +1291,8 @@ ENV
         ufw default allow outgoing >/dev/null
         ufw allow 22/tcp comment 'ssh' >/dev/null
         ufw allow "$WG_PORT/udp" comment '0trust wireguard' >/dev/null
+        [[ "$OBFS_PORT" != "0" ]] \
+            && ufw allow "$OBFS_PORT/udp" comment '0trust obfuscation' >/dev/null
         ufw allow in on wg0 >/dev/null 2>&1 || true
         # No `ufw allow 53`: the resolver binds the mesh gateway only. An open
         # resolver on a public address is a DNS-amplification abuse report
@@ -458,6 +1326,11 @@ ENV
     systemctl restart 0trust-meshd.service
     ok "meshd running"
 
+    if [[ "$OBFS_PORT" != "0" ]]; then
+        systemctl restart 0trust-obfs.service \
+            || die "the obfuscation relay would not start — journalctl -u 0trust-obfs"
+    fi
+
     # ------------------------------------------------------------------
     log "Node runtime: NAT, egress filter, resolver"
     # ------------------------------------------------------------------
@@ -478,6 +1351,19 @@ ENV
     else
         note "wg0 is not up yet — journalctl -u 0trust-meshd"
     fi
+    # Same standard as wg0 above, and for the same reason: `systemctl start`
+    # returning 0 says the unit was launched, not that anything is listening.
+    # A relay the control plane advertises and nothing answers on gives every
+    # customer who turns obfuscation on a tunnel that never handshakes.
+    if [[ "$OBFS_PORT" != "0" ]]; then
+        if ss -lunp 2>/dev/null | grep -q ":$OBFS_PORT\b"; then
+            ok "the obfuscation relay is listening on udp/$OBFS_PORT"
+        else
+            note "NOTHING is listening on udp/$OBFS_PORT — the control plane will
+       advertise obfuscation to clients and they will not connect.
+       Check: journalctl -u 0trust-obfs"
+        fi
+    fi
     if curl -fsS --max-time 15 "$CONTROL_URL/api/v1/regions" 2>/dev/null \
          | grep -q "\"$REGION\""; then
         ok "the control plane lists $REGION as live"
@@ -492,6 +1378,9 @@ ENV
 
     region     $REGION ($NODE_ROLE)
     endpoint   $PUBLIC_IP:$WG_PORT
+    obfs       $([[ "$OBFS_PORT" == "0" ]] \
+                  && echo 'off — clients here connect as plain WireGuard' \
+                  || echo "udp/$OBFS_PORT — clients may opt in to DPI protection")
     disk       tmpfs — the WireGuard key and node PSK are RAM only
     on reboot  0trust-node-enroll generates a new key and rejoins as $NODE_ID
 
@@ -559,8 +1448,11 @@ fi
 # ----------------------------------------------------------------------------
 log "Installing packages"
 # ----------------------------------------------------------------------------
+# iproute2 is Essential on a stock Ubuntu image and absent from minimal
+# container bases. The install reads `ip` after this point to pick the
+# interface it masquerades on, so it is named rather than assumed.
 PACKAGES=(nginx python3 python3-venv python3-pip sqlite3 curl jq openssl
-          wireguard-tools ca-certificates)
+          wireguard-tools ca-certificates iproute2)
 [[ $DO_FIREWALL -eq 1 ]] && PACKAGES+=(ufw fail2ban)
 [[ "$MODE" == "production" ]] && PACKAGES+=(certbot python3-certbot-nginx)
 
@@ -647,12 +1539,33 @@ log "Generating secrets"
 # challenge in flight.
 gen() { openssl rand -hex 32; }
 
-if [[ $DRY_RUN -eq 0 && ! -f "$ETC/api.env" ]]; then
-    NODE_PSK="$(gen)"; TRIAL_SECRET="$(gen)"
-    cat > "$ETC/api.env" <<ENVEOF
+# One definition of the control plane's environment file, emitted to stdout.
+#
+# It is a function so that the copy CI reads and the copy that gets installed
+# cannot be different files. Nothing read these bytes at all until recently,
+# which is how ZTV_PAYMENT_PROVIDER=btcpay survived in the upgrade path — the
+# single setting that decides whether payments are ever credited, in the one
+# file no test opened.
+# Test mode has no domain and is served over plain HTTP from an address, so
+# there is no meaningful origin to name; empty leaves the API on its built-in
+# default rather than handing it "https://".
+if [[ -n "${DOMAIN:-}" ]]; then
+    CORS_ORIGINS="https://$DOMAIN,https://www.$DOMAIN"
+else
+    CORS_ORIGINS=""
+fi
+
+render_api_env() {
+    cat <<ENVEOF
 # 0trust control plane — generated by scripts/install.sh on $(date -u +%FT%TZ)
 ZTV_DB_PATH=$VARLIB/0trust.db
 MESH_NETWORK=10.64.0.0/10
+
+# Origins the API answers cross-origin. The site and the API are same-origin
+# on a normal deployment, so this matters only if a page is served from
+# somewhere else — but it was a literal naming 0trustvpn.com in api/main.py,
+# which meant every other deployment carried somebody else's domain here.
+ZTV_ALLOWED_ORIGINS=$CORS_ORIGINS
 
 # Mesh nodes authenticate with this. Rotating it means restarting every node.
 NODE_API_PSK=$NODE_PSK
@@ -703,15 +1616,36 @@ BTCPAY_WEBHOOK_SECRET=$(gen)
 #ZTV_PAYMENT_API_KEY=
 #ZTV_PAYMENT_IPN_SECRET=
 ENVEOF
+}
+
+if [[ $DRY_RUN -eq 0 && ! -f "$ETC/api.env" ]]; then
+    NODE_PSK="$(gen)"; TRIAL_SECRET="$(gen)"
+    render_api_env > "$ETC/api.env"
     chown root:0trust "$ETC/api.env"; chmod 640 "$ETC/api.env"
     ok "wrote $ETC/api.env with fresh secrets"
 elif [[ $DRY_RUN -eq 0 ]]; then
     # Re-run against an older install: add keys it predates rather than
     # clobbering the operator's edits.
+    #
+    # ZTV_PAYMENT_PROVIDER=watch, NOT btcpay. This said btcpay, and this is
+    # the branch that runs against an ALREADY-RUNNING deployment: re-running
+    # install.sh on a box that predates a key appends what is missing. The
+    # fresh-install branch above has always written `watch`, so this was
+    # invisible on every box anyone ever tested on.
+    #
+    # What it costs is money. poll_invoices.py returns immediately unless the
+    # provider is `watch`, so nothing would look at the chain again — while
+    # invoice creation kept handing customers addresses derived from the
+    # operator's own xpub. Real payments arrive at addresses the operator
+    # controls and not one is credited to an account, with every health check
+    # green and no BTCPay instance anywhere in the picture.
+    #
+    # It matches payments.DEFAULT_PROVIDER, the single definition;
+    # test_install.py reads that constant and fails if the two disagree.
     for kv in "ZTV_TRIAL_ENABLED=1" "ZTV_TRIAL_DAYS=7" \
               "ZTV_TRIAL_MAX_DEVICES=2" "ZTV_TRIAL_POW_BITS=20" \
               "ZTV_BTC_CONFIRMATIONS=1" "WALLET_BTC=" "NODE_RPC_BTC=" \
-              "ZTV_PAYMENT_PROVIDER=btcpay"; do
+              "ZTV_PAYMENT_PROVIDER=watch" "ZTV_ALLOWED_ORIGINS="; do
         grep -q "^${kv%%=*}=" "$ETC/api.env" || echo "$kv" >> "$ETC/api.env"
     done
     grep -q "^ZTV_TRIAL_SECRET=" "$ETC/api.env" \
@@ -769,28 +1703,191 @@ if [[ $DRY_RUN -eq 0 ]]; then
                 0trust-proxy.service 0trust-backup.service 0trust-backup.timer; do
         install -m 0644 "$REPO_DIR/systemd/$unit" "/etc/systemd/system/$unit"
     done
+    # The canary's freshness check. Its units live under canary/, not
+    # systemd/, and this loop only ever read systemd/ — so the scripts were
+    # placed at $PREFIX/canary/scripts (that hole was found and fixed once
+    # already) and the timer that runs them was never installed at all. The
+    # alarm has therefore never run on any deployment.
+    #
+    # It is the alarm that tells an operator they missed a signing deadline,
+    # on the one document in this product written to be relied on when it
+    # STOPS appearing. A canary that goes stale by accident reads to the
+    # world as a duress signal; the whole point of the check is that nobody
+    # finds out that way.
+    for unit in 0trust-canary-check.service 0trust-canary-check.timer; do
+        install -m 0644 "$REPO_DIR/canary/systemd/$unit" \
+            "/etc/systemd/system/$unit"
+    done
     systemctl daemon-reload
 fi
-# The backup timer is installed but deliberately NOT enabled: it encrypts to an
-# age recipient that does not exist yet, so enabling it here would just produce
-# a failing unit every night. docs/DR.md covers generating the key and turning
-# it on.
-ok "api, sweep timer, proxy, backup (installed, not enabled)"
+
+# Enabled only once a canary exists, for the same reason the backup timer
+# waits for a key: check.sh exits 1 with a CRITICAL wall broadcast when the
+# file is absent, so enabling it on a box that has not launched yet trades
+# "no alarm" for "an alarm that cries wolf every night". Said out loud either
+# way — a check nobody turned on is the state this whole fix is about.
+if [[ $DRY_RUN -eq 0 ]]; then
+    if [[ -f "$WEBROOT/canary.txt" ]]; then
+        systemctl enable --now 0trust-canary-check.timer >/dev/null 2>&1 || true
+        ok "canary freshness check enabled (daily)"
+    else
+        note "canary freshness check installed but NOT enabled — no canary has"
+        note "been published yet. After the first ./canary/scripts/generate.sh:"
+        note "  systemctl enable --now 0trust-canary-check.timer"
+    fi
+fi
+# Backups run only when there is a key to encrypt them to. Enabling the timer
+# without one produces a unit that fails every night, which is worse than off:
+# it looks like backups exist.
+if [[ -n "$BACKUP_RECIPIENT" ]]; then
+    if [[ $DRY_RUN -eq 0 ]]; then
+        install -d -m 0750 "$ETC"
+        printf '%s\n' "$BACKUP_RECIPIENT" > "$ETC/backup-recipients.txt"
+        chmod 0644 "$ETC/backup-recipients.txt"   # a public key; not a secret
+        command -v age >/dev/null 2>&1 || apt-get install -y -qq age >/dev/null 2>&1 || true
+        systemctl enable --now 0trust-backup.timer >/dev/null 2>&1 || true
+    fi
+    if [[ $DRY_RUN -eq 1 ]]; then
+        note "would enable 0trust-backup.timer, encrypting to $BACKUP_RECIPIENT"
+    elif ! command -v age >/dev/null 2>&1; then
+        # Say it now. The alternative is finding out at 3am when the first
+        # run fails, on the one thing whose failure is invisible until it is
+        # too late to matter.
+        note "age is not installed, so the backup timer would fail every night —
+       apt-get install age, then: systemctl enable --now 0trust-backup.timer"
+    elif systemctl is-enabled 0trust-backup.timer >/dev/null 2>&1; then
+        ok "nightly encrypted backups ON, to ${BACKUP_RECIPIENT:0:12}…"
+    else
+        note "the backup timer would not enable — systemctl status 0trust-backup.timer"
+    fi
+else
+    # Unchanged from before, and said out loud rather than left as a silence
+    # in the log. The database holds every account's expiry; a token cannot
+    # rebuild it.
+    note "backups are OFF — no age key was given. Nothing is backed up, and"
+    note "the database is the only record of what each customer has paid for."
+    note "See docs/DR.md, or re-run with --backup-key age1..."
+fi
+ok "api, sweep timer, proxy, backup"
 
 # ----------------------------------------------------------------------------
 log "Deploying the website"
 # ----------------------------------------------------------------------------
+# privacy.html §5a and llms.txt carry two fenced versions of the CDN
+# disclosure, and only one of them is true of this box. Copying both — or
+# the Cloudflare one to a box Cloudflare is not in front of, which is what
+# this step used to do — puts a false statement in a binding document.
+CDN_VARIANT=direct
+[[ $BEHIND_CLOUDFLARE -eq 1 ]] && CDN_VARIANT=behind
 if [[ $DRY_RUN -eq 0 ]]; then
     cp -r "$REPO_DIR/web/." "$WEBROOT/"
+    python3 "$REPO_DIR/scripts/render-cdn-disclosure.py" "$WEBROOT" "$CDN_VARIANT" \
+        || die "could not render the CDN disclosure into $WEBROOT — the privacy
+    policy would describe a deployment this is not. Nothing else was changed."
     chown -R www-data:www-data "$WEBROOT"
 fi
-ok "$WEBROOT"
+ok "$WEBROOT (CDN disclosure: $CDN_VARIANT)"
 
 # ----------------------------------------------------------------------------
 log "Configuring nginx"
 # ----------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# The access guard for the operations dashboard, built once.
+#
+# Empty --admin-allow means loopback only: the dashboard is then reachable
+# over an ssh tunnel and from nowhere else. That is the documented path and
+# now the default, because the alternative this replaced was shipping the
+# restriction commented out under a comment claiming it was on.
+#
+# Behind a CDN, $remote_addr is the edge, so an allowlisted customer address
+# only matches once the realip config maps CF-Connecting-IP back — which is
+# what --cloudflare installs. Without it, allowlisting your own address
+# behind Cloudflare matches nothing and locks you out instead of in.
+# ----------------------------------------------------------------------------
+admin_guard() {
+    local a
+    for a in ${ADMIN_ALLOW[@]+"${ADMIN_ALLOW[@]}"}; do
+        printf '        allow %s;\n' "$a"
+    done
+    printf '        allow 127.0.0.1;\n        allow ::1;\n        deny all;\n'
+}
+
+render_admin_locations() {
+    local ADMIN_GUARD
+    ADMIN_GUARD="$(admin_guard)"
+    cat <<EOF
+    # --- Operations dashboard ---
+    # RESTRICTED, and in the bytes rather than in a comment. The page can ban
+    # a customer, refund an invoice (revoking the days it bought), add a mesh
+    # node and read the node roster — and /api/v1/admin/setup is guarded on
+    # nothing but "no operator exists yet", so on a deployment nobody has
+    # signed into, whoever reaches it first owns the control plane.
+    #
+    # This shipped with allow/deny COMMENTED OUT beneath a comment reading
+    # "Restricted by default", and no flag uncommented them, so every real
+    # deployment published the dashboard and the setup endpoint to the open
+    # internet. Same shape as the access-log defect: the property was in the
+    # reference text and not in the rendered bytes.
+    #
+    # The assets carry the same guard — serving admin.css and admin.js openly
+    # advertises the dashboard to anyone scanning, and an allowlisted
+    # operator reaches them either way.
+    location = /admin {
+$ADMIN_GUARD
+        try_files /admin.html =404;
+        add_header X-Robots-Tag "noindex, nofollow" always;
+        add_header Cache-Control "no-store" always;
+    }
+    location = /admin.css {
+$ADMIN_GUARD
+        try_files /admin.css =404;
+    }
+    location = /admin.js {
+$ADMIN_GUARD
+        try_files /admin.js =404;
+    }
+    location /api/v1/admin/ {
+$ADMIN_GUARD
+        limit_req zone=admin burst=20 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+        include /etc/nginx/snippets/0trust-proxy.conf;
+        add_header Cache-Control "no-store" always;
+    }
+EOF
+}
+
 render_common_locations() {
     cat <<'LOCEOF'
+    # --- Warrant canary: never cached, ever ---
+    #
+    # The canary works by STOPPING. If a browser, a CDN or an intermediary
+    # keeps serving a copy after the operator stops signing, the one signal
+    # the document exists to send is the one thing that does not get through
+    # — and nothing looks wrong from either end. The reference config has had
+    # this block for a long time; the generated one, which is the config that
+    # actually deploys, served /canary.txt as an ordinary static file with
+    # default caching. audit-verify's nginx-canary-no-cache would have said
+    # so, except that it too was reading the reference file's filename.
+    location = /canary.txt {
+        add_header Content-Type "text/plain; charset=utf-8" always;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        add_header X-Frame-Options "DENY" always;
+        try_files /canary.txt =404;
+    }
+    location = /canary.txt.sig {
+        add_header Content-Type "text/plain; charset=utf-8" always;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        try_files /canary.txt.sig =404;
+    }
+    location = /pubkey.asc {
+        add_header Content-Type "application/pgp-keys; charset=utf-8" always;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        try_files /pubkey.asc =404;
+    }
+    location /canary/archive/ {
+        add_header Content-Type "text/plain; charset=utf-8" always;
+    }
+
     # --- Free trial: proof-of-work makes bulk redemption expensive, this
     #     makes it slow too. Issuing challenges is cheap, so only redemption
     #     is throttled.
@@ -837,6 +1934,18 @@ render_common_locations() {
     }
 
     location = /trial   { try_files /trial.html =404; }
+    # Renewing an existing account. Rate-limited with signup rather than the
+    # general api zone: it opens an invoice, so it costs the same to abuse.
+    location = /renew   { try_files /renew.html =404; }
+    # Landing pages. /proxy is the indexable page ABOUT the reader; /surf is
+    # the reader itself and stays noindex, because it renders other people's
+    # pages under our origin.
+    location = /proxy      { try_files /proxy.html =404; }
+    location = /crypto-vpn { try_files /crypto-vpn.html =404; }
+    # Translated landing pages (scripts/gen-i18n.py).
+    location = /es { try_files /es.html =404; }
+    location = /de { try_files /de.html =404; }
+    location = /fr { try_files /fr.html =404; }
 
     # Same branded error pages as production. They existed in the production
     # config and the files themselves did not, so nginx served its own default
@@ -846,28 +1955,9 @@ render_common_locations() {
     error_page 404 /404.html;
     error_page 500 502 503 504 /50x.html;
 
-    # --- Operations dashboard ---
-    # Restricted by default. This page can ban customers and move money, so it
-    # is the one part of the site that should not be reachable from the open
-    # internet. Replace the allow lines with your own address, or front it with
-    # a VPN or an SSH tunnel and leave it on 127.0.0.1.
-    location = /admin {
-        # allow 203.0.113.7;    # <- your address
-        # deny all;
-        try_files /admin.html =404;
-        add_header X-Robots-Tag "noindex, nofollow" always;
-        add_header Cache-Control "no-store" always;
-    }
-    location = /admin.css { try_files /admin.css =404; }
-    location = /admin.js  { try_files /admin.js  =404; }
-    location /api/v1/admin/ {
-        # allow 203.0.113.7;    # <- same restriction as the page itself
-        # deny all;
-        limit_req zone=admin burst=20 nodelay;
-        proxy_pass http://127.0.0.1:8080;
-        include /etc/nginx/snippets/0trust-proxy.conf;
-        add_header Cache-Control "no-store" always;
-    }
+LOCEOF
+    render_admin_locations
+    cat <<'LOCEOF'
 
     location = /status  { try_files /status.html =404; }
     location = /download{ try_files /download.html =404; }
@@ -875,9 +1965,122 @@ render_common_locations() {
     location = /privacy { try_files /privacy.html =404; }
     location = /terms   { try_files /terms.html =404; }
     location = /audit   { try_files /audit.html =404; }
+    # This one was in the reference config and not here, so on every real
+    # deployment it 404ed — and it is the URL /.well-known/security.txt names
+    # twice, as both Contact and Policy. A researcher following RFC 9116 to
+    # report a vulnerability arrived at a dead link. index.html's footer and
+    # help.html link it too.
+    location = /security-policy { try_files /security-policy.html =404; }
+
+    # --- Crawlers ---
+    # Served from the webroot; they are here for the explicit content type,
+    # and so that a missing file is a 404 rather than the soft-200 the old
+    # index.html fallback produced for everything.
+    location = /robots.txt {
+        add_header Content-Type "text/plain; charset=utf-8" always;
+        add_header Cache-Control "public, max-age=3600" always;
+        try_files /robots.txt =404;
+    }
+    location = /sitemap.xml {
+        add_header Content-Type "application/xml; charset=utf-8" always;
+        add_header Cache-Control "public, max-age=3600" always;
+        try_files /sitemap.xml =404;
+    }
+
+    # --- .well-known ---
+    #
+    # `^~`, not a plain prefix, and the reason is worth writing down because
+    # it is not the obvious one.
+    #
+    # The server ends with `location ~ /\. { deny all; }`. An nginx regex
+    # location beats a plain prefix location, so before this block existed
+    # everything under /.well-known/ matched the dotfile deny and returned
+    # 403 — RFC 9116 discovery dead, and with it the WKD path that
+    # security.txt itself advertises as the way to fetch the key a
+    # vulnerability report should be encrypted to.
+    #
+    # The two paths are then rescued differently, which is easy to get wrong.
+    # A NESTED `location = ...` is promoted into nginx's exact-match tree and
+    # wins before any regex is consulted, so security.txt would be reachable
+    # even under a plain-prefix parent. The nested openpgpkey block is an
+    # ordinary prefix and gets no such promotion: for WKD, the `^~` here is
+    # the whole difference between 200 and 403. Both directions are probed
+    # against a running nginx in test_install.py [5c].
+    location ^~ /.well-known/ {
+        location = /.well-known/security.txt {
+            add_header Content-Type "text/plain; charset=utf-8" always;
+            add_header Cache-Control "public, max-age=3600" always;
+        }
+        location ^~ /.well-known/openpgpkey/ {
+            add_header Content-Type "application/octet-stream" always;
+            add_header Cache-Control "public, max-age=3600" always;
+            # WKD is fetched cross-origin by mail clients and key managers.
+            add_header Access-Control-Allow-Origin "*" always;
+        }
+    }
+
+    # --- Release artifacts ---
+    # The download page links these directly. Binaries download rather than
+    # rendering inline, and SHA256SUMS/the verify script stay readable in a
+    # browser so someone can check them without saving anything first.
+    location /releases/ {
+        add_header Cache-Control "public, max-age=86400" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        location ~ /releases/.*/0trust-[^/]*$ {
+            add_header Content-Type "application/octet-stream" always;
+            add_header Content-Disposition "attachment" always;
+        }
+    }
+    location = /verify-release.sh {
+        add_header Content-Type "text/plain; charset=utf-8" always;
+        add_header Cache-Control "public, max-age=3600" always;
+    }
+    location /vendor/ {
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    # --- Brand faces ---
+    # Three quarters of the landing page's bytes are these files, and without
+    # a policy every view revalidates six of them. Thirty days rather than
+    # the year `immutable` implies, and deliberately so: the filenames carry
+    # no content hash (ibm-plex-sans-400-latin.woff2 is rewritten in place by
+    # scripts/fetch-fonts.sh), so an immutable year would strand anyone who
+    # had cached the old bytes with no way to get the new ones. A month gets
+    # essentially all of the benefit and the failure it leaves is cosmetic
+    # and self-healing.
+    location /fonts/ {
+        add_header Cache-Control "public, max-age=2592000" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
 LOCEOF
 }
 
+# Everything that has to live in nginx's http context: the rate-limit zones,
+# and — the part that took far too long to notice was missing — the logging.
+#
+# This installer generates its own site config and never installed
+# nginx/0trustvpn.com.conf, which is where the anonymizing map, the `anon`
+# format and the access_log directive all lived. So a real deployment fell
+# through to nginx's stock `combined` format in /etc/nginx/nginx.conf and
+# wrote, to /var/log/nginx/access.log, for the fourteen rotations Ubuntu's
+# stock logrotate keeps:
+#
+#   the full client IP        privacy.html says these are truncated to a /24
+#                             "before they are written"
+#   the User-Agent            AUDIT.md §4 says it is "deliberately omitted —
+#                             client fingerprinting is the main
+#                             re-identification vector against anonymized IPs"
+#   the Referer               AUDIT.md §4.1 lists it under "what's NOT in the
+#                             access log"
+#   the full request line     including DELETE /api/v1/devices/<pubkey>
+#
+# and audit-verify.sh could not catch it, because its checks looked for
+# /etc/nginx/sites-enabled/0trustvpn.com.conf — a filename this installer has
+# never created — and a missing file exits 77, which prints SKIP, which is
+# not FAIL. A no-logs VPN keeping full IPs and user agents, with a green
+# audit run. Everything the reference config claimed is emitted here now, and
+# the checks read the path this actually writes.
 render_zones() {
     cat <<'ZONEEOF'
 limit_req_zone $binary_remote_addr zone=signup:10m  rate=5r/m;
@@ -887,7 +2090,66 @@ limit_req_zone $binary_remote_addr zone=surf:10m    rate=30r/m;
 limit_req_zone $binary_remote_addr zone=trial:10m   rate=3r/m;
 limit_req_zone $binary_remote_addr zone=admin:10m   rate=120r/m;
 limit_conn_zone $binary_remote_addr zone=surfconn:10m;
+
+# Drop the last octet of an IPv4 address, or everything below the /48 of an
+# IPv6 one, before the value can reach a log line.
+map $remote_addr $remote_addr_anon {
+    ~(?P<ip>\d+\.\d+\.\d+)\.    $ip.0;
+    ~(?P<ip>[^:]+:[^:]+):       $ip::;
+    default                     0.0.0.0;
+}
+
+# Two of our paths carry a secret in the path itself, and $uri is the DECODED
+# path, so logging it verbatim publishes them:
+#
+#   DELETE /api/v1/devices/<the customer's WireGuard public key>
+#   GET    /api/v1/payment/<the invoice capability>/status
+#
+# The invoice id is a bearer capability — /methods and /status are
+# deliberately unauthenticated, because the checkout page polls them before
+# the customer has any credential — so one log line is enough to read
+# somebody's receive address and what they owe. Collapse both to the route.
+# Triage wants to know that device deletions are 500ing; it has never wanted
+# to know whose.
+map $uri $uri_anon {
+    default                                 $uri;
+    "~^/api/v1/devices/.+$"                 /api/v1/devices/-;
+    "~^/api/v1/payment/[^/]+/(?<rest>.*)$"  /api/v1/payment/-/$rest;
+}
+
+# No querystring, no User-Agent, no Referer, no secret path segment.
+log_format anon '$remote_addr_anon - [$time_local] "$request_method $uri_anon" '
+                '$status $body_bytes_sent';
+
+# Cancels the `access_log ... combined` in /etc/nginx/nginx.conf. Same level,
+# and per nginx's documentation the special value off cancels every
+# access_log directive on the current level — so the stock log stops here and
+# each of our server blocks opts back in with the format above. Without this
+# line every request is written twice: once anonymised, once not.
+access_log off;
 ZONEEOF
+}
+
+# Daily, two days kept, which is what privacy.html and AUDIT.md §4.2 both
+# say. AUDIT.md described this file for a long time before anything created
+# it; nginx's stock /etc/logrotate.d/nginx keeps fourteen weekly rotations,
+# so the claim was out by a factor of about fifty.
+render_logrotate() {
+    cat <<'LREOF'
+/var/log/nginx/0trust-access.log /var/log/nginx/0trust-error.log {
+    daily
+    rotate 2
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 www-data adm
+    sharedscripts
+    postrotate
+        [ -f /run/nginx.pid ] && kill -USR1 "$(cat /run/nginx.pid)"
+    endscript
+}
+LREOF
 }
 
 if [[ $DRY_RUN -eq 0 ]]; then
@@ -952,11 +2214,23 @@ $L6_80_DEFAULT
     # Say plainly what this is, in a header a test client can see.
     add_header X-0trust-Deployment "test-no-tls" always;
 
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'" always;
+
+    # The anon format, defined in conf.d/0trust-zones.conf. Without these two
+    # lines the http-level "access_log off" there means no log at all.
+    access_log /var/log/nginx/0trust-access.log anon buffer=32k flush=5s;
+    error_log  /var/log/nginx/0trust-error.log warn;
+    server_tokens off;
+
 EOF
         render_common_locations
         cat <<'EOF'
 
-    location / { try_files $uri $uri/ /index.html; }
+    # =404, not /index.html. The fallback served the landing page with a 200
+    # for every unknown URL, so the branded 404 page could never appear and a
+    # crawler could mint unlimited duplicate copies of the homepage from
+    # typos. Every clean URL the site uses has an exact-match block above.
+    location / { try_files $uri $uri/ =404; }
     location ~ /\. { deny all; }
 }
 EOF
@@ -970,6 +2244,9 @@ server {
     listen 80;
 $L6_80
     server_name $DOMAIN www.$DOMAIN;
+    access_log /var/log/nginx/0trust-access.log anon buffer=32k flush=5s;
+    error_log  /var/log/nginx/0trust-error.log warn;
+    server_tokens off;
     location /.well-known/acme-challenge/ { root /var/www/acme; }
     location / { return 301 https://\$host\$request_uri; }
 }
@@ -999,12 +2276,30 @@ $L6_443
     add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "no-referrer" always;
     add_header Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()" always;
+    # 'unsafe-inline' because the pages carry inline <style> and <script>;
+    # moving to external files with a nonce is on the roadmap. There are no
+    # third-party origins at all — the brand faces are served from /fonts —
+    # so nothing is whitelisted beyond 'self'. docs/README.md claimed a
+    # "strict CSP" for a long time while the generated config had no CSP
+    # header of any kind; only the reference nginx/0trustvpn.com.conf did,
+    # and this installer has never used that file.
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'; upgrade-insecure-requests" always;
+
+    # The anon format, defined in conf.d/0trust-zones.conf. Without these two
+    # lines the http-level "access_log off" there means no log at all.
+    access_log /var/log/nginx/0trust-access.log anon buffer=32k flush=5s;
+    error_log  /var/log/nginx/0trust-error.log warn;
+    server_tokens off;
 
 EOF
         render_common_locations
         cat <<'EOF'
 
-    location / { try_files $uri $uri/ /index.html; }
+    # =404, not /index.html. The fallback served the landing page with a 200
+    # for every unknown URL, so the branded 404 page could never appear and a
+    # crawler could mint unlimited duplicate copies of the homepage from
+    # typos. Every clean URL the site uses has an exact-match block above.
+    location / { try_files $uri $uri/ =404; }
     location ~ /\. { deny all; }
 }
 EOF
@@ -1013,9 +2308,41 @@ fi
 
 if [[ $DRY_RUN -eq 0 ]]; then
     install -m 0644 "$TMP_ZONES" /etc/nginx/conf.d/0trust-zones.conf
+    render_logrotate > /etc/logrotate.d/0trust
+    chmod 0644 /etc/logrotate.d/0trust
     install -m 0644 "$TMP_SITE" "$NGINX_SITE"
     ln -sf "$NGINX_SITE" /etc/nginx/sites-enabled/0trust
     rm -f /etc/nginx/sites-enabled/default
+
+    # --- Cloudflare: take the client address from the edge, not the socket ---
+    #
+    # Everything that reads $remote_addr is wrong behind a proxy, and this
+    # deployment reads it four times: the six limit_req zones, X-Real-IP (the
+    # admin lockout and the audit log), and the anonymising log map. The
+    # script fetches Cloudflare's published ranges and refuses to write a list
+    # it could not verify, so a failure here leaves the box attributing every
+    # request to a Cloudflare edge — which is bad enough to stop the install.
+    if [[ $BEHIND_CLOUDFLARE -eq 1 ]]; then
+        log "Cloudflare: restoring the real client address"
+        install -m 0755 "$REPO_DIR/scripts/cloudflare-ips.sh" \
+                "$PREFIX/scripts/cloudflare-ips.sh"
+        if "$PREFIX/scripts/cloudflare-ips.sh"; then
+            install -m 0644 "$REPO_DIR/systemd/0trust-cloudflare-ips.service" \
+                    /etc/systemd/system/0trust-cloudflare-ips.service
+            install -m 0644 "$REPO_DIR/systemd/0trust-cloudflare-ips.timer" \
+                    /etc/systemd/system/0trust-cloudflare-ips.timer
+            systemctl daemon-reload
+            systemctl enable --now 0trust-cloudflare-ips.timer >/dev/null 2>&1 || true
+            ok "client addresses restored; weekly refresh timer enabled"
+        else
+            die "could not install the Cloudflare trust list (see above).
+    Without it every rate limit, the admin lockout and the access log see a
+    Cloudflare edge address instead of the visitor — the signup and trial
+    limits stop limiting anyone, and eight failed logins from anywhere lock
+    the operator out. Fix outbound HTTPS on this box and re-run, or drop
+    --cloudflare if this origin is not actually behind Cloudflare."
+        fi
+    fi
 
     if [[ "$MODE" == "production" && ! -d "/etc/letsencrypt/live/$DOMAIN" ]]; then
         log "Obtaining a Let's Encrypt certificate for $DOMAIN"
@@ -1046,6 +2373,17 @@ EOF
     nginx -t || die "generated nginx config is invalid"
 fi
 ok "nginx configured ($MODE)"
+if [[ $DRY_RUN -eq 1 && -n "${ZTV_RENDER_TO:-}" ]]; then
+    # The environment file, through the SAME function that writes the real
+    # one. Placeholders for the two generated secrets: nothing here is
+    # installed, and minting real ones into a temp directory helps nobody.
+    mkdir -p "$ZTV_RENDER_TO"
+    NODE_PSK="rendered-placeholder" TRIAL_SECRET="rendered-placeholder" \
+        render_api_env > "$ZTV_RENDER_TO/api.env"
+    chmod 600 "$ZTV_RENDER_TO/api.env"
+    note "rendered api.env written to $ZTV_RENDER_TO"
+fi
+
 if [[ $DRY_RUN -eq 1 ]]; then
     # ZTV_RENDER_TO lets CI validate the exact bytes this would install,
     # rather than a test-side reconstruction that can drift from reality.
@@ -1053,6 +2391,7 @@ if [[ $DRY_RUN -eq 1 ]]; then
         mkdir -p "$ZTV_RENDER_TO"
         cp "$TMP_SITE"  "$ZTV_RENDER_TO/site.conf"
         cp "$TMP_ZONES" "$ZTV_RENDER_TO/zones.conf"
+        render_logrotate > "$ZTV_RENDER_TO/logrotate.conf"
         note "rendered config written to $ZTV_RENDER_TO"
     else
         # head FIRST, then sed. The other way round, head exits after 20
@@ -1127,30 +2466,52 @@ if [[ $DRY_RUN -eq 0 ]]; then
     ufw --force default deny incoming
     ufw --force default allow outgoing
     ufw allow 22/tcp comment 'ssh'
-    ufw allow 80/tcp comment 'http'
-    [[ "$MODE" == "production" ]] && ufw allow 443/tcp comment 'https'
-    ufw --force enable
+    if [[ $CF_LOCK_ORIGIN -eq 1 ]]; then
+        # Only Cloudflare may reach the web tier. Two reasons, and the second
+        # is the one that matters here: a visitor who finds the origin address
+        # bypasses the WAF and the rate limiting Cloudflare does, AND their
+        # request arrives without CF-Connecting-IP, so nginx falls back to the
+        # socket address — correct, but it means the origin is reachable by a
+        # path nothing in front of it is watching. Publishing an AAAA/A record
+        # that points at the origin defeats this; keep the record proxied.
+        #
+        # Port 22 stays open to everything on purpose: locking ssh to
+        # Cloudflare's ranges would lock YOU out, because Cloudflare does not
+        # proxy ssh. fail2ban and harden_sshd cover that port.
+        cf_ranges="$($PREFIX/scripts/cloudflare-ips.sh --print 2>/dev/null \
+                     | grep -oP '(?<=^set_real_ip_from )[^;]+' || true)"
+        if [[ -z "$cf_ranges" ]]; then
+            die "--cloudflare-lock-origin needs Cloudflare's ranges and they
+    could not be fetched. Opening 80/443 to the whole internet while you
+    believe they are locked is worse than not asking for the lock, so
+    nothing has been changed here."
+        fi
+        n=0
+        while read -r cidr; do
+            [[ -n "$cidr" ]] || continue
+            ufw allow from "$cidr" to any port 80 proto tcp \
+                comment 'cloudflare http' >/dev/null
+            [[ "$MODE" == "production" ]] && ufw allow from "$cidr" to any \
+                port 443 proto tcp comment 'cloudflare https' >/dev/null
+            n=$((n+1))
+        done <<< "$cf_ranges"
+        ufw --force enable
+        ok "ufw: 22 open, 80/443 restricted to $n Cloudflare prefixes"
+    else
+        ufw allow 80/tcp comment 'http'
+        [[ "$MODE" == "production" ]] && ufw allow 443/tcp comment 'https'
+        ufw --force enable
+        ok "ufw: 22, 80$([[ "$MODE" == production ]] && echo ', 443')"
+    fi
 fi
-ok "ufw: 22, 80$([[ "$MODE" == production ]] && echo ', 443')"
 fi
 
 # ----------------------------------------------------------------------------
-if [[ $DO_SSH -eq 1 && "$MODE" == "production" ]]; then
+if [[ "$MODE" == "production" ]]; then
 log "Hardening sshd"
-if [[ $DRY_RUN -eq 0 ]]; then
-    # Only touch this in production, and only if a key is already authorized —
-    # turning off password auth on a box you're holding open with a password
-    # locks you out of your own server.
-    if [[ -s /root/.ssh/authorized_keys ]] || \
-       compgen -G "/home/*/.ssh/authorized_keys" >/dev/null; then
-        sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
-        sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
-        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
-        ok "password auth disabled"
-    else
-        note "no authorized_keys found — leaving password auth ON so you keep access"
-    fi
-fi
+install_fail2ban_jail
+harden_sshd "control plane"
+install_auto_updates "control plane"
 fi
 
 # ----------------------------------------------------------------------------
@@ -1228,8 +2589,20 @@ fi
 ok "keys + meshd units for ${#LOCAL_NODES[@]} local nodes"
 
 # --- NAT and the abuse filter, identical to a real node -------------------
-PRIMARY_IF="$(ip -o -4 route show to default 2>/dev/null | awk 'NR==1{print $5}')"
-PRIMARY_IF="${PRIMARY_IF:-eth0}"
+# `|| true` for the same reason as the getent/ip pair in preflight_host: a
+# missing iproute2 makes the pipeline exit 127, pipefail propagates it out of
+# the command substitution, and `set -e` kills the installer HERE — one line
+# before the fallback written to handle exactly this. Silently, mid-install,
+# after the database and the units are already on disk.
+PRIMARY_IF="$(ip -o -4 route show to default 2>/dev/null | awk 'NR==1{print $5}' || true)"
+if [[ -z "$PRIMARY_IF" ]]; then
+    PRIMARY_IF=eth0
+    # Masquerading the wrong interface is the silent failure this product
+    # already has an invariant about: traffic enters the tunnel and dies while
+    # the node goes on heartbeating. Say which interface was guessed.
+    note "no default route found — assuming $PRIMARY_IF for masquerade"
+    note "if that is wrong, customer traffic will not leave this box"
+fi
 if [[ $DRY_RUN -eq 0 ]]; then
     mkdir -p /etc/nftables.d
     ztv_nat_ruleset "$PRIMARY_IF" | nft -f -
@@ -1289,9 +2662,11 @@ if [[ $DRY_RUN -eq 0 ]]; then
             note "0trust-meshd@$niface did not start — journalctl -u 0trust-meshd@$niface"
     done
     systemctl enable dnsmasq >/dev/null 2>&1 || true
-    # dnsmasq cannot bind the gateway address until meshd has created wg0, and
-    # meshd only does that on its first poll. Retry briefly rather than leaving
-    # a dead resolver behind a "successful" install.
+    # bind-dynamic means dnsmasq no longer has to wait for meshd to create
+    # wg0 before it can start — it binds the gateway address when the
+    # interface appears. The retry stays as cheap insurance against an
+    # unrelated transient; it must never be the thing standing between a
+    # "successful" install and a dead resolver.
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         systemctl restart dnsmasq >/dev/null 2>&1 && break
         sleep 2
@@ -1482,15 +2857,30 @@ EOF
   DB     sqlite3 $VARLIB/0trust.db
 EOF
 else
+    # The dashboard's reachability is a security property the operator has to
+    # know, so it is stated rather than left to be inferred. Backups already
+    # work this way: OFF is said out loud.
+    if (( ${#ADMIN_ALLOW[@]} )); then
+        ADMIN_ACCESS_SUMMARY="    Reachable from: ${ADMIN_ALLOW[*]} (plus loopback). Everything else gets 403.
+    Open it and create the first operator account now. Until you do,
+    anyone who can reach that URL can create it instead of you.
+    If you are behind Cloudflare, those addresses only match because
+    --cloudflare restored the real client IP; without it, nothing matches."
+    else
+        ADMIN_ACCESS_SUMMARY="    ${YLW}Loopback only${NC} — the open internet gets 403, which is the default.
+    Reach it over an ssh tunnel:
+      ssh -L 8443:127.0.0.1:443 root@$DOMAIN
+    then https://localhost:8443/admin  (expect a certificate-name warning:
+    the cert is for $DOMAIN and you asked for localhost).
+    Open it and create the first operator account now — /api/v1/admin/setup
+    is guarded on nothing but \"no operator exists yet\".
+    To reach it from a fixed address instead, re-run with --admin-allow <ip>."
+    fi
     cat <<EOF
 ${GRN}  Production deployment is up at https://$DOMAIN${NC}
 
   Operations dashboard: https://$DOMAIN/admin
-    Open it and create the first operator account. Until you do, anyone who
-    finds that URL can — so do it now, before anything else.
-    ${YLW}Restrict it.${NC} The nginx config has commented-out allow/deny lines
-    for /admin and /api/v1/admin/; put your own address in them, or keep the
-    dashboard behind a VPN. It can ban customers and change where money goes.
+$ADMIN_ACCESS_SUMMARY
 
   Still to do before customers arrive:
     1. Payments — set them from the dashboard, or $ETC/api.env then

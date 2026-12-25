@@ -248,22 +248,95 @@ cannot register again.
 If the provider changes the node's public IP, the pin stops matching — mint a
 new token and re-run the installer.
 
+### Updating a node
+
+`git pull` on a node changes nothing the node runs.
+
+The installer copies the node-side scripts into `/usr/local/lib/0trust` and
+`/usr/local/bin`, and the systemd units into `/etc/systemd/system`. That is
+deliberate: those run at boot, and a node should not depend on a git working
+tree still being there. It also means the checkout and the running code are
+two different things, and pulling moves only the first.
+
+```bash
+cd /opt/0trust-src && git pull
+sudo ./scripts/install.sh --refresh-node-files
+```
+
+That re-copies exactly what `--mode node` installs, restarts enrolment and
+meshd, and then checks two things rather than announcing them: that the
+nftables table holds one masquerade pair rather than an accumulated stack,
+and that dnsmasq is answering on the mesh gateway. It needs no `--mode`, no
+control URL and no token — everything it needs it reads back off the node.
+It refuses a box that is not already a node.
+
+Enrolment generates a fresh WireGuard key, so customers on the node
+re-handshake. That is a few seconds' interruption, and the same thing a
+reboot does.
+
+`scripts/audit-verify.sh node-code-current` is the check for this: it compares
+the installed scripts against the checkout and fails if they differ. Worth
+knowing why it exists. A live node was found running install-time copies while
+the tree it had been pulled into was twelve commits ahead — its nftables table
+had accumulated one masquerade pair per enrolment (24 rules, which is exactly
+12 enrolments of the older script) and its resolver still carried the bind
+mode that dies at boot. Both fixes were in the checkout. Both looked deployed,
+because the operator had pulled. Every other node check reads the installed
+files, so they all reported faithfully on code that was out of date.
+
 ### What the node does about being noticed
 
 Be precise about this, because it is the area where VPN marketing lies most.
-**0trust runs plain WireGuard. It is not obfuscated, and deep packet
-inspection identifies it.** WireGuard's handshake is a fixed-size packet with
-a constant type byte in a known position; any DPI box worth the name
-fingerprints it in one packet, and a national firewall will block it. If you
-need to work through that, you need an obfuscation layer that does not exist
-here yet — it is on the v0.2 list, and it is a client-side change as much as
-a node-side one.
+**By default 0trust runs plain WireGuard. That is not obfuscated, and
+deep packet inspection identifies it.** WireGuard's handshake is a fixed-size
+packet with a constant type byte in a known position; any DPI box worth the
+name fingerprints it in one packet, and a national firewall will block it.
 
-What the node does do:
+A node can optionally run the obfuscated transport, and then customers who
+turn it on are not identifiable that way:
+
+```bash
+sudo ./scripts/install.sh --mode node ... --obfs-port 443
+```
+
+That starts `0trust-obfs`, a small relay that terminates a Shadowsocks AEAD
+UDP session and hands the WireGuard datagrams inside to the node's own
+loopback tunnel port. On the wire the customer's traffic is a random salt and
+ciphertext — nothing fixed to write a signature against. `--obfs-port 0` (the
+default) leaves it off; the control plane then advertises no relay for this
+node and clients that land here connect directly.
+
+Four things this is NOT, all of which have to stay said:
+
+- **Not the default, and not free.** Every packet takes an extra trip through
+  userspace at each end and loses 55 bytes of payload. The control plane
+  publishes a reduced MTU with the relay's details so clients set it
+  correctly; a customer who is not being filtered should leave it off.
+- **Not authentication.** Every customer on a node is handed the same relay
+  key — that is what lets the relay open their packets. WireGuard remains the
+  only thing authenticating anyone, exactly as when the relay is off.
+- **Not traffic-analysis resistance.** Packet sizes, timing and volume are
+  unchanged, and a flow to this node still looks like a flow to this node.
+- **Not a way through a UDP block.** It is UDP in and UDP out. A network that
+  drops all outbound UDP drops this too. Carrying the same frames over TCP is
+  a different mode and is not implemented.
+- **Not on every client.** The CLI, the desktop GUI and the Android app have
+  the switch. iOS does not: WireGuardKit owns the packet path in the tunnel
+  extension and leaves nowhere to put a local relay, so the app ignores the
+  relay this node advertises and connects directly.
+
+The relay runs as its own unprivileged unit, not inside meshd. It parses bytes
+an unauthenticated stranger sent to a public port, and meshd holds
+CAP_NET_ADMIN over WireGuard, nftables and routing — those two facts do not
+belong in one process. It will only forward to the node's own loopback
+WireGuard ports: an unrestricted Shadowsocks server is a general-purpose
+proxy, and one with a key every customer holds is an open proxy.
+
+What the node does regardless:
 
 | | |
 | --- | --- |
-| `--wg-port 443` | Recommended. UDP 443 is where QUIC lives, so at the netflow level — ports and volumes, no payload — the tunnel looks like ordinary web traffic instead of announcing itself on 51820, WireGuard's registered port. It does not survive DPI, which reads the handshake. It does survive naive port blocking, which is what most restrictive networks actually do. |
+| `--wg-port 443` | Recommended. UDP 443 is where QUIC lives, so at the netflow level — ports and volumes, no payload — the tunnel looks like ordinary web traffic instead of announcing itself on 51820, WireGuard's registered port. It does not survive DPI, which reads the handshake — that is what `--obfs-port` is for. It does survive naive port blocking, which is what most restrictive networks actually do. Note the two cannot share a port: pick `--wg-port 443 --obfs-port 8443`, or the reverse, and the installer and the control plane both refuse the collision. |
 | Silence to strangers | WireGuard does not reply to a packet it cannot authenticate — no banner, no error, nothing. A UDP scan of the node cannot distinguish the tunnel port from a closed one. This is WireGuard's design, not ours. |
 | Jittered check-in | meshd polls the control plane over its own outbound HTTPS. That used to be every 30.00 seconds forever, which is a shape visible in netflow at the hosting provider without reading a byte. It now varies (`ZTV_POLL_JITTER`, default ±35%). |
 | Nothing branded on the wire | The node sets no hostname of its own and serves nothing on any other port. Its firewall allows ssh, the tunnel port, and the multi-hop range; everything else is dropped, not rejected. |
@@ -275,6 +348,108 @@ sudo ./scripts/install.sh --mode node \
      --region zur --role both --wg-port 443 \
      --provision-token ztvp-...
 ```
+
+## Cloudflare
+
+Cloudflare in front of the origin changes one thing that matters and one thing
+that matters a great deal, so both are here rather than in a footnote.
+
+### Why the install needs to be told
+
+Behind a proxy every connection to the origin comes *from* the proxy, so
+`$remote_addr` is a Cloudflare edge address and not the visitor. Four things
+in this deployment read it, and all four are wrong without the realip config:
+
+| Reads `$remote_addr` | What breaks |
+|---|---|
+| the six `limit_req` zones | every visitor behind one edge shares a bucket, so the signup and trial limits stop limiting anyone in particular and start throttling strangers at random |
+| `X-Real-IP` → `admin._login_attempts` | eight failed guesses from anywhere lock the operator out — an admin-lockout DoS for anyone who can reach the login endpoint |
+| the admin audit log | records a Cloudflare address for every failed login, on the one record read after an intrusion attempt |
+| `$remote_addr_anon` | truncates an edge address to a /24, which is privacy-preserving the way a blank page is |
+
+So:
+
+```bash
+sudo ./scripts/install.sh --mode production \
+     --domain 0trustvpn.com --email you@example.com \
+     --cloudflare
+```
+
+That fetches Cloudflare's published ranges, writes
+`/etc/nginx/conf.d/0trust-realip.conf`, and enables a weekly refresh timer.
+It **stops the install** if the list cannot be fetched: a guessed or stale
+trust list is worse than none, and a box silently attributing every request
+to an edge is the failure this flag exists to prevent.
+
+`--cloudflare-lock-origin` does the same and firewalls 80/443 to Cloudflare's
+ranges, so nobody reaches the origin directly. Port 22 stays open to
+everything — Cloudflare does not proxy ssh, and locking it would lock you out;
+`fail2ban` and the sshd hardening cover that port.
+
+Check it later with:
+
+```bash
+sudo /opt/0trust/scripts/cloudflare-ips.sh --check
+sudo ./scripts/audit-verify.sh | grep cdn-
+```
+
+### DNS records
+
+| Name | Type | Value | Proxy |
+|---|---|---|---|
+| `0trustvpn.com` | A | origin IPv4 | **Proxied** (orange) |
+| `www` | CNAME | `0trustvpn.com` | **Proxied** (orange) |
+| `api` | A | origin IPv4 | see below |
+
+Do not publish any record that points at the origin unproxied unless you
+intend to — a grey-cloud `AAAA`, a stray `mail` or `cpanel` A record, or an
+old record from a previous host all defeat `--cloudflare-lock-origin` by
+handing out the address it is protecting.
+
+### The decision you actually have to make
+
+Cloudflare terminates TLS. It can read everything it carries, in clear. For
+the marketing site that is which pages someone read and from where. **If
+`/api/v1/` is served from a proxied hostname, it also carries
+`X-Account-Token` — the entire customer credential — and the admin password
+on login.**
+
+For a product whose pitch is that we cannot hand over what we never
+collected, a third party that *can* hand it over is not a detail. Two
+defensible answers:
+
+1. **Proxy everything.** Simplest, and you get the WAF and DDoS absorption on
+   the API too. Cloudflare sees customer tokens. This is disclosed in
+   privacy.html §5a, and the `cdn-disclosed` gate fails the audit if the
+   disclosure is ever removed while the realip config is present.
+2. **Leave the API unproxied.** Point `api.0trustvpn.com` at the origin with
+   the orange cloud off, issue its certificate on the origin, and set
+   `ZTV_API_BASE` accordingly in the clients. Tokens never cross Cloudflare.
+   The cost is that the origin address is published, so the lock-origin
+   firewall no longer buys you anything and the control plane absorbs its own
+   traffic.
+
+Whichever you choose, privacy.html §5a tells the customer how to check which
+one is in force (`dig api.0trustvpn.com` against Cloudflare's ranges) rather
+than asking them to take it on faith. Keep that paragraph true.
+
+### Cache and page rules
+
+The site is static and tiny, so most of the defaults are fine. Three that are
+not:
+
+- **`/api/*` — cache bypass.** The API is dynamic and some of it is
+  authenticated. A cached `/api/v1/account/status` served to the wrong person
+  would be the worst bug this product could have.
+- **`/canary.txt` and `/canary.txt.sig` — no cache.** A cached canary cannot
+  stop appearing, and not appearing is the only thing a canary does. The
+  origin already sends `no-store`; make sure nothing overrides it.
+- **`/admin*` — cache bypass, and restrict it.** It can ban customers and
+  move money. The nginx config ships `allow`/`deny` lines commented out; use
+  them, or put it behind Cloudflare Access.
+
+Leave "Always Online" off. Serving a stale cached copy of the status page or
+the canary while the origin is down tells people the opposite of the truth.
 
 ## Verifying a deployment
 

@@ -20,6 +20,7 @@ enum APIError: Error, LocalizedError {
     case notLoggedIn
     case http(status: Int, body: String)
     case transport(Error)
+    case badURL(String)
 
     var errorDescription: String? {
         switch self {
@@ -36,6 +37,8 @@ enum APIError: Error, LocalizedError {
             }
         case .transport(let e):
             return "Could not reach the control plane: \(e.localizedDescription)"
+        case .badURL(let u):
+            return "That control-plane address cannot be used: \(u)"
         }
     }
 }
@@ -69,12 +72,17 @@ struct WgPeer: Decodable {
     let endpoint: String
     let allowedIPs: [String]
     let persistentKeepalive: Int?
+    /// WireGuard's per-peer pre-shared key, mixed into the handshake on top
+    /// of the Curve25519 exchange. Nil when the control plane has none for
+    /// this device.
+    let presharedKey: String?
 
     enum CodingKeys: String, CodingKey {
         case publicKey           = "public_key"
         case endpoint
         case allowedIPs          = "allowed_ips"
         case persistentKeepalive = "persistent_keepalive"
+        case presharedKey        = "preshared_key"
     }
 }
 
@@ -240,12 +248,25 @@ actor APIClient {
         _ = try await sendNoContent("DELETE", "/api/v1/devices/\(escaped)", token: token)
     }
 
+    /// Whether this build writes PresharedKey into the tunnel config.
+    /// WgConfig.serialize() does, so it is true.
+    ///
+    /// Sent on both calls rather than left to callers. A PSK is
+    /// all-or-nothing — WireGuard refuses the handshake when one side has one
+    /// and the other does not — so a call site that omitted it would tell the
+    /// control plane this client cannot use a PSK, have the stored key
+    /// cleared, and leave the exit node dropping it on its next sync. Rotate
+    /// rewrites the whole config, which is why this is not the caller's
+    /// decision, exactly as on the desktop and Android clients.
+    static let supportsPSK = true
+
     func register(token: String, pubkey: String, deviceName: String,
                   region: String, exitRegion: String?) async throws -> RegisterResponse {
         var body: [String: Any] = [
             "pubkey": pubkey,
             "device_name": deviceName,
             "region": region,
+            "supports_psk": Self.supportsPSK,
         ]
         if let exitRegion, !exitRegion.isEmpty { body["exit_region"] = exitRegion }
         return try await send("POST", "/api/v1/wg/register", token: token, body: body)
@@ -253,16 +274,46 @@ actor APIClient {
 
     func rotate(token: String, pubkey: String,
                 region: String, exitRegion: String?) async throws -> RegisterResponse {
-        var body: [String: Any] = ["pubkey": pubkey, "region": region]
+        var body: [String: Any] = [
+            "pubkey": pubkey, "region": region,
+            "supports_psk": Self.supportsPSK,
+        ]
         if let exitRegion, !exitRegion.isEmpty { body["exit_region"] = exitRegion }
         return try await send("POST", "/api/v1/wg/rotate", token: token, body: body)
     }
 
     // MARK: Transport
 
+    /// The base with any trailing "/" removed, so joining a path that starts
+    /// with "/" cannot produce a double slash. A configured base of
+    /// "https://0trustvpn.com/" is an ordinary thing for someone to type.
+    private var joinBase: String {
+        var s = base.absoluteString
+        while s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+
     private func request(_ method: String, _ path: String,
                          token: String?, body: [String: Any]?) throws -> URLRequest {
-        var req = URLRequest(url: base.appendingPathComponent(path))
+        // Concatenated, not appendingPathComponent.
+        //
+        // deleteDevice hands this a path whose last segment is ALREADY
+        // percent-encoded — a WireGuard key is base64 and routinely contains
+        // '/' and '+', and every one of them ends in '='. appendingPathComponent
+        // escapes what it is given, so a '%3D' that reaches it can come back
+        // out as '%253D' and the server matches no device: the delete 404s and
+        // the customer cannot free a slot against an 8-device cap. Whether
+        // Foundation re-escapes an existing sequence is a detail of CFURL that
+        // this app should not be resting on either way, and nothing here has
+        // ever been compiled, let alone run, so it would not be caught.
+        //
+        // The Android client concatenates for exactly this reason and says so
+        // (ApiClient.kt, deleteDevice). One construction, one meaning, on both
+        // platforms.
+        guard let url = URL(string: joinBase + path) else {
+            throw APIError.badURL(joinBase + path)
+        }
+        var req = URLRequest(url: url)
         req.httpMethod = method
         if let token, !token.isEmpty {
             req.setValue(token, forHTTPHeaderField: "X-Account-Token")

@@ -15,7 +15,7 @@ the same discipline CLAUDE.md already applies to privacy.html, terms.html and
 the audit pack — a claim nothing executes, or an executable nothing claims, is
 how this product loses the only thing it is selling.
 """
-import os, re, subprocess, sys
+import os, re, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness as H
 
@@ -252,6 +252,107 @@ r = subprocess.run(["git", "grep", "-nIE", r'\b[xyz]pub[1-9A-HJ-NP-Za-km-z]{60,}
 check("no extended key is committed anywhere outside the tests",
       r.returncode != 0, r.stdout[:400])
 
+# ---------------------------------------------------------------------------
+# ...and nothing in the HISTORY either, which is a different question.
+#
+# The check above greps the working tree. It has been green for months over a
+# pack that contains two valid extended keys: a key committed once and deleted
+# in the next commit is still in the object graph, still handed to everyone who
+# clones, and still readable with one `git show`. Deleting the file does not
+# un-publish the key, and an extended public key cannot be rotated — moving the
+# funds is the only remedy. So the tree check is necessary and is not the gate.
+#
+# scripts/secret-scan.sh is the gate. Findings already known are registered in
+# scripts/secret-scan.known and reported every run as OUTSTANDING rather than
+# failing the build, because a permanently red gate gets switched off and then
+# the NEXT secret goes in unnoticed. A NEW one fails.
+SCAN = os.path.join(H.REPO, "scripts", "secret-scan.sh")
+check("scripts/secret-scan.sh exists and is executable",
+      os.access(SCAN, os.X_OK))
+
+r = subprocess.run([SCAN], capture_output=True, text=True, timeout=900,
+                   cwd=H.REPO)
+scan_out = r.stdout + r.stderr
+check("the repository carries no NEW secret, in tree or history",
+      r.returncode == 0, scan_out[-800:])
+check("and the scan really walked the object graph, not just the tree",
+      re.search(r'\d+ blobs scanned across \d+ commits', scan_out) is not None,
+      "a history gate that does not read history is the SKIP-as-a-pass "
+      "failure this repository keeps meeting")
+
+# The register is load-bearing: drop an entry and that exposure stops being
+# reported as outstanding, silently. Require the two known ones to still be
+# named, so removing one is a test failure and not a quiet edit.
+known_src = open(os.path.join(H.REPO, "scripts", "secret-scan.known")).read()
+known_digests = re.findall(r'^([0-9a-f]{16})\s\s', known_src, re.M)
+check("the known-exposure register still lists the two committed zpubs",
+      len(known_digests) >= 2, f"found {len(known_digests)}")
+check("and each is reported as outstanding on every run",
+      all(d in scan_out for d in known_digests),
+      "an entry nobody reprints is an exposure nobody acts on")
+check("the register holds digests, never the keys themselves",
+      not re.search(r'\b[xyz]pub[1-9A-HJ-NP-Za-km-z]{50,}', known_src))
+
+# MUTATION. Everything above passes just as well if the history scan is a
+# no-op, so break it on purpose and require it to go red — and show in the
+# same breath that the working-tree grep above does NOT catch this, which is
+# the entire reason this block exists.
+_mut = H.tempdir("0trust-histscan-")
+_planted = H.account_zpub_from_mnemonic(
+    " ".join(["abandon"] * 11 + ["about"]), account=7)
+_g = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+          GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+def _git(*a):
+    return subprocess.run(["git", *a], cwd=_mut, env=_g, capture_output=True,
+                          text=True, timeout=120)
+
+os.makedirs(os.path.join(_mut, "scripts"), exist_ok=True)
+_sh.copy(SCAN, os.path.join(_mut, "scripts", "secret-scan.sh"))
+# Empty register: the planted key must fail on its own merits, not be waved
+# through by an entry, and must not be hidden by one either.
+open(os.path.join(_mut, "scripts", "secret-scan.known"), "w").close()
+if os.path.exists(os.path.join(H.REPO, ".gitleaks.toml")):
+    _sh.copy(os.path.join(H.REPO, ".gitleaks.toml"),
+                os.path.join(_mut, ".gitleaks.toml"))
+_git("init", "-q", ".")
+open(os.path.join(_mut, "README.md"), "w").write("clean\n")
+_git("add", "-A"); _git("commit", "-qm", "init")
+
+_ctl = subprocess.run([os.path.join(_mut, "scripts", "secret-scan.sh")],
+                      cwd=_mut, env=_g, capture_output=True, text=True,
+                      timeout=900)
+check("[mutation control] a clean repository passes the scan",
+      _ctl.returncode == 0, (_ctl.stdout + _ctl.stderr)[-400:])
+
+# Commit a key, then delete it. The tree is clean; the pack is not.
+open(os.path.join(_mut, "wallet.md"), "w").write(f"WALLET={_planted}\n")
+_git("add", "-A"); _git("commit", "-qm", "oops")
+_git("rm", "-q", "wallet.md"); _git("commit", "-qm", "remove it")
+
+_tree_grep = _git("grep", "-nIE", r'\b[xyz]pub[1-9A-HJ-NP-Za-km-z]{60,}',
+                  "--", ".")
+check("[mutation] the working-tree grep does NOT see the deleted key",
+      _tree_grep.returncode != 0,
+      "if this ever starts catching it, the premise below is wrong")
+
+_mr = subprocess.run([os.path.join(_mut, "scripts", "secret-scan.sh")],
+                     cwd=_mut, env=_g, capture_output=True, text=True,
+                     timeout=900)
+_mout = _mr.stdout + _mr.stderr
+check("[mutation] but the history scan DOES, and fails",
+      _mr.returncode != 0 and "ztv-extended-key" in _mout, _mout[-500:])
+check("[mutation] and it reports a digest, never the key",
+      _planted not in _mout and "sha256:" in _mout,
+      "a scanner that prints the secret has copied it somewhere new")
+
+_tr = subprocess.run([os.path.join(_mut, "scripts", "secret-scan.sh"), "--tree"],
+                     cwd=_mut, env=_g, capture_output=True, text=True,
+                     timeout=900)
+check("[mutation] --tree is documented as tree-only and behaves that way",
+      _tr.returncode == 0,
+      "--tree is the fast pre-commit path; the full scan is the gate")
+
 tmp = H.tempdir("0trust-pin-")
 mine = os.path.join(tmp, "w.pin")
 r = subprocess.run([WAL, "--pin-file", mine, "--pin", SPEC_ZPUB],
@@ -286,6 +387,118 @@ check("install.sh refuses a key that is not the pinned one",
       "--wallet must not install a wallet the operator cannot spend from")
 check("preflight blocks on it too", "wallet.pin" in pre and "wallet-pinned" in pre,
       pre[-200:])
+
+# ---------------------------------------------------------------------------
+# btcpay/scripts/configure.sh, actually executed.
+#
+# It is the fourth place that refuses an unpinned wallet and the only one
+# nothing had ever run — bug class #14, on the script that decides which
+# wallet a BTCPay deployment pays into. The two checks above are greps: they
+# see the string "wallet.pin" in a file and infer behaviour from it.
+#
+# The check also used to sit in step 3, after the script had authenticated,
+# minted an API key and created a store on the BTCPay host. So this asserts
+# the ordering as well as the refusal, by pointing BTCPAY_HOST at a listener
+# that records connections: a wrong wallet must produce ZERO of them.
+# ---------------------------------------------------------------------------
+print("\n[6d] the retention table lists every table the schema creates")
+# §10 says "The full schema is in api/main.py. Tables and their content" and
+# then lists a selection. Four were missing — ops_events, admin_audit,
+# admin_sessions and settings — and three of those had no retention at all,
+# which is how a table with no boundary hides in a document whose whole job is
+# to say where the boundaries are. None held customer data, which is why the
+# omission was comfortable rather than obvious.
+_main = open(os.path.join(H.REPO, "api", "main.py")).read()
+_schema_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", _main))
+check("the schema scan found the tables it is meant to check",
+      {"accounts", "devices", "ops_events", "admin_sessions"} <= _schema_tables,
+      f"found {sorted(_schema_tables)} — the scan has drifted and would pass "
+      f"by seeing nothing")
+
+_aud = open(DOC).read()
+_sec10 = _aud.split("Tables and their content")[1].split("\n## ")[0]
+_listed = set(re.findall(r"^\| `(\w+)`", _sec10, re.M))
+_absent = sorted(_schema_tables - _listed)
+check("every table in the schema appears in the audit pack's retention table",
+      not _absent,
+      f"absent from docs/AUDIT.md §10: {_absent}. A table an auditor cannot "
+      f"find an answer for is the finding, whether or not it holds customer "
+      f"data.")
+_phantom = sorted(_listed - _schema_tables)
+check("and it lists no table the schema does not create", not _phantom,
+      f"listed but not in api/main.py: {_phantom}")
+
+# The three that now have a boundary must actually be swept, not merely
+# described. Greps here would restate the document; these are DELETEs.
+_sweep = open(os.path.join(H.REPO, "api", "sweep.py")).read()
+for _t in ("ops_events", "admin_audit", "admin_sessions"):
+    check(f"sweep.py really deletes from {_t}",
+          re.search(rf"DELETE FROM {_t}\b", _sweep) is not None,
+          f"docs/AUDIT.md gives {_t} a retention window and nothing enforces it")
+
+print("\n[6c] the BTCPay configure script refuses an unpinned wallet, before "
+      "it touches the network")
+import socket as _socket
+import threading as _threading
+
+_seen = []
+_lis = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+_lis.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+_lis.bind(("127.0.0.1", 0))
+_lis.listen(16)
+_port = _lis.getsockname()[1]
+_stop = _threading.Event()
+
+def _accept_loop():
+    _lis.settimeout(0.5)
+    while not _stop.is_set():
+        try:
+            c, _ = _lis.accept()
+        except OSError:
+            continue
+        _seen.append(1)
+        try: c.close()
+        except OSError: pass
+
+_t = _threading.Thread(target=_accept_loop, daemon=True); _t.start()
+
+CFG = os.path.join(H.REPO, "btcpay", "scripts", "configure.sh")
+check("configure.sh is executable", os.access(CFG, os.X_OK))
+
+def _run_configure(xpub, **extra):
+    _seen.clear()
+    env = {**os.environ,
+           "BTCPAY_HOST": f"127.0.0.1:{_port}",
+           "BTCPAY_ADMIN_EMAIL": "op@example.invalid",
+           "BTCPAY_ADMIN_PASSWORD": "not-a-real-password",
+           "BTC_XPUB": xpub,
+           "CONTROL_HOST": "0trustvpn.test"}
+    env.pop("ALLOW_UNPINNED_WALLET", None)
+    env.update(extra)
+    r = subprocess.run([CFG], capture_output=True, text=True, timeout=120,
+                       cwd=H.REPO, env=env)
+    time.sleep(0.3)          # let the accept loop record anything in flight
+    return r, len(_seen)
+
+r, conns = _run_configure(SPEC_ZPUB)
+check("a wallet that is not the pinned one is refused", r.returncode != 0,
+      f"rc={r.returncode} — BTCPay would have been configured to pay into it")
+check("and the refusal names wallet.pin and how to override it",
+      "wallet.pin" in r.stderr and "ALLOW_UNPINNED_WALLET" in r.stderr,
+      r.stderr[-300:])
+check("and it made no connection to the BTCPay host at all", conns == 0,
+      f"{conns} connection(s) — the script authenticated and created a store "
+      f"before running a local check on an environment variable")
+
+# The positive control. Without it the three checks above are satisfied by a
+# script that exits before doing anything, for any reason.
+r2, conns2 = _run_configure(SPEC_ZPUB, ALLOW_UNPINNED_WALLET="1")
+check("with the override, it gets past the wallet check and reaches BTCPay",
+      conns2 > 0,
+      f"{conns2} connections — the script stopped for some reason other than "
+      f"the wallet pin, so the checks above prove nothing about the pin")
+
+_stop.set(); _lis.close()
 
 print("\n[7] key generation refuses the wrong machine")
 GEN = os.path.join(H.REPO, "scripts", "generate-keys.sh")
@@ -390,6 +603,87 @@ for country in ("Switzerland", "Iceland", "Romania"):
     check(f"the canary accounts for the {country} node jurisdiction",
           country in canary_tpl,
           f"three nodes run in {country} and the canary never says so")
+
+print("\n[9] the CDN disclosure is the one true of the deployment")
+# privacy.html §5a and llms.txt said "served through Cloudflare" on every box
+# the installer touched, CDN or not: the installer copied web/ verbatim and
+# --cloudflare changed only nginx. The source now carries both versions,
+# fenced, and render-cdn-disclosure.py keeps one. This runs the renderer for
+# real and then runs the audit gate's own body against what it produced —
+# both directions, plus the unrendered tree, which must fail.
+import shutil, tempfile
+RENDER = os.path.join(H.REPO, "scripts", "render-cdn-disclosure.py")
+WEBSRC = os.path.join(H.REPO, "web")
+AV_SRC = open(SCRIPT).read()
+gate = re.search(r'check cdn-disclosed "[^"]*" -- bash -c "(.*?)\n"\n', AV_SRC, re.S)
+check("the cdn-disclosed gate body can be found", gate is not None)
+
+def deploy(tmp, variant):
+    root = os.path.join(tmp, "www")
+    shutil.copytree(WEBSRC, root)
+    if variant:
+        r = subprocess.run([sys.executable, RENDER, root, variant],
+                           capture_output=True, text=True)
+        check(f"the renderer accepts '{variant}'", r.returncode == 0, r.stderr)
+    return root
+
+def run_gate(root, behind, tmp):
+    realip = os.path.join(tmp, "realip.conf")
+    if behind:
+        open(realip, "w").write("set_real_ip_from 173.245.48.0/20;\n")
+    elif os.path.exists(realip):
+        os.remove(realip)
+    body = gate.group(1).replace('\\"', '"').replace("\\$", "$")
+    body = body.replace("/etc/nginx/conf.d/0trust-realip.conf", realip)
+    body = body.replace("/var/www/0trust/privacy.html /opt/0trust/web/privacy.html",
+                        os.path.join(root, "privacy.html"))
+    return subprocess.run(["bash", "-c", body], capture_output=True, text=True)
+
+if gate:
+    for variant, behind in (("behind", True), ("direct", False)):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = deploy(tmp, variant)
+            priv = open(os.path.join(root, "privacy.html")).read()
+            llms = open(os.path.join(root, "llms.txt")).read()
+            check(f"{variant}: no marker survives in privacy.html or llms.txt",
+                  "CDN:" not in priv and "CDN:" not in llms)
+            check(f"{variant}: privacy.html names Cloudflare only when it is there",
+                  ("Cloudflare" in priv) == behind)
+            check(f"{variant}: llms.txt names Cloudflare only when it is there",
+                  ("Cloudflare" in llms) == behind)
+            r = run_gate(root, behind, tmp)
+            check(f"{variant}: the audit gate passes the matching deployment",
+                  r.returncode == 0, r.stdout + r.stderr)
+            r = run_gate(root, not behind, tmp)
+            check(f"{variant}: and fails the opposite one", r.returncode == 1,
+                  f"rc={r.returncode} {r.stdout}")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = deploy(tmp, None)
+        r = run_gate(root, False, tmp)
+        check("an unrendered tree (both versions) fails the gate",
+              r.returncode == 1 and "unrendered" in r.stdout, r.stdout)
+
+with tempfile.TemporaryDirectory() as tmp:
+    for bad, why in (("<!-- CDN:BEGIN direct -->\nx\n", "unclosed"),
+                     ("<!-- CDN:BEGIN cloud -->\nx\n<!-- CDN:END -->\n", "unknown"),
+                     ("<!-- CDN:END -->\n", "stray END")):
+        d = os.path.join(tmp, why.replace(" ", "_"))
+        os.makedirs(d)
+        open(os.path.join(d, "privacy.html"), "w").write("keep\n" + bad)
+        r = subprocess.run([sys.executable, RENDER, d, "direct"],
+                           capture_output=True, text=True)
+        check(f"the renderer refuses a malformed fence ({why}) and writes nothing",
+              r.returncode == 1 and open(os.path.join(d, "privacy.html")).read()
+              == "keep\n" + bad, r.stderr)
+
+inst = open(os.path.join(H.REPO, "scripts", "install.sh")).read()
+cp_at = inst.find('cp -r "$REPO_DIR/web/." "$WEBROOT/"')
+rd_at = inst.find("render-cdn-disclosure.py", cp_at)
+check("the installer renders the disclosure right after copying the site",
+      cp_at != -1 and rd_at != -1 and rd_at - cp_at < 300)
+check("and picks the variant from --cloudflare",
+      re.search(r'\[\[ \$BEHIND_CLOUDFLARE -eq 1 \]\] && CDN_VARIANT=behind', inst)
+      is not None)
 
 print(f"\n  {len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

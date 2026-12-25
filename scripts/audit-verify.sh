@@ -27,6 +27,11 @@ for arg in "$@"; do
 done
 
 PASS=0; FAIL=0; SKIP=0
+# Two checks read a config file. On a deployed host they read the installed
+# copy; run from a clone (an auditor reading the source, or CI) they fall
+# back to the tree this script lives in.
+# Exported because every check body runs as its own `bash -c`.
+export REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RED=$'\033[0;31m'; GRN=$'\033[0;32m'; YLW=$'\033[1;33m'; DIM=$'\033[2m'; NC=$'\033[0m'
 
 # ----------------------------------------------------------------------------
@@ -116,31 +121,90 @@ check juris-no-eyes-codes "No Eyes-country region codes anywhere in DB" -- bash 
     done
 "
 
+# Three outcomes, three answers.
+#
+# This compared the looked-up country against the expected one and failed on
+# any difference — including the difference between "RO" and "", which is what
+# comes back when the lookup did not happen: no network, a rate limit, or a
+# public_ip that is a documentation address no geolocation service will
+# resolve. So an offline box reported "node zur-01 (zur): IP ... geolocates
+# to , expected CH", which reads as a node in the wrong country and is not.
+# A check that cannot tell "I could not find out" from "it is wrong" produces
+# findings an auditor learns to dismiss.
+#
+# A non-public public_ip is its own finding and gets its own sentence: it
+# means the row is a placeholder, not that the node moved.
 check juris-public-ip-geolocate "Node public IPs geolocate to declared countries" -- bash -c "
     [[ -f '$DB_PATH' ]] || exit 77
     command -v curl >/dev/null || { echo 'curl required'; exit 77; }
-    # ipapi.co rate-limits aggressively; this check uses ip-api.com which is
-    # more forgiving but requires HTTP (we're checking infrastructure, not
-    # exfiltrating data, so plaintext is fine).
-    failed=0
-    while IFS='|' read -r id region public_ip; do
-        [[ -z \"\$public_ip\" || \"\$public_ip\" == \"NULL\" ]] && continue
-        expected=''
-        case \"\$region\" in
-            zur) expected='CH' ;;
-            rey) expected='IS' ;;
-            buc) expected='RO' ;;
-            *)   echo \"unknown region \$region\"; failed=1 ;;
-        esac
-        actual=\$(curl -fsS \"http://ip-api.com/json/\$public_ip?fields=countryCode\" 2>/dev/null \
-                  | grep -oE '\"countryCode\":\"[A-Z]+\"' | sed 's/[^A-Z]*\"\([A-Z]*\)\"/\1/')
-        if [[ \"\$actual\" != \"\$expected\" ]]; then
-            echo \"node \$id (\$region): IP \$public_ip geolocates to \$actual, expected \$expected\"
-            failed=1
-        fi
-    done < <(sqlite3 -separator '|' '$DB_PATH' \\
-        'SELECT id, region, public_ip FROM mesh_nodes WHERE active=1')
-    exit \$failed
+    python3 - '$DB_PATH' <<'PYEOF'
+import ipaddress, json, subprocess, sys, urllib.error, urllib.request
+
+EXPECTED = {'zur': 'CH', 'rey': 'IS', 'buc': 'RO'}
+
+rows = subprocess.run(
+    ['sqlite3', '-separator', '|', sys.argv[1],
+     'SELECT id, region, public_ip FROM mesh_nodes WHERE active=1'],
+    capture_output=True, text=True, timeout=30).stdout.strip().splitlines()
+
+wrong, placeholder, unknown, checked = [], [], [], 0
+for line in rows:
+    parts = line.split('|')
+    if len(parts) != 3:
+        continue
+    nid, region, ip = (p.strip() for p in parts)
+    if not ip or ip.upper() == 'NULL':
+        continue
+    want = EXPECTED.get(region)
+    if want is None:
+        wrong.append(f'node {nid}: region {region!r} is not one of {sorted(EXPECTED)}')
+        continue
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        placeholder.append(f'node {nid} ({region}): public_ip {ip!r} is not an IP address')
+        continue
+    if not addr.is_global:
+        placeholder.append(
+            f'node {nid} ({region}): public_ip {ip} is not a public address, so this '
+            f'row is a placeholder rather than a node anyone can reach')
+        continue
+    # Overridable so an operator can point at their own service, and so the
+    # mismatch branch below is reachable from a test — the default is plain
+    # HTTP to a third party, which plenty of hosts cannot reach, and a branch
+    # nobody can execute is a branch nobody has checked.
+    import os as _os
+    base = _os.environ.get('ZTV_GEOIP_API', 'http://ip-api.com/json')
+    try:
+        with urllib.request.urlopen(
+                f'{base}/{ip}?fields=status,countryCode', timeout=10) as r:
+            data = json.loads(r.read(4096).decode())
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
+        unknown.append(f'node {nid} ({region}): lookup failed ({type(e).__name__})')
+        continue
+    got = data.get('countryCode') or ''
+    if data.get('status') != 'success' or not got:
+        unknown.append(f'node {nid} ({region}): the service returned no country for {ip}')
+        continue
+    checked += 1
+    if got != want:
+        wrong.append(f'node {nid} ({region}): {ip} geolocates to {got}, expected {want}')
+
+for msg in wrong + placeholder:
+    print(msg)
+if wrong or placeholder:
+    sys.exit(1)
+if unknown and checked == 0:
+    # Nothing could be determined. Saying so is honest; reporting a pass is
+    # not, and reporting a country mismatch is a lie about what happened.
+    print('could not determine any node country:')
+    print('\\n'.join('  ' + u for u in unknown))
+    sys.exit(77)
+if unknown:
+    print(f'{checked} node(s) verified; {len(unknown)} could not be looked up:')
+    print('\\n'.join('  ' + u for u in unknown))
+    sys.exit(77)
+PYEOF
 "
 
 section "§3. CONTROL-PLANE DATABASE"
@@ -197,28 +261,99 @@ check db-failed-invoices-gc "No failed invoices older than 30d" -- bash -c "
 section "§4. WEB-TIER (nginx) LOGS"
 # ----------------------------------------------------------------------------
 
-NGINX_CONF="${NGINX_CONF:-/etc/nginx/sites-enabled/0trustvpn.com.conf}"
+# scripts/install.sh symlinks the site it generates to sites-enabled/0trust —
+# NOT to 0trustvpn.com.conf, which is the name of the reference file in the
+# repository and a file the installer has never created. Every nginx check
+# here pointed at that name, found nothing, and exited 77 — which prints SKIP,
+# which is not FAIL. An auditor got a clean run against a deployment whose
+# nginx was writing full client IPs, User-Agents and Referers to
+# /var/log/nginx/access.log in the stock combined format. Look for what is
+# actually installed, and take the http-context file too: the log format and
+# both anonymizing maps live in conf.d/0trust-zones.conf, not in the site.
+for _c in /etc/nginx/sites-enabled/0trust \
+          /etc/nginx/sites-enabled/0trustvpn.com.conf \
+          /etc/nginx/sites-available/0trust; do
+    [[ -f "$_c" ]] && { NGINX_CONF="${NGINX_CONF:-$_c}"; break; }
+done
+export NGINX_CONF="${NGINX_CONF:-}"
+export NGINX_ZONES="${NGINX_ZONES:-/etc/nginx/conf.d/0trust-zones.conf}"
 NGINX_LOG="/var/log/nginx/0trust-access.log"
 
-check nginx-conf-exists "nginx config present" -- bash -c "
-    [[ -f '$NGINX_CONF' ]] || exit 77
-"
-
-check nginx-no-user-agent "Access log format does not include User-Agent" -- bash -c "
-    [[ -f '$NGINX_CONF' ]] || exit 77
-    if grep -E 'log_format.*\\\$http_user_agent' /etc/nginx/nginx.conf '$NGINX_CONF' /etc/nginx/conf.d/* 2>/dev/null | grep -v '#'; then
-        echo 'User-Agent appears in an active log format'
+check nginx-conf-exists "nginx config present" -- bash -c '
+    # A SKIP here is only honest on a box with no nginx at all. If nginx is
+    # installed and our config is not the one it is serving, that is the
+    # finding — not an absence of evidence.
+    if [[ -z "$NGINX_CONF" ]]; then
+        command -v nginx >/dev/null 2>&1 || exit 77
+        echo "nginx is installed but no 0trust site config was found"
         exit 1
     fi
-"
+'
 
-check nginx-anonymizes-ip "Access log uses anonymized client IP" -- bash -c "
-    [[ -f '$NGINX_CONF' ]] || exit 77
-    if ! grep -q 'remote_addr_anon\\|remote_addr.*regex\\|map.*remote_addr' /etc/nginx/nginx.conf '$NGINX_CONF' 2>/dev/null; then
-        echo 'No IP-anonymization map found in nginx config'
+check nginx-no-user-agent "Access log format does not include User-Agent" -- bash -c '
+    [[ -n "$NGINX_CONF" ]] || exit 77
+    # combined carries $http_user_agent and $http_referer, and both are named
+    # in AUDIT.md §4.1 as things the access log does not keep. The trap is
+    # that nginx.conf ships `access_log /var/log/nginx/access.log;` with NO
+    # format token — which silently means combined. A check that greps for
+    # the word "combined" sees nothing and passes on a host logging every
+    # user agent it serves. So: any ACTIVE access_log whose format is absent,
+    # or is combined/main, is the finding.
+    #
+    # Our zones file cancels the http-level one with `access_log off;` at the
+    # same level and later in the include order, so when that is present the
+    # stock directive in nginx.conf is dead and only the server blocks count.
+    stock_cancelled=0
+    grep -qE "^[[:space:]]*access_log[[:space:]]+off[[:space:]]*;" "$NGINX_ZONES" 2>/dev/null \
+        && stock_cancelled=1
+    files="$NGINX_CONF"
+    [[ -f "$NGINX_ZONES" ]] && files="$files $NGINX_ZONES"
+    (( stock_cancelled )) || files="/etc/nginx/nginx.conf $files"
+    bad=""
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        # access_log <path> [format] [buffer=… flush=… gzip if=…];
+        read -r _kw _path _fmt _rest <<<"$(tr -s " \t" " " <<<"${line%;}")"
+        [[ "$_path" == "off" ]] && continue
+        case "$_fmt" in
+            ""|buffer=*|flush=*|gzip*|if=*) bad="$bad
+  $line   <- no format named, which means combined" ;;
+            combined|main)                 bad="$bad
+  $line   <- a stock format" ;;
+        esac
+    done < <(grep -hE "^[[:space:]]*access_log[[:space:]]" $files 2>/dev/null || true)
+    if [[ -n "$bad" ]]; then
+        echo "an active access_log uses a format carrying User-Agent/Referer:$bad"
         exit 1
     fi
-"
+    if grep -hE ".http_user_agent|.http_referer" "$NGINX_ZONES" "$NGINX_CONF" 2>/dev/null \
+       | grep -qv "^[[:space:]]*#"; then
+        echo "User-Agent or Referer appears in a 0trust log format"
+        exit 1
+    fi
+'
+
+check nginx-anonymizes-ip "Access log uses anonymized client IP" -- bash -c '
+    [[ -n "$NGINX_CONF" ]] || exit 77
+    if ! grep -qE "map[[:space:]]+.remote_addr[[:space:]]+.remote_addr_anon" \
+           "$NGINX_ZONES" "$NGINX_CONF" /etc/nginx/nginx.conf 2>/dev/null; then
+        echo "No IP-anonymization map found in the nginx config"
+        exit 1
+    fi
+    # Defining the map is not using it. Every access_log that is actually on
+    # has to name a format built from it.
+    live=$(grep -hE "^[[:space:]]*access_log[[:space:]]" "$NGINX_CONF" 2>/dev/null \
+           | grep -v "access_log[[:space:]]*off" || true)
+    if [[ -z "$live" ]]; then
+        echo "no access_log in $NGINX_CONF — requests fall through to the stock log"
+        exit 1
+    fi
+    if grep -qv "anon" <<<"$live"; then
+        echo "an active access_log does not use the anon format:"; echo "$live"
+        exit 1
+    fi
+'
+
 
 section "§5. MESH-NODE BEHAVIOR (node checks; skip on the control plane)"
 
@@ -245,6 +380,74 @@ check node-nat-table "Exit NAT table is loaded (mesh nodes)" -- bash -c "
     }
 "
 
+check cdn-disclosed "A CDN in front of the origin is disclosed to customers" -- bash -c "
+    # Cloudflare terminates TLS, so it reads every request it fronts. For a
+    # product whose pitch is that we cannot hand over what we never collected,
+    # a third party that CAN hand it over is not a footnote.
+    #
+    # The gate runs both ways on purpose. Behind a CDN with no disclosure is
+    # the drift; a disclosure on a deployment that has no CDN is a claim about
+    # a company that is not in the path, which is its own kind of false.
+    realip=/etc/nginx/conf.d/0trust-realip.conf
+    # awk, not head: head exits after the first line, ls takes SIGPIPE, and
+    # under \`set -o pipefail\` that becomes a failed assignment. awk consumes
+    # the whole stream. (validate.sh's pipefail-head gate caught this here.)
+    priv=\$(ls /var/www/0trust/privacy.html /opt/0trust/web/privacy.html 2>/dev/null | awk 'NR==1')
+    [[ -n \$priv ]] || exit 77
+    behind=0; [[ -f \$realip ]] && behind=1
+    # Both fenced versions ship in the source; the installer keeps one. A
+    # marker still present means nothing chose, and the page says both.
+    web=\$(dirname \$priv)
+    if grep -rlqs -- '<!-- CDN:' \$web/privacy.html \$web/llms.txt; then
+        echo 'the deployed site still carries both CDN disclosures, unrendered'
+        echo 'run scripts/render-cdn-disclosure.py on the web root'
+        exit 1
+    fi
+    said=0; grep -q 'content-delivery-network' \$priv && said=1
+    llms_said=0
+    [[ -f \$web/llms.txt ]] && grep -q 'served through Cloudflare' \$web/llms.txt && llms_said=1
+    if [[ -f \$web/llms.txt ]] && (( llms_said != behind )); then
+        echo 'llms.txt and the deployment disagree about a CDN in front of the site'
+        echo \"behind a CDN: \$behind, llms.txt says so: \$llms_said\"
+        exit 1
+    fi
+    if (( behind == 1 && said == 0 )); then
+        echo 'this origin sits behind a CDN and privacy.html does not say so'
+        echo 'a third party reads every request and the policy denies there is one'
+        exit 1
+    fi
+    if (( behind == 0 && said == 1 )); then
+        echo 'privacy.html discloses a CDN this deployment is not behind'
+        exit 1
+    fi
+    (( behind == 1 )) && echo 'behind a CDN, and privacy.html §5a says what it sees'
+    (( behind == 0 )) && echo 'no CDN in front of this origin, and none claimed'
+    exit 0
+"
+
+check cdn-realip-not-wildcard "The CDN trust list cannot be the whole internet" -- bash -c "
+    # set_real_ip_from decides who is believed when they send CF-Connecting-IP.
+    # A wildcard there turns the header into 'pick your own address': every
+    # rate limit stops applying, the admin lockout can be dodged one forged
+    # address at a time, and the audit log records whoever the attacker felt
+    # like being. It is one line away from the correct config and invisible
+    # once written, so it gets its own check.
+    conf=/etc/nginx/conf.d/0trust-realip.conf
+    [[ -f \$conf ]] || exit 77
+    if grep -Eq '^[[:space:]]*set_real_ip_from[[:space:]]+(0\.0\.0\.0/0|::/0)[[:space:]]*;' \$conf; then
+        echo 'set_real_ip_from trusts every address - CF-Connecting-IP is forgeable'
+        exit 1
+    fi
+    n=\$(grep -c '^set_real_ip_from' \$conf || true)
+    (( n > 0 )) || { echo 'no trusted ranges: client addresses are not restored'; exit 1; }
+    grep -q '^real_ip_header CF-Connecting-IP' \$conf || {
+        echo 'the realip header is not CF-Connecting-IP'
+        exit 1
+    }
+    echo \"\$n Cloudflare prefixes trusted, no wildcard\"
+    exit 0
+"
+
 check node-dns-no-query-log "In-tunnel resolver keeps no query log (mesh nodes)" -- bash -c "
     # privacy.html \u00a74d says the resolver on the node does not log what
     # customers look up. That is a claim about a config file, so check it.
@@ -258,10 +461,109 @@ check node-dns-no-query-log "In-tunnel resolver keeps no query log (mesh nodes)"
         echo 'log-queries is on - every hostname a customer resolves is recorded'
         exit 1
     fi
-    grep -q '^bind-interfaces' \$conf || {
+    grep -qE '^bind-(dynamic|interfaces)' \$conf || {
         echo 'resolver is not bound to the mesh gateway - open resolver on the public IP'
         exit 1
     }
+"
+
+check node-dns-listening "In-tunnel resolver is actually answering (mesh nodes)" -- bash -c "
+    # The config being right is not the same as the resolver running, and the
+    # difference was a real outage: dnsmasq was configured with
+    # bind-interfaces, which binds the listed addresses once at startup, and
+    # the mesh gateway lives on wg0 — created by meshd AFTER enrolment had
+    # already restarted dnsmasq. So dnsmasq died with 'Cannot assign
+    # requested address', nothing restarted it, and every customer on the
+    # node connected to a tunnel that resolved no names at all while the
+    # client reported itself up.
+    #
+    # Nothing in the config can show that. This reads the socket table, which
+    # is the only place the answer lives. Same standard the installer and
+    # '0trust connect' are already held to: a zero exit from systemctl is not
+    # evidence that anything is listening.
+    ip link show wg0 >/dev/null 2>&1 || exit 77
+    conf=/etc/dnsmasq.d/0trust.conf
+    [[ -f \$conf ]] || exit 77
+    command -v ss >/dev/null 2>&1 || { echo 'iproute2 ss not installed'; exit 77; }
+
+    # The addresses the config promises to answer on, read back out of it so
+    # this cannot drift from the gateway the API hands clients.
+    mapfile -t want < <(grep '^listen-address=' \$conf | cut -d= -f2- | tr ',' '\\n')
+    (( \${#want[@]} )) || { echo 'no listen-address in the resolver config'; exit 1; }
+
+    bound=\$(ss -lunHp 2>/dev/null | awk '\$1==\"UNCONN\"{print \$4}')
+    missing=()
+    for a in \"\${want[@]}\"; do
+        [[ -n \"\$a\" ]] || continue
+        # ss prints a v6 literal bare, a v4 one bare: match '<addr>:53' at
+        # the end of the local-address column.
+        grep -qxF \"\$a:53\" <<<\"\$bound\" || missing+=(\"\$a\")
+    done
+    if (( \${#missing[@]} )); then
+        echo \"resolver is NOT listening on: \${missing[*]}\"
+        echo 'clients are handed these addresses as their only DNS, so every'
+        echo 'lookup in the tunnel fails while the client reports connected'
+        systemctl is-active dnsmasq >/dev/null 2>&1 \
+            || echo 'dnsmasq is not running (journalctl -u dnsmasq)'
+        exit 1
+    fi
+    echo \"answering on \${want[*]}\"
+    exit 0
+"
+
+check node-code-current "Node runs the code in the checkout, not an older copy (mesh nodes)" -- bash -c "
+    # install.sh copies the node-side scripts into /usr/local rather than
+    # sourcing them from the git tree, deliberately: they run at boot and a
+    # node should not depend on a working tree still being there. The
+    # consequence is that \\$(git pull) changes NOTHING a node executes, and
+    # for a long time nothing said so.
+    #
+    # A live node was found running install-time copies while the checkout it
+    # had been pulled into was twelve commits ahead. Its nftables table had
+    # accumulated one masquerade pair per enrolment — 24 rules, which is
+    # exactly 12 enrolments of the pre-fix script — and its resolver still
+    # carried the bind mode that dies at boot. Both fixes were present in the
+    # tree. Both looked deployed, because the operator had pulled.
+    #
+    # Nothing else can see this: every other check here reads the INSTALLED
+    # files, so it reports faithfully on code that is out of date. The fix is
+    # 'install.sh --refresh-node-files'.
+    ip link show wg0 >/dev/null 2>&1 || exit 77
+    lib=\${ZTV_LIBDIR:-/usr/local/lib/0trust}
+    [[ -d \$lib ]] || exit 77
+
+    # Find the checkout. With none there is genuinely nothing to compare
+    # against, which is the one honest SKIP here — a node installed from a
+    # release tarball that was then deleted is in that state by design.
+    src=\"\"
+    for c in \"\${ZTV_REPO_DIR:-}\" /opt/0trust-src /opt/0trust/src /root/0trustvpn; do
+        [[ -n \$c && -f \$c/scripts/node-runtime.sh ]] && { src=\$c; break; }
+    done
+    [[ -n \$src ]] || exit 77
+
+    stale=()
+    for pair in \
+        \"scripts/node-runtime.sh:\$lib/node-runtime.sh\" \
+        \"scripts/node-runtime-apply.sh:\$lib/node-runtime-apply.sh\" \
+        \"scripts/node-enroll.sh:/usr/local/bin/0trust-node-enroll\" \
+        \"wireguard/0trust-meshd.py:/usr/local/bin/0trust-meshd\"
+    do
+        want=\$src/\${pair%%:*}
+        have=\${pair#*:}
+        [[ -f \$want ]] || continue
+        [[ -f \$have ]] || { stale+=(\"\${have} MISSING\"); continue; }
+        cmp -s \"\$want\" \"\$have\" || stale+=(\"\$have\")
+    done
+
+    if (( \${#stale[@]} )); then
+        echo \"the node is NOT running the code in \$src:\"
+        for f in \"\${stale[@]}\"; do echo \"  \$f\"; done
+        echo \"every other node check here reads these installed copies, so\"
+        echo \"they report on out-of-date code. Fix: install.sh --refresh-node-files\"
+        exit 1
+    fi
+    echo \"installed node scripts match \$src\"
+    exit 0
 "
 
 check node-dns-encrypted-upstream "Upstream DNS leaves the node over TLS (mesh nodes)" -- bash -c "
@@ -328,6 +630,27 @@ check db-no-stale-trial-nonces "No trial nonces retained past 24h" -- bash -c "
         WHERE redeemed_at < strftime('%s','now') - 86400;
     \")
     [[ \"\$stale\" == '0' ]] || { echo \"\$stale trial nonces kept past 24h\"; exit 1; }
+"
+
+# privacy.html §8 says expired account records are purged after the refund
+# window, and docs/AUDIT.md §3.1 gives the token hash, expiry and status a
+# retention of "lifetime of subscription". Both were false: sweep.py deleted
+# abandoned signups and nothing else, so a lapsed customer's row lived
+# forever. The claims were checkable and nothing was checking them.
+check db-no-stale-expired-accounts "Expired accounts purged after the refund window" -- bash -c "
+    [[ -f '$DB_PATH' ]] || exit 77
+    sqlite3 '$DB_PATH' 'SELECT 1 FROM accounts LIMIT 1;' >/dev/null 2>&1 || exit 0
+    days=\${ZTV_ACCOUNT_RETAIN_DAYS:-30}
+    stale=\$(sqlite3 '$DB_PATH' \"
+        SELECT COUNT(*) FROM accounts
+        WHERE expires_at > 0
+          AND status != 'pending_payment'
+          AND expires_at < strftime('%s','now') - (\$days * 86400 + 86400);
+    \")
+    [[ \"\$stale\" == '0' ]] || {
+        echo \"\$stale accounts still on disk more than \$days days after expiry — privacy.html section 8 says these are purged\"
+        exit 1
+    }
 "
 
 section "§4. WEB-TIER (nginx) LOGS (retention)"
@@ -421,9 +744,19 @@ section "§7. APPLICATION (API) LOGS"
 
 check api-log-no-tokens "Recent API log has no account-token leakage" -- bash -c "
     command -v journalctl >/dev/null || exit 77
-    # Account tokens are XXXX-XXXX-XXXX-XXXX (Crockford base32, no I/L/O/U/1/0)
+    # Account tokens are 16 characters of TOKEN_ALPHABET in api/main.py:
+    # A-Z and 2-9 with I, O, 0 and 1 removed, so a token read off a screen
+    # cannot be mistyped into a different valid one. That is NOT Crockford
+    # base32 and this comment used to say it was — Crockford also drops L and
+    # U, which this alphabet keeps. The distinction is not pedantic: about two
+    # of every three tokens contain an L or a U, so anyone "correcting" the
+    # class to match the comment would blind this check to most of them.
+    #
+    # Both spellings, because the server accepts both: hash_token() strips
+    # the separators before hashing, so the clients hand a customer's paste
+    # to the API with or without them.
     hit=\$(journalctl -u 0trust-api --since '1 hour ago' 2>/dev/null \
-        | grep -oE '\\b[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}\\b' \
+        | grep -oE '\\b[A-HJ-NP-Z2-9]{4}(-?[A-HJ-NP-Z2-9]{4}){3}\\b' \
         | { head -1; cat >/dev/null; } || true)
     if [[ -n \"\$hit\" ]]; then
         echo 'Account token visible in API journal'
@@ -433,11 +766,56 @@ check api-log-no-tokens "Recent API log has no account-token leakage" -- bash -c
 
 check api-log-no-pubkeys "Recent API log has no WireGuard pubkeys" -- bash -c "
     command -v journalctl >/dev/null || exit 77
+    # This used to look for the JSON shape, '\"pubkey\": \"<44 chars>\"', which
+    # is the one place the key never actually appeared: request bodies are not
+    # logged. The real leak was the URL. DELETE /api/v1/devices/{pubkey} puts
+    # the key in the path, uvicorn's access line is the path, and the key
+    # arrives percent-encoded — so '=' is '%3D' and the JSON prefix is absent.
+    # The check reported green on a host that was writing a customer's device
+    # key to journald on every device removal. Match the key itself, in either
+    # form, wherever it appears: 43 base64 characters (raw, or %2B / %2F for
+    # + and /) and the padding (raw '=' or '%3D').
     hit=\$(journalctl -u 0trust-api --since '1 hour ago' 2>/dev/null \
-        | grep -oE '\"pubkey\"\\s*:\\s*\"[A-Za-z0-9+/]{43}=' \
+        | grep -oE '([A-Za-z0-9]|%2[BbFf]|[+/]){43}(=|%3[Dd])' \
         | { head -1; cat >/dev/null; } || true)
     if [[ -n \"\$hit\" ]]; then
-        echo 'Pubkey visible in API journal'
+        echo 'WireGuard pubkey visible in API journal'
+        exit 1
+    fi
+"
+
+check api-no-access-log "API unit does not log request paths" -- bash -c "
+    # The check above catches the leak once it has happened, and only within
+    # the journal's window. This one catches the cause, on any machine, with
+    # no traffic needed: two of our routes carry a secret in the path
+    # (the device pubkey, and the invoice capability), so uvicorn's access
+    # line must be off. See systemd/0trust-api.service and AUDIT.md §7.
+    unit=/etc/systemd/system/0trust-api.service
+    [[ -f \"\$unit\" ]] || unit=\"\$REPO_DIR/systemd/0trust-api.service\"
+    [[ -f \"\$unit\" ]] || exit 77
+    # Comment lines are stripped first. The unit explains the flag in a
+    # comment directly above it, and a bare grep matched the explanation —
+    # so deleting the flag left this check still passing. Only the directive
+    # counts.
+    if ! grep -vE '^[[:space:]]*#' \"\$unit\" | grep -q -- '--no-access-log'; then
+        echo \"\$unit runs uvicorn with its access log on\"
+        exit 1
+    fi
+"
+
+check nginx-log-no-secret-paths "Access log collapses secret-bearing paths" -- bash -c "
+    # nginx logs \$uri, which is the DECODED path — the sibling copy of the
+    # uvicorn leak above. The \$uri_anon map replaces the secret segment of
+    # /api/v1/devices/… and /api/v1/payment/…, and the log format must use it.
+    # The maps and the format live in the http-context file the installer
+    # writes (conf.d/0trust-zones.conf); on a clone with nothing deployed,
+    # fall back to the reference config in the tree.
+    conf=\"\$NGINX_ZONES\"
+    [[ -f \"\$conf\" ]] || conf=\"\$REPO_DIR/nginx/0trustvpn.com.conf\"
+    [[ -f \"\$conf\" ]] || exit 77
+    grep -q 'map \\\$uri \\\$uri_anon' \"\$conf\" || { echo \"no \\\$uri_anon map in \$conf\"; exit 1; }
+    if grep -E '^log_format anon' -A2 \"\$conf\" | grep -qE '\\\$uri[^_a-z]'; then
+        echo 'log_format anon still logs the raw \$uri'
         exit 1
     fi
 "
@@ -504,13 +882,47 @@ check no-cdnjs "Landing page does not reference cdnjs or other CDNs" -- bash -c 
     fi
 "
 
-check vendor-sri-pinned "All vendored scripts have SRI integrity attributes" -- bash -c "
+# Tags, not lines — and the hash, not just the attribute.
+#
+# This grepped line by line, so a <script> tag written across three lines
+# (which is how index.html writes it, because src, integrity and
+# referrerpolicy do not fit on one) matched the first grep on its src line
+# and was never filtered by the second, whose integrity= was on the NEXT
+# line. It reported a FAIL against a page that has correct, matching SRI.
+# A gate that cries wolf is a gate an auditor learns to wave through, and
+# the next FAIL it produces gets waved through with it.
+#
+# Checking the hash as well as the attribute, because an integrity value
+# that no longer matches the file is not a smaller problem than a missing
+# one: the browser refuses to execute the script and the QR code silently
+# stops rendering on the signup page.
+check vendor-sri-pinned "Vendored scripts carry SRI that matches the file" -- bash -c "
     web_root=/var/www/0trust
     [[ -d \$web_root ]] || exit 77
-    # Find every <script src=\"/vendor/...\"> tag and ensure it has integrity=
-    missing=\$(grep -hE '<script[^>]+src=\"/vendor/' \$web_root/*.html 2>/dev/null \
-              | grep -v 'integrity=' || true)
-    [[ -z \"\$missing\" ]] || { echo \"vendor script without integrity attr: \$missing\"; exit 1; }
+    python3 - \"\$web_root\" <<'PYEOF'
+import base64, glob, hashlib, os, re, sys
+root = sys.argv[1]
+bad = []
+tag_re = re.compile(r'<script\\b[^>]*src=[\"\'](/vendor/[^\"\']+)[\"\'][^>]*>', re.I | re.S)
+for page in glob.glob(os.path.join(root, '*.html')):
+    html = open(page, encoding='utf-8', errors='replace').read()
+    for m in tag_re.finditer(html):
+        tag, src = m.group(0), m.group(1)
+        got = re.search(r'integrity=[\"\']sha256-([A-Za-z0-9+/=]+)[\"\']', tag, re.I)
+        if not got:
+            bad.append(f'{os.path.basename(page)}: {src} has no integrity attribute')
+            continue
+        ondisk = os.path.join(root, src.lstrip('/'))
+        if not os.path.exists(ondisk):
+            bad.append(f'{os.path.basename(page)}: {src} is not on disk')
+            continue
+        want = base64.b64encode(hashlib.sha256(open(ondisk,'rb').read()).digest()).decode()
+        if got.group(1) != want:
+            bad.append(f'{os.path.basename(page)}: {src} integrity does not match '
+                       f'the file (page says sha256-{got.group(1)}, file is sha256-{want})')
+if bad:
+    print('\\n'.join(bad)); sys.exit(1)
+PYEOF
 "
 
 # Delegated to the canary's own checker rather than re-implementing the age

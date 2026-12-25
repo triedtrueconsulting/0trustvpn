@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Drive the REAL compiled 0trust binary against the live stack."""
-import json, os, shutil, sqlite3, subprocess, sys
+import json, os, re, shutil, sqlite3, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness as H
 
@@ -231,6 +231,132 @@ try:
     print("\n[9] error paths")
     rc, out = cli("login", stdin="AAAA-BBBB-CCCC-DDDD\n")
     check("bogus token rejected at login", rc != 0 or "401" in out or "Invalid" in out, out)
+    print("\n[10] topup — the command the service tells every customer to run")
+    # The bogus-token login above left this client logged out; log the real
+    # account back in before asking it to pay for anything.
+    rc, out = cli("login", stdin=token + "\n")
+    check("logged back in for the payment checks", rc == 0, out[-200:])
+    # api/sweep.py's renewal warning and expiry notice both say
+    # `0trust topup`, and web/trial.html advertises it. The command did not
+    # exist. Every customer approaching expiry was given one instruction, at
+    # the moment they were trying to hand over money, and it was wrong.
+    rc, out = cli("topup")
+    check("topup with no months explains rather than erroring blankly",
+          "how many months" in out, out[-300:])
+    # And lists what this deployment actually sells, read from
+    # /api/v1/config. A term written into the binary is bug class #11 with
+    # money attached: an operator changing PRICING would have the CLI quoting
+    # something nobody can buy.
+    for months, usd in sorted(api_main.PRICING.items()):
+        check(f"and offers {months} month(s) at ${usd:.0f}",
+              f"{months} (${usd:.0f})" in out, out[-300:])
+
+    # A term the service does not sell is refused here, with a sentence.
+    # `topup 7` used to reach the API and print FastAPI's nested validation
+    # JSON straight at the customer.
+    bad = max(api_main.PRICING) + 5
+    rc, out = cli("topup", str(bad))
+    check("a term that is not on offer is refused in a sentence",
+          rc != 0 and "not a term this service sells" in out, out[-300:])
+    check("and the refusal shows no raw JSON",
+          '"loc"' not in out and '"ctx"' not in out and "value_error" not in out,
+          out[-400:])
+
+    # The same discipline on an error that does come from the server: the
+    # readable half of the body, not the envelope around it.
+    rc, out = cli("topup", "--status", "no-such-invoice")
+    check("a server-side error reads as a sentence",
+          rc != 0 and "Invoice not found" in out, out[-300:])
+    check("and not as the JSON it arrived in",
+          '{"detail"' not in out and "api 404" not in out, out[-300:])
+
+    rc, out = cli("topup", "1")
+    check("topup opens an invoice", rc == 0 and "invoice" in out.lower(),
+          out[-500:])
+    check("and prints an amount that matches PRICING",
+          "$5.00" in out, out[-400:] + "\n  the CLI must not quote a price the "
+          "API does not charge")
+    check("it shows the current expiry so a customer can see months STACK",
+          "stack on top" in out, out[-400:])
+    m = re.search(r"invoice (\S+) —", out)
+    check("the invoice id is printed so it can be checked later", bool(m), out[-300:])
+    check("and an address to pay is shown, not just a URL",
+          "address" in out.lower(), out[-500:])
+
+    if m:
+        inv = m.group(1)
+        rc, out2 = cli("topup", "--status", inv)
+        check("--status reports that invoice", rc == 0 and inv in out2, out2[-300:])
+        # The sharp one: a customer checking on a payment must not open a
+        # SECOND invoice by doing so.
+        before = int(sqlite3.connect(DB).execute(
+            "SELECT COUNT(*) FROM invoices").fetchone()[0])
+        cli("topup", "--status", inv)
+        after = int(sqlite3.connect(DB).execute(
+            "SELECT COUNT(*) FROM invoices").fetchone()[0])
+        check("checking status does NOT open another invoice", before == after,
+              f"{before} -> {after}")
+
+    # An unpaid top-up must not extend anything.
+    exp_before = sqlite3.connect(DB).execute(
+        "SELECT expires_at FROM accounts ORDER BY id DESC LIMIT 1").fetchone()[0]
+    cli("topup", "12")
+    exp_after = sqlite3.connect(DB).execute(
+        "SELECT expires_at FROM accounts ORDER BY id DESC LIMIT 1").fetchone()[0]
+    check("opening an invoice does not extend the account before payment",
+          exp_before == exp_after, f"{exp_before} -> {exp_after}")
+
+    # THE ONE THAT DECIDES WHETHER A LAPSED CUSTOMER COMES BACK. An expired
+    # account must still be able to pay. The endpoint takes require_account,
+    # not require_active_account, and if that ever changes the customer is
+    # locked out of the only action that would fix their account — with the
+    # expiry notice still telling them to take it.
+    conn = sqlite3.connect(DB)
+    conn.execute("UPDATE accounts SET expires_at = ?, status = 'expired' "
+                 "WHERE token_hash = ?",
+                 (int(__import__("time").time()) - 86400,
+                  __import__("hashlib").sha256(
+                      token.replace("-", "").upper().encode()).hexdigest()))
+    conn.commit(); conn.close()
+
+    rc, out = cli("status")
+    check("the account now reads as expired", "expired" in out.lower(), out[-300:])
+    rc, out = cli("topup", "1")
+    check("an EXPIRED customer can still open an invoice to come back",
+          rc == 0 and "invoice" in out.lower(),
+          out[-500:] + "\n  if this fails the customer is locked out of the "
+          "one action that would fix their account, while the expiry notice "
+          "goes on telling them to take it")
+
+    # And an invoice is not a payment: routing must still be refused. Listing
+    # devices is NOT the thing to assert on — that stays available on purpose,
+    # so a lapsed customer can still see and free up their device slots. What
+    # must be refused is being given a tunnel, which is require_active_account
+    # rather than require_account.
+    st, body = H.call("POST", "/api/v1/wg/register",
+                      {"pubkey": H.genkey(), "device_name": "after-expiry",
+                       "region": "zur"},
+                      headers={"X-Account-Token": token})
+    check("an unpaid invoice does not restore routing", st == 402, (st, body))
+    rc, out = cli("devices")
+    check("but a lapsed customer can still manage their devices", rc == 0,
+          out[-300:] + "\n  they may need to free a slot before paying")
+
+    # The help has to name it, or nobody finds it from the terminal.
+    rc, out = cli("help")
+    check("help documents topup", "topup" in out, out[-400:])
+
+    print("\n[13] signing out says it happened")
+    # It wiped the only copy of the credential on this machine and printed
+    # nothing, which reads as "did that work?" at the one moment it matters.
+    rc, out = cli("logout")
+    check("logout confirms rather than going silent",
+          rc == 0 and out.strip() != "", repr(out))
+    check("and says the account itself is untouched",
+          "account" in out.lower() and "untouched" in out.lower(), out)
+    rc, out = cli("status")
+    check("and the token really is gone", "not logged in" in out, out)
+
 finally:
     H.shutdown()
     tail = f", {len(SKIP)} skipped" if SKIP else ""

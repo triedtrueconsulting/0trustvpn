@@ -16,8 +16,10 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +28,8 @@ import (
 	"github.com/0trust/cli/internal/config"
 	"github.com/0trust/cli/internal/export"
 	"github.com/0trust/cli/internal/gui"
+	"github.com/0trust/cli/internal/netcheck"
+	"github.com/0trust/cli/internal/transport"
 	"github.com/0trust/cli/internal/wg"
 )
 
@@ -42,7 +46,7 @@ func main() {
 	var err error
 	switch cmd {
 	case "login":
-		err = cmdLogin()
+		err = cmdLogin(args)
 	case "logout":
 		err = cmdLogout()
 	case "status":
@@ -53,23 +57,66 @@ func main() {
 		// last time". A safety setting that silently switches itself off
 		// because the flag was not repeated is worse than not having one.
 		var killSwitch *bool
+		// Same tri-state, same reason: --obfuscate is sticky, so someone
+		// behind a filter does not lose it by forgetting the flag once.
+		var obfuscate *bool
+		var mtuOverride *int
+		var mtuErr error
 		for i := 0; i < len(args); i++ {
 			a := args[i]
 			switch {
 			case a == "--exit" && i+1 < len(args):
 				exitRegion = args[i+1]
 				i++
+			case a == "--mtu":
+				// This loop runs in the dispatcher, where a bad flag becomes
+				// the command's error rather than a return.
+				if i+1 >= len(args) {
+					mtuErr = fmt.Errorf("--mtu needs a value, e.g. --mtu 1280")
+					break
+				}
+				i++
+				n, e := strconv.Atoi(args[i])
+				if e != nil || n < 576 || n > 9000 {
+					mtuErr = fmt.Errorf("--mtu %q is not a plausible MTU "+
+						"(576-9000; 1280 is the IPv6 minimum, which every "+
+						"network must carry, and the safe choice)", args[i])
+					break
+				}
+				mtuOverride = &n
+			case a == "--no-mtu":
+				zero := 0
+				mtuOverride = &zero
 			case a == "--kill-switch":
 				t := true
 				killSwitch = &t
 			case a == "--no-kill-switch":
 				f := false
 				killSwitch = &f
+			case a == "--obfuscate":
+				t := true
+				obfuscate = &t
+			case a == "--no-obfuscate":
+				f := false
+				obfuscate = &f
 			case !strings.HasPrefix(a, "--"):
 				region = a
 			}
 		}
-		err = cmdConnect(region, exitRegion, killSwitch)
+		if mtuErr != nil {
+			err = mtuErr
+		} else {
+			err = cmdConnect(region, exitRegion, killSwitch, obfuscate, mtuOverride)
+		}
+	case "topup":
+		// --status takes an invoice id and only reports; it must never open
+		// a second invoice, which is what a customer checking on a payment
+		// would otherwise get.
+		if len(args) >= 2 && args[0] == "--status" {
+			err = cmdTopupStatus(args[1])
+		} else {
+			err = cmdTopup(args)
+		}
 	case "rotate":
 		err = cmdRotate()
 	case "devices":
@@ -90,6 +137,13 @@ func main() {
 			}
 		}
 		err = gui.Serve(open)
+	case "relay":
+		// Not in the help text and not meant to be typed. `0trust connect
+		// --obfuscate` re-executes this binary with it to run the transport
+		// as a process that outlives connect. Documenting it as a user
+		// command would invite someone to run it by hand against a tunnel
+		// that is not expecting it.
+		err = cmdRelay(args)
 	case "disconnect":
 		err = cmdDisconnect()
 	case "regions":
@@ -122,10 +176,21 @@ COMMANDS
   status                         Show subscription + tunnel state
   regions                        List available mesh regions
   connect [region] [--exit r]    Bring up the tunnel
+        [--mtu <n>]              Pin the tunnel MTU (sticky). Use 1280 if large
+                                 packets are being dropped by this network
+        [--no-mtu]               Go back to the published MTU
         [--kill-switch]          Block any traffic outside the tunnel (sticky)
         [--no-kill-switch]       Turn that back off
+        [--obfuscate]            Hide that this is WireGuard, at a cost in
+                                   speed (sticky). See OBFUSCATION below
+        [--no-obfuscate]         Turn that back off — the default
                                    region:  entry region (default: zur)
                                    --exit:  enable multi-hop; exit region
+  topup [months]                 Extend the subscription — 1, 3 or 12 months
+        [--currency BTC]           Pay in a specific coin, if this deployment
+                                     offers more than one
+        [--wait]                   Watch until the payment confirms
+        [--status <invoice>]       Check an invoice you already opened
   rotate                         Rotate to a fresh entry/exit pair
                                    (only meaningful for multi-hop)
   devices                        List devices registered on this account
@@ -144,11 +209,31 @@ COMMANDS
   version                        Print version
 
 EXAMPLES
+  0trust topup 3                      extend by three months
   0trust connect zur                  single-hop in Switzerland
   0trust connect zur --exit buc       multi-hop: zur entry → buc exit
   0trust rotate                       refresh the multi-hop pair
   0trust export --exit buc --name phone     QR for iOS/Android WireGuard app
   sudo 0trust gui                     graphical client
+
+OBFUSCATION
+  Off by default. On, each packet is sealed in a Shadowsocks AEAD frame
+  before it leaves your machine, so the tunnel does not have WireGuard's
+  handshake signature on the wire and deep packet inspection cannot
+  identify the protocol.
+
+  What it costs: every packet takes an extra trip through userspace at each
+  end, and 55 bytes of the payload. Expect noticeably less throughput. If
+  nobody is filtering your connection, leave it off — you gain nothing.
+
+  What it does NOT do: it does not hide that you are talking to this
+  address, how much, or when. It is not authentication — every customer on
+  a node shares its relay key, and WireGuard remains the only thing
+  authenticating anyone. It is UDP in and UDP out, so a network that blocks
+  all outbound UDP blocks this too.
+
+  Not every node runs a relay. If the one you land on does not, connect
+  says so and gives you a direct tunnel rather than pretending.
 
 ROTATION
   Multi-hop pairs expire every 24h. Cron the rotate command to keep your
@@ -161,16 +246,56 @@ CONNECT / DISCONNECT / ROTATE NEED ROOT
 
 // ---------------------------------------------------------------------------
 
-func cmdLogin() error {
+// cmdLogin reads the account token from stdin, never from the command line.
+//
+// That is deliberate and worth stating, because the obvious "improvement" is
+// to accept `0trust login <token>`: an argument is visible in the shell
+// history file, in `ps` output to every other user on the machine, and in
+// any command log a shared box keeps. The token IS the credential — there is
+// no password behind it and no way to rotate one — so it does not go
+// anywhere it can be read back.
+//
+// A token passed as an argument is REFUSED rather than ignored. It used to be
+// silently dropped: the prompt appeared anyway, and someone scripting it
+// would see a token they supplied go nowhere with nothing said.
+//
+// Piping works and is the supported non-interactive path:
+//
+//	echo 'XXXX-XXXX-XXXX-XXXX' | 0trust login
+func cmdLogin(args []string) error {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		return fmt.Errorf(
+			"the token is not taken as an argument — it would land in your " +
+				"shell history and in ps output.\n" +
+				"  Run `0trust login` on its own and paste it at the prompt, " +
+				"or pipe it:\n" +
+				"    echo 'XXXX-XXXX-XXXX-XXXX' | 0trust login")
+	}
 	fmt.Print("Account token: ")
-	reader := bufio.NewReader(os.Stdin)
+	// Bounded: ReadString on a pipe with no newline reads until EOF, so an
+	// unbounded stdin becomes an unbounded allocation. A token line is 19
+	// bytes; anything past this is not one, and the shape check below says so.
+	reader := bufio.NewReader(io.LimitReader(os.Stdin, 4096))
 	token, err := reader.ReadString('\n')
-	if err != nil {
+	if err == io.EOF && strings.TrimSpace(token) == "" {
+		// Nothing on stdin at all: a script, a CI job, or a terminal-less
+		// context. "EOF" on its own is what this used to print, which tells
+		// the person nothing about what happened or what to do — the same
+		// failure the installer's read loop had.
+		return fmt.Errorf(
+			"no token on standard input.\n" +
+				"  Run `0trust login` from a terminal and paste it at the " +
+				"prompt, or pipe it in:\n" +
+				"    echo 'XXXX-XXXX-XXXX-XXXX' | 0trust login")
+	}
+	if err != nil && err != io.EOF {
 		return err
 	}
-	token = strings.ToUpper(strings.TrimSpace(token))
-	if !validToken(token) {
-		return fmt.Errorf("token must be 16 chars in 4-char groups (XXXX-XXXX-XXXX-XXXX)")
+	token, ok := config.NormalizeToken(token)
+	if !ok {
+		return fmt.Errorf("that is not an account token — it must be the 16 " +
+			"characters you were issued (XXXX-XXXX-XXXX-XXXX); the dashes and " +
+			"the case do not matter")
 	}
 
 	st, _ := config.Load()
@@ -198,7 +323,16 @@ func cmdLogout() error {
 			_ = wg.Down()
 		}
 	}
-	return config.Clear()
+	if err := config.Clear(); err != nil {
+		return err
+	}
+	// Say it happened. Every other command answers; this one wiped the only
+	// copy of the credential on this machine and said nothing, which reads
+	// as "did that work?" at exactly the moment it matters — and the token
+	// cannot be recovered from us if it turns out they had not saved it.
+	fmt.Println("✓ signed out — local state wiped")
+	fmt.Println("  the account itself is untouched; sign back in with your token")
+	return nil
 }
 
 func cmdStatus() error {
@@ -266,12 +400,14 @@ func cmdStatus() error {
   devices     : %d / %d
   tunnel      : %s
   mode        : %s
+  transport   : %s
   ipv6        : %s
   kill switch : %s
   next rotate : %s
 `,
-		maskToken(st.Token), s.Status, expiryStr, plural(s.DaysRemaining, "day"),
-		s.DeviceCount, devCap, tunnelState(), mode, ipv6Str, killStr, rotateStr)
+		config.MaskToken(st.Token), s.Status, expiryStr, plural(s.DaysRemaining, "day"),
+		s.DeviceCount, devCap, tunnelState(), mode, transport.Describe(st),
+		ipv6Str, killStr, rotateStr)
 
 	// There is no email address on this account — by design — so a notice is
 	// the only way the service can tell a customer anything, including that
@@ -385,9 +521,32 @@ func wrap(text string, width int) []string {
 // How long to wait for a peer to answer before telling the user the tunnel is
 // not working. WireGuard retries a handshake every 5s, so 15s is three
 // attempts — long enough for a slow link, short enough not to feel hung.
-const handshakeTimeout = 15 * time.Second
+const (
+	handshakeTimeout = 15 * time.Second
+	// The probe is two UDP round trips to the mesh gateway through a
+	// tunnel that has already handshaked, so it is quick when it works.
+	// When it does not, the large query is being dropped and waiting
+	// longer tells us nothing extra.
+	pathProbeTimeout = 3 * time.Second
+)
 
-func cmdConnect(region, exitRegion string, killSwitch *bool) error {
+// effectiveMTU picks the MTU the interface gets.
+//
+// The control plane publishes one per transport and a client must not invent
+// its own (bug class #11, and getting it wrong is invisible until full-size
+// packets vanish). The override exists for the one case the control plane
+// cannot know about: the customer's current network cannot carry that size.
+// Connect and rotate both call this, because rotate rewrites the config and
+// an override it dropped would read as "it worked until I changed region" —
+// the same reason the direct-vs-obfuscated decision lives in one place.
+func effectiveMTU(published, override int) int {
+	if override > 0 {
+		return override
+	}
+	return published
+}
+
+func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mtuOverride *int) error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
@@ -439,12 +598,31 @@ func cmdConnect(region, exitRegion string, killSwitch *bool) error {
 		}
 	}
 
+	if mtuOverride != nil && *mtuOverride != st.MTUOverride {
+		st.MTUOverride = *mtuOverride
+		if *mtuOverride == 0 {
+			fmt.Println("→ MTU override cleared — using what the control plane publishes")
+		} else {
+			fmt.Printf("→ MTU pinned to %d for this device (sticky)\n", *mtuOverride)
+		}
+	}
 	if killSwitch != nil && *killSwitch != st.KillSwitch {
 		st.KillSwitch = *killSwitch
 		if err := st.Save(); err != nil {
 			return err
 		}
 	}
+	if obfuscate != nil && *obfuscate != st.Obfuscate {
+		st.Obfuscate = *obfuscate
+		if err := st.Save(); err != nil {
+			return err
+		}
+	}
+	// Any relay left over from a previous connect is pointed at the node
+	// that connect chose, which is not necessarily this one. Stop it before
+	// deciding about a new one, or the old process keeps a loopback port and
+	// the new tunnel is aimed at a relay dialling somewhere else.
+	transport.Stop(st)
 
 	if resp != nil && len(resp.Peers) > 0 {
 		st.InterfaceIP = resp.InterfaceIP
@@ -456,8 +634,17 @@ func cmdConnect(region, exitRegion string, killSwitch *bool) error {
 			return err
 		}
 
+		tr := transport.Apply(st, resp)
+		for _, n := range tr.Notes {
+			fmt.Printf("→ %s\n", n)
+		}
+		mtu := effectiveMTU(tr.MTU, st.MTUOverride)
+		if err := st.Save(); err != nil {
+			return err
+		}
+
 		cfg := wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6, resp.DNS, resp.Peers,
-			wg.OptionsFor(st.KillSwitch)...)
+			wg.OptionsFor(st.KillSwitch, mtu)...)
 		path, err := wg.WriteConfig(cfg)
 		if err != nil {
 			return err
@@ -539,6 +726,50 @@ func cmdConnect(region, exitRegion string, killSwitch *bool) error {
 	}
 	fmt.Printf("✓ tunnel up — handshake %s ago\n",
 		time.Since(hs).Round(time.Second))
+
+	// A handshake is 148 bytes and fits through almost anything, including a
+	// path that cannot carry a full-size packet. So a tunnel whose MTU is too
+	// high for this network handshakes, reports itself up, and then silently
+	// drops every large packet — which reaches the customer as "some sites
+	// load and some hang forever" and is unattributable: nothing logs it and
+	// the obvious suspects are all innocent. wg.go's comment on WithMTU has
+	// named this failure all along and nothing checked for it.
+	//
+	// Same standard as the handshake check itself, and as the installer
+	// probing `ip link` instead of trusting systemctl: verify, then report.
+	// A failure here does NOT tear the tunnel down — the interface still
+	// holds the default route, and dropping large packets beats leaking
+	// everything in the clear.
+	if len(resp.DNS) > 0 {
+		pr := netcheck.Probe(resp.DNS[0], effectiveMTU(resp.MTU, st.MTUOverride), pathProbeTimeout)
+		switch pr.Verdict {
+		case netcheck.OK:
+			fmt.Printf("✓ path verified — %s\n", pr.Detail)
+		case netcheck.MTUTooHigh:
+			fmt.Println()
+			fmt.Printf("⚠ this network cannot carry the tunnel's full packet size\n")
+			fmt.Printf("  %s\n", pr.Detail)
+			fmt.Println()
+			fmt.Println("  Small requests will work and large ones will hang:")
+			fmt.Println("  pages half-loading, downloads stalling, video buffering.")
+			fmt.Println()
+			fmt.Printf("  Fix it by lowering the tunnel MTU below %d:\n", pr.MTU)
+			fmt.Printf("    sudo 0trust connect --mtu 1280\n")
+			fmt.Println("  1280 is the IPv6 minimum every network must carry, so it")
+			fmt.Println("  is the value that works when nothing else does. It costs")
+			fmt.Println("  a little throughput and nothing else.")
+		case netcheck.NoResolver:
+			fmt.Println()
+			fmt.Printf("⚠ the tunnel carries traffic but its resolver is not answering\n")
+			fmt.Printf("  %s\n", pr.Detail)
+			fmt.Println("  Names will not resolve, so the browser will say it cannot")
+			fmt.Println("  find hosts even though the tunnel is up. This is the exit")
+			fmt.Println("  node's resolver, not your machine — report it.")
+		case netcheck.Unknown:
+			// Nothing to say: the probe could not run, which is not evidence
+			// either way and must not be dressed up as either.
+		}
+	}
 	return nil
 }
 
@@ -574,12 +805,24 @@ func cmdRotate() error {
 	}
 
 	st.ExpiresAt = resp.ExpiresAt
+
+	// Rotating moves the ENTRY node, which is the node the relay dials. The
+	// old relay is pointed at a box that is no longer in this route, so it
+	// has to be replaced, not kept — a hot-swap that left it running would
+	// hand the new peer an endpoint whose relay forwards to the previous
+	// entry, and the handshake would never complete. This is the same
+	// omission that let rotate ship configs without the kill switch.
+	tr := transport.Apply(st, resp)
+	for _, n := range tr.Notes {
+		fmt.Printf("  %s\n", n)
+	}
+	mtu := effectiveMTU(tr.MTU, st.MTUOverride)
 	if err := st.Save(); err != nil {
 		return err
 	}
 
 	cfg := wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6, resp.DNS, resp.Peers,
-		wg.OptionsFor(st.KillSwitch)...)
+		wg.OptionsFor(st.KillSwitch, mtu)...)
 
 	// If the tunnel is up, hot-swap peers in-place. If it's down, just
 	// write the new config — next `connect` picks it up.
@@ -761,6 +1004,18 @@ func cmdDisconnect() error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
+	// The relay is stopped whether or not the interface is up, and BEFORE
+	// the early return. It is a separate process holding a loopback socket:
+	// a tunnel taken down some other way (a reboot of the interface, a
+	// crash, wg-quick by hand) leaves it running with nothing to carry, and
+	// an early return here would make `0trust disconnect` the one command
+	// that cannot clean it up.
+	st, err := config.Load()
+	if err == nil && (st.RelayActive || st.RelayPID > 0) {
+		transport.Stop(st)
+		_ = st.Save()
+		fmt.Println("✓ obfuscation relay stopped")
+	}
 	if !wg.IsUp() {
 		fmt.Println("⊘ not connected")
 		return nil
@@ -795,31 +1050,6 @@ func requireRoot() error {
 		return fmt.Errorf("this command needs root — try: sudo 0trust %s", strings.Join(os.Args[1:], " "))
 	}
 	return nil
-}
-
-func validToken(t string) bool {
-	if len(t) != 19 {
-		return false
-	}
-	for i, ch := range t {
-		if i == 4 || i == 9 || i == 14 {
-			if ch != '-' {
-				return false
-			}
-			continue
-		}
-		if !strings.ContainsRune("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", ch) {
-			return false
-		}
-	}
-	return true
-}
-
-func maskToken(t string) string {
-	if len(t) < 9 {
-		return t
-	}
-	return t[:4] + "-****-****-" + t[len(t)-4:]
 }
 
 // plural renders a count with its unit, so a customer on their last day reads

@@ -22,7 +22,7 @@ is the kind that reads fine in a config file and fails on the wire:
 
 Skips (77) without root and `ip netns`.
 """
-import json, os, subprocess, sys, time
+import json, os, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness as H
@@ -94,9 +94,17 @@ def setup():
     sh(f"ip netns exec {BOX_NS} ip link set ztv-obb up")
 
 
-if os.geteuid() != 0 or subprocess.run(["ip", "netns", "list"],
-                                       capture_output=True).returncode != 0:
-    print("  SKIP  needs root and ip netns")
+# shutil.which first: subprocess.run raises FileNotFoundError when `ip` is
+# not installed at all, so this guard used to CRASH instead of skipping and
+# the module reported FAILED with a traceback. A missing dependency
+# presenting as a product failure is the same inversion as the Kotlin
+# toolchain gap in test_obfs — and it is worse here, because the honest
+# answer ("this box has no iproute2") was one line away.
+if (os.geteuid() != 0
+        or shutil.which("ip") is None
+        or subprocess.run(["ip", "netns", "list"],
+                          capture_output=True).returncode != 0):
+    print("  SKIP  needs root and iproute2 with netns support")
     sys.exit(77)
 
 TMP = H.tempdir("ztv-onebox-")

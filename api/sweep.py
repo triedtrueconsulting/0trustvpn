@@ -70,6 +70,45 @@ DEVICE_RETAIN_DAYS = int(os.environ.get("ZTV_DEVICE_RETAIN_DAYS", "7"))
 # covers clock skew and a generous ZTV_TRIAL_CHALLENGE_TTL.
 TRIAL_NONCE_RETAIN_SECS = int(os.environ.get("ZTV_TRIAL_NONCE_RETAIN_SECS", str(86400)))
 
+# How long an EXPIRED account row survives before it is deleted outright.
+#
+# privacy.html §8 promises this in as many words — "expired records are purged
+# by an automated sweeper" — and docs/AUDIT.md §3.1 gives the retention of the
+# token hash, the expiry and the status as "lifetime of subscription". Neither
+# was true: the only DELETE FROM accounts here was the abandoned-signup one
+# below, so a customer who let their subscription lapse kept a row forever.
+# Two documents and the code disagreeing, on a retention promise.
+#
+# 30 days because that is the refund window in terms.html §4, which is what
+# privacy.html §8 ties the purge to ("plus the refund window"). Anything paid
+# for recently has an expires_at in the future and is nowhere near this.
+ACCOUNT_RETAIN_SECS = int(
+    os.environ.get("ZTV_ACCOUNT_RETAIN_DAYS", "30")) * 86400
+
+# The three tables that grew forever.
+#
+# None of them holds customer data — ops_events is node ids and counts by
+# invariant, admin_audit is the operator's own actions, admin_sessions is
+# their logins — which is why they were easy to miss while every customer
+# table got a boundary. Two reasons they still need one. First, docs/AUDIT.md
+# §10 presents itself as the complete list of tables and their retention, and
+# an auditor reconciling it against the schema finds rows with no answer.
+# Second, admin_sessions keeps a session token's hash after the session has
+# expired: the row is useless to the operator and is a credential at rest for
+# whoever seizes the box. A successful login already clears expired rows
+# (admin._issue_session), so on a busy deployment this finds nothing — which
+# is exactly why it was easy to believe the table was handled. The deployment
+# where it matters is the one whose operator has not logged in for months.
+OPS_EVENT_RETAIN_SECS = int(
+    os.environ.get("ZTV_OPS_EVENT_RETAIN_DAYS", "90")) * 86400
+# Long enough to answer "who changed that, and when" a year later, which is
+# the only question this table exists for.
+ADMIN_AUDIT_RETAIN_SECS = int(
+    os.environ.get("ZTV_ADMIN_AUDIT_RETAIN_DAYS", "365")) * 86400
+# A grace period past expiry, so a session is not swept out from under an
+# operator whose clock is a little behind the server's.
+ADMIN_SESSION_GRACE_SECS = 86400
+
 log = logging.getLogger("sweep")
 logging.basicConfig(
     level=logging.INFO,
@@ -126,11 +165,18 @@ def main():
                     (f"Your trial ends in {days_left} {unit}"
                      if trial else
                      f"Your subscription ends in {days_left} {unit}"),
-                    ("Top up with `0trust topup` or at 0trustvpn.com to keep "
-                     "this account. Paid time stacks on whatever is left, so "
-                     "topping up early costs you nothing. Your token stays the "
-                     "same — there is no new account to create and nothing to "
-                     "re-install."),
+                    # Every surface that can show this notice has to be able
+                    # to act on it. The phone apps show notices and have no
+                    # command line, and the site's Begin flow opens a NEW
+                    # account rather than topping this one up — so a
+                    # phone-only customer was told to run a command they
+                    # cannot run, or visit a page that did not exist.
+                    ("Renew at 0trustvpn.com/renew — paste this account's "
+                     "token and pick a term. On a desktop, `0trust topup` or "
+                     "the app's Extend subscription panel do the same thing. "
+                     "Paid time stacks on whatever is left, so renewing early "
+                     "costs you nothing. Your token stays the same — there is "
+                     "no new account to create and nothing to re-install."),
                     now,
                     # Pointless once the account has expired; the expiry
                     # notice takes over from there.
@@ -342,6 +388,67 @@ def main():
     if n_abandoned:
         log.info("removed %d abandoned signups", n_abandoned)
 
+    # ---- 6b. Purge accounts that expired long enough ago ----
+    #
+    # The retention boundary this file says it is. An account is deleted once
+    # it has been expired for longer than the refund window: after that there
+    # is nothing left to enforce, nothing to refund against, and the row is
+    # just a record that somebody once held a subscription.
+    #
+    # Dependents go first, explicitly, even though every one of these FKs
+    # carries ON DELETE CASCADE. Bug class #8 in CLAUDE.md is exactly this:
+    # a database created before a CASCADE was added raises FOREIGN KEY
+    # constraint failed, the exception takes down the REST of the sweep, and
+    # account expiry and device release silently stop running. The node
+    # deletion above does the same thing for the same reason.
+    #
+    # Banned accounts are purged too. The policy makes no exception for them,
+    # and keeping the hash of a token whose holder can mint a fresh one for
+    # free buys nothing — deleting the row stops that token working just as
+    # a ban did.
+    purge_cutoff = now - ACCOUNT_RETAIN_SECS
+    doomed = [r["id"] for r in conn.execute(
+        """SELECT id FROM accounts
+            WHERE expires_at > 0 AND expires_at < ?
+              AND status != 'pending_payment'""",
+        (purge_cutoff,))]
+    if doomed:
+        marks = ",".join("?" * len(doomed))
+        conn.execute(
+            f"""DELETE FROM hop_pairs WHERE device_id IN
+                (SELECT id FROM devices WHERE account_id IN ({marks}))""",
+            doomed)
+        conn.execute(
+            f"""DELETE FROM device_nodes WHERE device_id IN
+                (SELECT id FROM devices WHERE account_id IN ({marks}))""",
+            doomed)
+        conn.execute(f"DELETE FROM devices WHERE account_id IN ({marks})", doomed)
+        conn.execute(f"DELETE FROM notice_reads WHERE account_id IN ({marks})",
+                     doomed)
+        conn.execute(f"DELETE FROM notices WHERE account_id IN ({marks})", doomed)
+        conn.execute(f"DELETE FROM invoices WHERE account_id IN ({marks})", doomed)
+        # trial_grants is the one dependent whose FK is ON DELETE SET NULL
+        # rather than CASCADE, and it was the one this block did not touch.
+        # The reasoning above still applies and the omission was worse here:
+        # on a database created before the clause existed the FK defaults to
+        # NO ACTION, and the DELETE below raises FOREIGN KEY constraint
+        # failed — taking account expiry, device release and node cleanup
+        # down with it, on the schedule, silently.
+        #
+        # Detaching rather than deleting. The nonce has to outlive the
+        # account or a stamp redeemed just before the purge could be redeemed
+        # again; section 7 prunes it on its own clock, by which point the row
+        # is a redemption time and a source word with nothing to attach them
+        # to.
+        conn.execute(
+            f"UPDATE trial_grants SET account_id = NULL "
+            f"WHERE account_id IN ({marks})", doomed)
+        cur = conn.execute(f"DELETE FROM accounts WHERE id IN ({marks})", doomed)
+        # Counts only. ops_events never holds an account id — see the note at
+        # the top of api/ops_alerts.py.
+        log.info("purged %d accounts expired more than %d days",
+                 cur.rowcount, ACCOUNT_RETAIN_SECS // 86400)
+
     # ---- 7. Prune spent trial stamps ----
     # A redeemed nonce exists to stop the same solved proof-of-work minting a
     # second account. It only needs to outlive the challenge itself: redemption
@@ -400,6 +507,29 @@ def main():
     )
     if cur.rowcount:
         log.info("released %d hop_pairs with dangling node refs", cur.rowcount)
+
+    # ---- 11. Bound the three tables that had no retention at all ----
+    # Done before delivery so this run's own events survive it, and last among
+    # the deletes so nothing above depends on rows this removes.
+    cur = conn.execute("DELETE FROM ops_events WHERE created_at < ?",
+                       (now - OPS_EVENT_RETAIN_SECS,))
+    if cur.rowcount:
+        log.info("pruned %d ops events older than %d days",
+                 cur.rowcount, OPS_EVENT_RETAIN_SECS // 86400)
+
+    cur = conn.execute("DELETE FROM admin_audit WHERE at < ?",
+                       (now - ADMIN_AUDIT_RETAIN_SECS,))
+    if cur.rowcount:
+        log.info("pruned %d admin audit rows older than %d days",
+                 cur.rowcount, ADMIN_AUDIT_RETAIN_SECS // 86400)
+
+    # An expired session cannot authenticate anything — current_admin checks
+    # expires_at — so the row is only a token hash sitting on disk. Logging in
+    # sweeps them too; this is the path that does not need anyone to log in.
+    cur = conn.execute("DELETE FROM admin_sessions WHERE expires_at < ?",
+                       (now - ADMIN_SESSION_GRACE_SECS,))
+    if cur.rowcount:
+        log.info("pruned %d expired admin sessions", cur.rowcount)
 
     # Deliver last, once every event this run could produce has been written.
     try:

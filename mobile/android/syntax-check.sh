@@ -27,14 +27,40 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KOTLIN_VERSION="${KOTLIN_VERSION:-2.0.20}"
 COROUTINES_VERSION="${COROUTINES_VERSION:-1.8.1}"
 CACHE="${KOTLIN_CACHE_DIR:-${TMPDIR:-/tmp}/0trust-kotlinc-$KOTLIN_VERSION}"
-CENTRAL="https://repo1.maven.org/maven2"
+# Maven Central first, then Google's read-only mirror of it.
+#
+# A shared egress gets HTTP 429 from Central partway through, and with one
+# source and `set -e` that ended the whole check:
+#
+#   fetching kotlin-reflect-2.0.20.jar
+#   curl: (22) The requested URL returned error: 429
+#
+# A gate that fails on a transient is a gate people stop running, which is
+# how the only check that parses every Kotlin source stops being run at all.
+# Retry, then fall back; the file is a published artifact at a fixed
+# coordinate either way.
+MIRRORS=(
+    "https://repo1.maven.org/maven2"
+    "https://maven-central.storage-download.googleapis.com/maven2"
+)
 
 fetch() {   # fetch <group-path> <artifact> <version>
-    local out="$CACHE/$2-$3.jar"
+    local out="$CACHE/$2-$3.jar" base attempt
     [ -s "$out" ] && return 0
     echo "  fetching $2-$3.jar"
-    curl -fsSL -o "$out.tmp" "$CENTRAL/$1/$2/$3/$2-$3.jar"
-    mv "$out.tmp" "$out"
+    for base in "${MIRRORS[@]}"; do
+        for attempt in 1 2 3; do
+            if curl -fsSL --retry 2 --retry-delay 2 \
+                    -o "$out.tmp" "$base/$1/$2/$3/$2-$3.jar"; then
+                mv "$out.tmp" "$out"
+                return 0
+            fi
+            rm -f "$out.tmp"
+            sleep $(( attempt * 2 ))
+        done
+    done
+    echo "  could not fetch $2-$3.jar from any mirror" >&2
+    return 1
 }
 
 mkdir -p "$CACHE"

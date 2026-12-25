@@ -3,7 +3,65 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>0trust · privacy policy</title>
+<title>Privacy Policy — What We Store, and What We Never Do</title>
+<meta name="description" content="Exactly what 0trustvpn stores, what it never collects, and for how long. Written to match the audit pack line for line, so the two can be checked.">
+<link rel="canonical" href="https://0trustvpn.com/privacy">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="0trustvpn">
+<meta property="og:locale" content="en">
+<meta property="og:title" content="Privacy Policy — What We Store, and What We Never Do">
+<meta property="og:description" content="Exactly what 0trustvpn stores, what it never collects, and for how long. Written to match the audit pack line for line, so the two can be checked.">
+<meta property="og:url" content="https://0trustvpn.com/privacy">
+<meta property="og:image" content="https://0trustvpn.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="0trustvpn — encrypted mesh VPN">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Privacy Policy — What We Store, and What We Never Do">
+<meta name="twitter:description" content="Exactly what 0trustvpn stores, what it never collects, and for how long. Written to match the audit pack line for line, so the two can be checked.">
+<meta name="twitter:image" content="https://0trustvpn.com/og.png">
+
+<!-- SEO:JSONLD -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebPage",
+      "@id": "https://0trustvpn.com/privacy#webpage",
+      "url": "https://0trustvpn.com/privacy",
+      "name": "Privacy Policy — What We Store, and What We Never Do",
+      "description": "Exactly what 0trustvpn stores, what it never collects, and for how long. Written to match the audit pack line for line, so the two can be checked.",
+      "isPartOf": {
+        "@id": "https://0trustvpn.com/#website"
+      },
+      "publisher": {
+        "@id": "https://0trustvpn.com/#organization"
+      },
+      "inLanguage": "en",
+      "breadcrumb": {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "Home",
+            "item": "https://0trustvpn.com/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "Privacy Policy — What We Store, and What We Never Do"
+          }
+        ]
+      }
+    }
+  ]
+}
+</script>
+<!-- /SEO:JSONLD -->
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/favicon.svg">
@@ -25,6 +83,8 @@ p strong{color:var(--ink)}
 ul{margin:12px 0 16px 24px}
 li{color:var(--ink-dim);margin:8px 0}
 code{font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--amber);background:rgba(212,165,116,.08);padding:1px 6px;border-radius:2px}
+pre{background:var(--bg-elev);border:1px solid var(--line);border-radius:2px;padding:14px 18px;font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--ink);overflow-x:auto;margin:12px 0;line-height:1.55}
+pre .comment{color:var(--ink-faint)}
 a{color:var(--amber);text-decoration:none}
 a:hover{text-decoration:underline}
 .box{background:var(--bg-elev);border:1px solid var(--line);border-radius:3px;padding:20px 24px;margin:16px 0}
@@ -66,7 +126,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
     <a href="/download">Download</a>
     <a href="/status">Status</a>
     <a href="/help">Help</a>
-    <a href="/surf">Surf</a>
+    <a href="/proxy">Free proxy</a>
   </div>
   <a class="sitenav-cta" href="/trial">Free trial</a>
 </nav>
@@ -83,7 +143,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
   and vague.
 </p>
 
-<h2>1. Who we are</h2>
+<h2 id="who-we-are">1. Who we are</h2>
 <p>
   0trust ("we", "us") operates a privacy-focused mesh VPN service at
   <code>0trustvpn.com</code>. We run three server nodes, in Switzerland,
@@ -93,21 +153,21 @@ a:focus-visible, button:focus-visible, input:focus-visible {
   <a href="/.well-known/security.txt">/.well-known/security.txt</a>).
 </p>
 
-<h2>2. What we collect</h2>
+<h2 id="what-we-collect">2. What we collect</h2>
 <div class="box collect">
   <p><strong>The complete list of what we store:</strong></p>
   <ul>
     <li>A <strong>SHA-256 hash</strong> of your account token (never the token itself)</li>
     <li>Your devices' <strong>WireGuard public keys</strong> and assigned mesh IPs (required to route packets to you)</li>
     <li>Your chosen <strong>region(s)</strong> and routing mode</li>
-    <li>Your subscription <strong>expiry date</strong> and the <strong>invoice ID + USD amount</strong> for ~30 days (refund window)</li>
+    <li>Your subscription <strong>expiry date</strong>, and the <strong>invoice ID and USD amount</strong> of what you paid &mdash; kept while the subscription runs and for 30 days after it ends (the refund window), then deleted along with the account</li>
     <li><strong>2 days</strong> of web-server access logs, with IP addresses truncated to the /24 (IPv4) or /48 (IPv6) before they are written</li>
     <li>Up to <strong>7 days</strong> of application error logs on the control plane (tokens are hashed before logging; device keys never appear)</li>
   </ul>
   <p>That is the entire list. If a category of data is not named above, we do not store it.</p>
 </div>
 
-<h2>3. What we never collect</h2>
+<h2 id="what-we-never-collect">3. What we never collect</h2>
 <div class="box nocollect">
   <ul>
     <li>Your <strong>real IP address</strong> (we never write it un-truncated)</li>
@@ -120,7 +180,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
   </ul>
 </div>
 
-<h2>4. Data at each stage of using the service</h2>
+<h2 id="data-at-each-stage-of-using-the-service">4. Data at each stage of using the service</h2>
 <table>
 <thead><tr><th>Stage</th><th>We learn</th><th>We do not learn</th></tr></thead>
 <tbody>
@@ -131,7 +191,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 </tbody>
 </table>
 
-<h2>4a. If you pay by card</h2>
+<h2 id="if-you-pay-by-card">4a. If you pay by card</h2>
 
 <p><strong>Paying by card is not anonymous, and we will not pretend
 otherwise.</strong> Everything else on this page describes a service that
@@ -168,7 +228,7 @@ came from. Cards exist as an option because some people would rather have a
 VPN bought with a card than no VPN at all &mdash; that is a legitimate
 choice, and it should be made knowingly.</p>
 
-<h2>4b. The /surf visitor proxy</h2>
+<h2 id="the-surf-visitor-proxy">4b. The /surf visitor proxy</h2>
 
 <p><a href="/surf">/surf</a> is a free page reader on this website. It is not
 the VPN, and it does not carry the VPN&rsquo;s guarantees. Treat it as a
@@ -200,7 +260,7 @@ TLS to us.</p>
 <p>The proxy covers one browser tab. Everything else on your device continues
 to use your normal connection.</p>
 
-<h2>4c. Free trials</h2>
+<h2 id="free-trials">4c. Free trials</h2>
 
 <p>A trial account is created without payment, email, or any identifier. To
 stop bulk automated signups, your browser solves a proof-of-work puzzle; we
@@ -212,7 +272,7 @@ about you or your device.</p>
 token, an expiry date, and the public keys of devices you register. Paying
 later converts the same account; it does not create a linked record.</p>
 
-<h2>4d. DNS while you are connected</h2>
+<h2 id="dns-while-you-are-connected">4d. DNS while you are connected</h2>
 
 <p>Your device is told to use <code>10.64.0.1</code> for DNS &mdash; an address
 that exists only inside the tunnel, on the exit node carrying your traffic.
@@ -248,7 +308,7 @@ upstream, or at a resolver they run themselves. If you would rather not rely
 on any of that, set your own DNS in the client&rsquo;s WireGuard config; the
 tunnel carries it either way.</p>
 
-<h2>4e. IPv6</h2>
+<h2 id="ipv6">4e. IPv6</h2>
 
 <p>Your tunnel always claims all of IPv6 as well as all of IPv4. That is what
 stops v6 traffic taking a route around us on a dual-stack network, which is
@@ -267,17 +327,97 @@ inside the tunnel. IPv6-only sites will not load on that connection. We would
 rather break those than let the traffic out around us; <code>0trust
 status</code> shows which of the two you have.</p>
 
-<h2>5. We use no third-party trackers</h2>
+<h2 id="we-use-no-third-party-trackers">5. We use no third-party trackers</h2>
 <p>
   Our website serves no advertising, no analytics, and no third-party
-  scripts. Our pages contact no external origin at all: the typefaces used
-  to come from Google Fonts and are now served from this site, so loading
-  any page here tells nobody but us. We do not use cookies for tracking. The single piece of
+  scripts. Your browser contacts no external origin at all: the typefaces used
+  to come from Google Fonts and are now served from this site, so no other
+  company is told which of our pages you opened. Our
+  content delivery network is the one exception, and &sect;5a says exactly
+  what it sees. We do not use cookies for tracking. The single piece of
   client-side state is your account token, which never leaves your device
   except as a hash sent to authenticate API requests.
 </p>
+<p>
+  We do count how the business is doing, and it is worth being exact about
+  what that is: our operations dashboard counts rows we already hold —
+  how many accounts exist, how many started as a trial, how many of those
+  later paid, how many invoices were created and how many settled. Those
+  are the records we keep in order to give you what you paid for, and
+  counting them adds nothing to them. What we cannot tell you, because we
+  do not have it, is how many people visited this page, which one they
+  arrived from, or what they clicked. There is no script and no identifier
+  anywhere on this site that could answer that, and we would rather not be
+  able to answer it than install one.
+</p>
 
-<h2>6. Legal requests &amp; the warrant canary</h2>
+<!-- CDN:BEGIN behind -->
+<h2 id="content-delivery-network">5a. Our content delivery network</h2>
+<p>
+  This website is served through <strong>Cloudflare</strong>, and being
+  precise about that matters more here than the convenience is worth
+  glossing over. Cloudflare is a content delivery network: your browser
+  connects to a Cloudflare server near you rather than to ours, and
+  Cloudflare opens a second connection to our origin. That means
+  <strong>the encryption between you and this page ends at Cloudflare, not
+  at us</strong>. They can see every request they carry, in clear, and they
+  see your real IP address because they are the ones you connected to.
+</p>
+<p>
+  What that covers, honestly: which pages you read on this site, when, and
+  from what address. Cloudflare is a United States company, and a US company
+  can be compelled by US process. We chose it anyway because the alternative
+  &mdash; a single origin server absorbing traffic and denial-of-service
+  attempts directly &mdash; is a worse outage risk for a service people rely
+  on to get online, and because what it carries is a public marketing site.
+  You are entitled to disagree with that trade, which is why it is written
+  here in as many words rather than left in a subprocessor list.
+</p>
+<p>
+  <strong>What it does not cover, and this is the part that matters.</strong>
+  Your VPN traffic never touches Cloudflare. The tunnel runs from your device
+  to a mesh node in Zurich, Reykjavik or Bucharest over WireGuard, and
+  Cloudflare is not in that path at any point &mdash; it fronts the website,
+  not the network. Reading this page and using the VPN are two different
+  connections to two different places.
+</p>
+<p>
+  Whether Cloudflare also sees your <em>account token</em> depends on one
+  deployment choice, so here is how to tell rather than taking our word for
+  it. If <code>api.0trustvpn.com</code> resolves to an address that is not
+  Cloudflare's, the control plane is reached directly and your token never
+  crosses them. If the API is served from this same proxied hostname, then
+  Cloudflare does carry your token on every authenticated request, because
+  it carries the whole request. Run <code>dig api.0trustvpn.com</code> and
+  compare against <a href="https://www.cloudflare.com/ips/">Cloudflare's
+  published ranges</a>; our audit pack documents the same check, and
+  <code>scripts/audit-verify.sh</code> reports which of the two this
+  deployment is doing.
+</p>
+<p>
+  We keep no logs at the origin beyond the two-day anonymised access log
+  described above. Cloudflare keeps its own logs under its own policy, on
+  its own schedule, and we cannot make a promise on their behalf &mdash; so
+  we do not.
+</p>
+<!-- CDN:END -->
+<!-- CDN:BEGIN direct -->
+<h2 id="direct-delivery">5a. No content delivery network</h2>
+<p>
+  This website is served directly from our own server. There is no content
+  delivery network or other proxy in front of it, so the encrypted connection
+  your browser opens ends at us and no third party carries these pages or the
+  requests you make to them.
+</p>
+<p>
+  If that ever changes, this section changes with it, and says what the
+  provider can see. It is not a promise we make in the abstract:
+  <code>scripts/audit-verify.sh</code> checks that this section matches how
+  the server is actually deployed, in both directions.
+</p>
+<!-- CDN:END -->
+
+<h2 id="legal-requests-and-the-warrant-canary">6. Legal requests &amp; the warrant canary</h2>
 <p>
   Our structural defense against legal compulsion is that we don't hold the
   data most requests seek — there is nothing to hand over. Where a valid
@@ -292,7 +432,7 @@ status</code> shows which of the two you have.</p>
   precisely why it is structured as a canary rather than a promise.
 </p>
 
-<h2>7. Server seizure</h2>
+<h2 id="server-seizure">7. Server seizure</h2>
 <p>
   Our mesh nodes are RAM-only ephemeral instances: their disk is a
   RAM-backed filesystem, swap is disabled, and WireGuard keys regenerate on
@@ -301,26 +441,35 @@ status</code> shows which of the two you have.</p>
   plane stores account tokens only as SHA-256 hashes.
 </p>
 
-<h2>8. Data retention &amp; deletion</h2>
+<h2 id="data-retention-and-deletion">8. Data retention &amp; deletion</h2>
 <p>
   Web access logs: 2 days, then deleted automatically. Application error
   logs: 7 days. Account records: until your subscription expires, plus the
-  refund window, after which expired records are purged by an automated
-  sweeper. You can hasten deletion by simply not renewing — there is no
-  account to "close" because there is no identity attached to it. Because we
-  cannot identify which token is yours, we cannot perform a per-user data
-  export or deletion on request; the privacy architecture that protects you
-  also means we have nothing user-specific to export.
+  30-day refund window, after which an automated sweeper deletes the account
+  row and everything attached to it — devices, invoices, notices. You can
+  hasten deletion by simply not renewing; there is no account to "close",
+  because there is no identity attached to it to close.
+</p>
+<p>
+  <strong>If you hold your token, we can act on a request; if you do not, we
+  cannot.</strong> This paragraph used to say flatly that we could not
+  perform a per-user export or deletion on request, and that was not right.
+  The token IS the identifier: presented with it we can find exactly one
+  account and delete it, and we will, the day you ask. What we cannot do is
+  act for someone who has lost their token, because there is no name, address
+  or email on the account to match them to — and a recovery flow that worked
+  would be a way for anyone else to take the account. Section 12 sets out the
+  rights this gives you and how to use them.
 </p>
 
-<h2>9. Children</h2>
+<h2 id="children">9. Children</h2>
 <p>
   The service is not directed at anyone under 18. We collect no information
   that would let us identify a user's age, and we do not knowingly provide
   service to minors.
 </p>
 
-<h2>10. Changes to this policy</h2>
+<h2 id="changes-to-this-policy">10. Changes to this policy</h2>
 <p>
   Material changes will be announced in the warrant canary and reflected in
   the version number above. Because we have no way to email you (we don't
@@ -328,7 +477,7 @@ status</code> shows which of the two you have.</p>
   channel. Continued use after a change constitutes acceptance.
 </p>
 
-<h2>11. Independent verification</h2>
+<h2 id="independent-verification">11. Independent verification</h2>
 <p>
   Don't take our word for any of this. The
   <a href="/audit">audit pack</a> documents every claim with the verification
@@ -338,8 +487,88 @@ status</code> shows which of the two you have.</p>
   matches what the server does.
 </p>
 
+<h2 id="your-rights">12. Your rights, and how to use them</h2>
+<p>
+  Swiss law (FADP art. 25) and, if you are in the EU or UK, the GDPR
+  (art. 15&ndash;21) give you rights over personal data about you: to see it,
+  correct it, have it deleted, and take it with you. This section says how
+  each one works here, including where anonymity cuts against you.
+</p>
+<p>
+  <strong>Access is self-service, and it is complete.</strong> Everything the
+  control plane holds that relates to your account is readable by you, right
+  now, with your token &mdash; there is no request to file and nobody to wait
+  for:
+</p>
+<pre>$ 0trust status          <span class="comment"># plan, expiry, device cap</span>
+$ 0trust devices         <span class="comment"># every device key on the account</span>
+$ 0trust notices         <span class="comment"># anything we have sent you</span></pre>
+<p>
+  That is the whole of it. Section 2 lists the fields and section 8 says how
+  long each survives. There is no profile behind the token, no second table
+  keyed to you, and nothing we could add to that output if you asked us to
+  export it by email &mdash; which is why we would send you back to these
+  commands rather than answer with a file.
+</p>
+<p>
+  <strong>Deletion is self-service too.</strong>
+  <code>0trust remove &lt;pubkey&gt;</code> deletes a device immediately.
+  Stopping paying deletes the account: it expires, and the sweeper erases the
+  row and everything hanging off it 30 days later (section 8). If you want it
+  gone sooner, email us from anywhere with your account token and we will
+  delete it that day. The token is the proof &mdash; we have nothing else to
+  check you against.
+</p>
+<p>
+  <strong>Where anonymity costs you something.</strong> We cannot identify
+  you, so we cannot honour a request from someone who has lost their token.
+  There is no name, address or email on the account to match you to, and a
+  password-reset flow that worked would be a way for anyone else to take your
+  account. If you lose the token, the data stays until it expires on its own.
+  We would rather tell you that plainly than pretend to a recovery process we
+  deliberately did not build.
+</p>
+<p>
+  <strong>Correction and portability</strong> have little to work on here.
+  The only fields you can change are the ones you set &mdash; a device's
+  label &mdash; and there is nothing to port to another provider but an
+  expiry date. We mention them because the law does, not to pad the list.
+</p>
+<p>
+  <strong>Complaints.</strong> If you think we have handled your data wrongly,
+  tell us first at
+  <a href="mailto:0trustvpn@proton.me">0trustvpn@proton.me</a>. You can also
+  complain to the Swiss Federal Data Protection and Information Commissioner
+  (FDPIC), or to the supervisory authority where you live if you are in the
+  EU, EEA or UK. You do not need our permission and you do not have to come
+  to us first.
+</p>
+
+<h2 id="if-we-are-breached">13. If we are breached</h2>
+<p>
+  A privacy service that will not say what happens when it fails is not
+  worth much. If we discover that customer data has been exposed:
+</p>
+<ul>
+  <li>we notify the FDPIC as soon as we can, and any EU supervisory
+      authority that applies, within the deadlines the law sets;</li>
+  <li>we publish what happened on this site and in the warrant canary
+      &mdash; those are the only channels we have, because we do not have
+      your email address;</li>
+  <li>we say what was exposed, when, and what we did, without waiting until
+      the investigation is tidy.</li>
+</ul>
+<p>
+  What is at stake is smaller than at most services, and deliberately so.
+  There is no email list to leak, no payment identity, no browsing history
+  and no connection log &mdash; sections 3 and 7 set out what an attacker
+  who took the whole control plane would actually get, and section 7 covers
+  a seized node separately. That is the point of collecting so little: it
+  bounds the worst day.
+</p>
+
 <div class="footer">
-  <span>Privacy policy v1.0 · 2026-05</span>
+  <span>Privacy policy v1.1 · 2026-09</span>
   <span><a href="/">Home</a> · <a href="/terms">Terms</a> · <a href="/audit">Audit</a> · <a href="/help">Help</a></span>
 </div>
 </div>

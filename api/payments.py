@@ -51,6 +51,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 import urllib.error
 import urllib.parse
@@ -103,6 +104,12 @@ def provider_name() -> str:
 SETTLED = "settled"
 PENDING = "pending"
 EXPIRED = "expired"
+# A settled invoice the operator has sent the money back for. terms.html §4
+# promises a 30-day refund window, and until this existed there was nothing to
+# record one: the operator sent the coins from their own wallet and the system
+# knew nothing about it, so the account kept every day the payment had bought.
+# Pay, use it for twenty-nine days, ask for the money back, keep the service.
+REFUNDED = "refunded"
 INVALID = "invalid"
 
 
@@ -131,16 +138,48 @@ class PaymentError(Exception):
     """Provider returned a non-2xx, or was unreachable."""
 
 
+# Nothing this module asks for is big. The largest legitimate answer is an
+# Esplora address history — 25 transactions, tens of kilobytes — and the
+# smallest is a Kraken ticker. 8 MB is two orders of magnitude of headroom.
+#
+# It is bounded at all because the other end is a third party by design: the
+# whole point of the watch provider is that we run no chain of our own, so
+# every settlement check is a request to a public explorer whose response
+# size we do not control. Worse, an attacker has a cheap lever on it —
+# invoice addresses are published to whoever is paying, and dust-spamming one
+# inflates that address's history without limit. An unbounded r.read() on the
+# once-a-minute poller turns that into memory exhaustion on the control
+# plane. Truncation raises, the poller logs "chain check failed" and tries
+# again next minute, and the invoice stays pending rather than being
+# wrongly settled.
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+def _read_capped(r, what: str) -> bytes:
+    """Read a response body, refusing anything over the cap."""
+    payload = r.read(MAX_RESPONSE_BYTES + 1)
+    if len(payload) > MAX_RESPONSE_BYTES:
+        raise PaymentError(
+            f"{what} returned more than {MAX_RESPONSE_BYTES} bytes; refusing to buffer it")
+    return payload
+
+
 def _http(method: str, url: str, headers: dict, body: dict | None = None,
           timeout: float = 15.0) -> Any:
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            payload = r.read()
+            # The HOST, not the URL. An explorer URL carries the customer's
+            # payment address in its path, and this string ends up in a
+            # PaymentError that poll_invoices logs — journald keeps that for
+            # seven days, outliving the invoice row the sweeper garbage
+            # collects. Which explorer misbehaved is the whole diagnostic;
+            # whose address it was asking about is not.
+            payload = _read_capped(r, urllib.parse.urlsplit(url).netloc or "the provider")
             return json.loads(payload) if payload else None
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", errors="replace")[:500]
+        detail = e.read(4096).decode("utf-8", errors="replace")[:500]
         raise PaymentError(f"{e.code} {e.reason}: {detail}") from e
     except urllib.error.URLError as e:
         raise PaymentError(f"payment provider unreachable: {e.reason}") from e
@@ -519,10 +558,10 @@ class StripeProvider:
                      "Stripe-Version": "2024-06-20"})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return json.loads(r.read() or b"{}")
+                return json.loads(_read_capped(r, "Stripe") or b"{}")
         except urllib.error.HTTPError as e:
             raise PaymentError(
-                f"{e.code}: {e.read().decode('utf-8', 'replace')[:400]}") from e
+                f"{e.code}: {e.read(4096).decode('utf-8', 'replace')[:400]}") from e
         except urllib.error.URLError as e:
             raise PaymentError(f"Stripe unreachable: {e.reason}") from e
 
@@ -901,7 +940,21 @@ class WatchOnlyProvider:
             address, ref = self.address_for(index, coin), index
 
         return {
-            "id": f"{coin.lower()}-{ref}-{int(time.time())}",
+            # The invoice id is a CAPABILITY: /api/v1/payment/{id}/methods and
+            # /status are deliberately unauthenticated, because the checkout
+            # page polls them before the customer has any credential. So the
+            # id has to be unguessable, and this one was not — it was the coin,
+            # the derivation index (0, 1, 2, … sequential) and the unix second.
+            # An attacker who opened one invoice of their own learned the
+            # current index and the clock, and every other customer's id was a
+            # handful of guesses away: their receive address, the amount owed,
+            # and how much had arrived. On a product whose pitch is that
+            # payments cannot be linked to each other, that is the link.
+            #
+            # The readable prefix stays for support and log-grepping; the
+            # entropy is what makes it a capability. Nothing parses this id —
+            # derivation_index is its own column — so the shape is free.
+            "id": f"{coin.lower()}-{ref}-{secrets.token_urlsafe(18)}",
             # No hosted checkout to send anyone to: the customer pays from
             # their own wallet. The UI renders the address and a QR.
             "checkout_url": "",
@@ -951,9 +1004,20 @@ class WatchOnlyProvider:
             raise PaymentError(
                 f"{api} did not report a chain tip — cannot tell how deep a "
                 f"payment is, so it will not be credited")
-        # Mempool transactions plus the most recent confirmed ones. These are
-        # single-use invoice addresses, so the payment we are looking for is
-        # always in the first page.
+        # Mempool transactions plus the most recent 25 confirmed ones.
+        # Normally the payment is the only thing this address has ever seen.
+        # It is not guaranteed to be: the address is published to whoever is
+        # paying, and BIP84 derivation is sequential, so somebody who has
+        # bought once can predict the next addresses and dust-spam them. Past
+        # 25 confirmed transactions the real payment falls off this page and
+        # is counted as nothing — the customer has paid and the invoice never
+        # settles, with no error anywhere. The total below is what makes that
+        # visible; without it the failure is silent, which is the part that
+        # cannot be supported.
+        summary = _http("GET", f"{api}/address/{address}", {}, None,
+                        self.timeout) or {}
+        funded_total = int((summary.get("chain_stats") or {}).get(
+            "funded_txo_sum") or 0)
         txs = _http("GET", f"{api}/address/{address}/txs", {}, None,
                     self.timeout) or []
         deep = shallow = 0
@@ -973,7 +1037,23 @@ class WatchOnlyProvider:
                 deep += paid
             else:
                 shallow += paid
+        if deep + shallow < funded_total:
+            # Some of what this address received is not on the page, so its
+            # depth is unknown. Refuse rather than report the smaller figure:
+            # the poller treats a raise as "ask again next minute", and the
+            # log line names an address a human can look at. Counting the
+            # rest as deep would be the opposite error — crediting money we
+            # cannot see the depth of — and this is the direction that costs
+            # a support ticket instead of a reorg.
+            raise PaymentError(
+                f"{api} paged out part of {address}'s history "
+                f"({deep + shallow} of {funded_total} accounted for) — cannot "
+                f"tell how deep the rest is, so it will not be credited")
         return deep, shallow
+
+    # How many unspent outputs Blockchair returns for one address. At the cap
+    # the list is truncated and nothing in the response says so.
+    BLOCKCHAIR_UTXO_PAGE = 100
 
     def _blockchair_received(self, api: str, address: str,
                              min_conf: int = 1) -> tuple[int, int]:
@@ -996,6 +1076,23 @@ class WatchOnlyProvider:
             raise PaymentError(
                 f"{api} did not report block heights for {address} — cannot "
                 f"confirm {min_conf} blocks of depth, so it will not be credited")
+        if len(utxo) >= self.BLOCKCHAIR_UTXO_PAGE:
+            # Blockchair caps the UTXO list it returns. Past that cap this
+            # reader fails in the DANGEROUS direction, not the safe one: the
+            # `received - unspent` term below exists to count already-swept
+            # outputs as confirmed, and a truncated list inflates exactly that
+            # difference — so outputs whose depth was never seen get credited
+            # as deep. That is the reorg risk the confirmations setting exists
+            # to remove, arriving through the back door.
+            #
+            # A single-use invoice address does not accumulate a hundred
+            # outputs on its own. One that has is being dusted, and the honest
+            # answer is that we cannot account for it.
+            raise PaymentError(
+                f"{api} returned {len(utxo)} unspent outputs for {address}, "
+                f"its page limit — the rest of the address's outputs are not "
+                f"visible, so their depth cannot be confirmed and it will not "
+                f"be credited")
         deep = unspent = 0
         for u in utxo:
             value = int(u.get("value") or 0)
@@ -1007,7 +1104,8 @@ class WatchOnlyProvider:
         # and the operator could only have swept it from a confirmed output.
         # Without this an address swept while its invoice was still open would
         # read as never paid — the utxo set is what Blockchair reports heights
-        # for, and a swept output has left it.
+        # for, and a swept output has left it. Safe only because the page-limit
+        # check above rules out the other reason the two figures can differ.
         deep += max(0, received - unspent)
         return deep, max(unconfirmed, received - deep)
 
