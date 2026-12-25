@@ -1,10 +1,10 @@
 0trust client release manifest
 
 Version:      0.1.0
-Source rev:   3e986a48bb4863752d3ac0f28c1f774ffc3d5ebd
+Source rev:   a6cdaa4b9c7249d3d0ad94dd988b87083dd33823
 Go version:   go1.27.5
-Build host:   Linux 6.18.44-fc-v2771 x86_64
-Built at:     2026-12-17T02:47:36Z
+Build host:   Linux 7.0.0-1018-aws x86_64
+Built at:     2026-12-25T20:02:28Z
 Signed by:    NOT SIGNED — run scripts/sign-release.sh 0.1.0 on the machine that holds the release key
 
 Build flags:  -trimpath -buildvcs=false -ldflags "-s -w -X main.version=0.1.0"
@@ -14,19 +14,9 @@ Reproducibility
 With the same source rev, the same Go version, and the same build flags,
 two independent builds produce byte-identical binaries. To verify:
 
-  git checkout 3e986a48bb4863752d3ac0f28c1f774ffc3d5ebd
+  git checkout a6cdaa4b9c7249d3d0ad94dd988b87083dd33823
   cd client && VERSION=0.1.0 make all
   sha256sum dist/0trust-* | diff - <(grep 0trust- ../releases/0.1.0/SHA256SUMS)
 
 If the diff is empty, the release reproduces. If not, file an issue
 with both your SHA256SUMS and the source tree state.
-
-Added after the first build
----------------------------
-The 32-bit ARM binary and .deb, the .rpms and the Arch package were packaged
-from rev 3c4d29f, whose client source is the same as the rev above. To
-reproduce them:
-
-  git checkout 3c4d29f
-  make -C client all linux
-  ./installer/linux/deb/build.sh && ./installer/linux/nfpm/build.sh
