@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""
+Connect, change region and disconnect with a real client on a real desktop.
+
+    sudo python3 tests/desktop/connect.py path/to/0trust
+
+The emulation suite drives the client against stub `wg` and `wg-quick`
+commands, so what the platform's own WireGuard does with our config is exactly
+what it cannot see. This opens real tunnels: the real control plane, the real
+client binary, WireGuard as the platform ships it, and two throwaway userspace
+nodes (wgpeer/) on this machine. Each node answers inside the tunnel with its
+own name, so "changed region" means the traffic moved, not that a command
+exited 0.
+
+It takes over the machine's default route while it runs. Meant for CI runners.
+"""
+import os, subprocess, sys, time, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "emulation"))
+import harness as H                                                 # noqa: E402
+
+WINDOWS = os.name == "nt"
+CLIENT = os.path.abspath(sys.argv[1])
+WG = r"C:\Program Files\WireGuard\wg.exe" if WINDOWS else "wg"
+NODES = {"zur": 51901, "rey": 51902}
+failed = []
+
+
+def check(name, ok, detail=""):
+    print(f"{'  ok  ' if ok else ' FAIL '} {name}" + ("" if ok else f"\n        {detail}"),
+          flush=True)
+    if not ok:
+        failed.append(name)
+
+
+def client(*args, stdin=""):
+    """Run the client, show what a customer would see, return (code, output)."""
+    try:
+        p = subprocess.run([CLIENT, *args], env=ENV, text=True, encoding="utf-8",
+                           errors="replace", stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, input=stdin, timeout=120)
+        code, out = p.returncode, p.stdout
+    except subprocess.TimeoutExpired as e:
+        code, out = -1, f"timed out\n{e.stdout or ''}"
+    print(f"$ 0trust {' '.join(args)}   -> {code}")
+    print("    | " + out.strip().replace("\n", "\n    | "), flush=True)
+    return code, out
+
+
+def who_answers():
+    """The node on the far end of the tunnel, or '' when there is no tunnel."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        return opener.open("http://10.64.0.1/", timeout=4).read().decode()
+    except OSError:
+        return ""
+
+
+def interfaces():
+    p = subprocess.run([WG, "show", "interfaces"], text=True, capture_output=True)
+    return p.stdout.split()
+
+
+tmp = H.tempdir("0trust-desktop-")
+db = os.path.join(tmp, "db.sqlite")
+ENV = {**os.environ, "HOME": tmp, "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
+       "APPDATA": tmp, "ZTV_API_BASE": H.API}
+
+peer_bin = os.path.join(tmp, "wgpeer.exe" if WINDOWS else "wgpeer")
+subprocess.run(["go", "build", "-o", peer_bin, "."], cwd=os.path.join(HERE, "wgpeer"),
+               check=True, env={**os.environ, "CGO_ENABLED": "0"})
+
+peers = []
+try:
+    H.boot(db)
+    H.seed_nodes(db, [(r, r, "both", "127.0.0.1") for r in NODES])
+    import sqlite3
+    for region, port in NODES.items():
+        p = subprocess.Popen([peer_bin, "-node", region, "-api", H.API,
+                              "-psk", H.NODE_PSK, "-port", str(port)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        peers.append(p)
+        pub = p.stdout.readline().strip()
+        c = sqlite3.connect(db)
+        c.execute("UPDATE mesh_nodes SET pubkey=?, endpoint=? WHERE id=?",
+                  (pub, f"127.0.0.1:{port}", region))
+        c.commit(); c.close()
+    token, _ = H.paid_account()
+
+    client("version")
+    check("signs in", client("login", stdin=token + "\n")[0] == 0)
+    check("nothing answers before connecting", who_answers() == "")
+
+    code, out = client("connect", "zur")
+    check("connects to the first region", code == 0, f"exit {code}")
+    check("and traffic reaches that node", who_answers() == "zur", repr(who_answers()))
+    code, out = client("status")
+    tunnel = next((l for l in out.splitlines() if l.strip().startswith("tunnel")), "")
+    check("status says the tunnel is up", code == 0 and "up" in tunnel, tunnel)
+
+    code, out = client("connect", "rey")
+    check("connects to a second region while connected", code == 0, f"exit {code}")
+    got = who_answers()
+    check("and traffic moved to the second node", got == "rey", f"answered by {got!r}")
+
+    code, out = client("disconnect")
+    check("disconnects", code == 0, f"exit {code}")
+    time.sleep(2)
+    check("and no tunnel is left", interfaces() == [], str(interfaces()))
+    check("and the node no longer answers", who_answers() == "")
+    code, out = client("status")
+    tunnel = next((l for l in out.splitlines() if l.strip().startswith("tunnel")), "")
+    check("status says the tunnel is down", code == 0 and "down" in tunnel, tunnel)
+finally:
+    if failed:
+        H.dump_logs()
+    # Whatever happened, give the machine its network back.
+    if interfaces():
+        print("cleaning up a tunnel the client left behind")
+        if WINDOWS:
+            subprocess.run([r"C:\Program Files\WireGuard\wireguard.exe",
+                            "/uninstalltunnelservice", "0trust0"])
+        else:
+            for conf in ("/etc/wireguard/0trust0.conf", "/usr/local/etc/wireguard/0trust0.conf"):
+                if os.path.exists(conf):
+                    subprocess.run(["wg-quick", "down", conf])
+    for p in peers:
+        p.kill()
+    H.shutdown()
+
+print(f"\n{len(failed)} failed" if failed else "\nall passed")
+sys.exit(1 if failed else 0)

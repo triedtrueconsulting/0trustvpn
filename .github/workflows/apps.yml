@@ -16,6 +16,7 @@ on:
       - 'installer/**'
       - 'mobile/**'
       - 'scripts/release.sh'
+      - 'tests/desktop/**'
       - 'web/download.html'
       - '.github/workflows/apps.yml'
 
@@ -273,25 +274,83 @@ jobs:
           if-no-files-found: error
 
   # --------------------------------------------- run the result for real ----
-  macos:
-    name: macOS run (${{ matrix.arch }})
+  # Opens real tunnels, to two nodes in turn. Everything else in this workflow
+  # stops at "it starts", and the client was wrong on every desktop in ways
+  # that never showed there. tests/desktop/connect.py says what it proves.
+  desktop:
+    name: Connect (${{ matrix.os }}-${{ matrix.arch }})
     needs: release
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: arm64, runner: macos-15 }
-          - { arch: amd64, runner: macos-15-intel }
+          - { os: darwin,  arch: arm64, runner: macos-15 }
+          - { os: darwin,  arch: amd64, runner: macos-15-intel }
+          - { os: windows, arch: amd64, runner: windows-2025 }
+          - { os: windows, arch: arm64, runner: windows-11-arm }
+          - { os: linux,   arch: amd64, runner: ubuntu-24.04 }
+          - { os: linux,   arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REV }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache: false
       - uses: actions/download-artifact@v4
-        with: { name: release }
-      - run: |
-          b=$(ls "$PWD"/*/0trust-*-darwin-${{ matrix.arch }}); chmod +x "$b"
+        with: { name: release, path: release }
+
+      - name: Start it and open its window
+        run: |
+          b=$(ls "$PWD"/release/*/0trust-*-${{ matrix.os }}-${{ matrix.arch }}*); chmod +x "$b"
+          echo "CLIENT=$b" >> "$GITHUB_ENV"
           "$b" version
           "$b" gui & sleep 5
           curl -fsS -o /dev/null http://127.0.0.1:51827/ && echo "GUI answers"
+          kill %1
+
+      - name: Install WireGuard (macOS)
+        if: matrix.os == 'darwin'
+        run: brew install wireguard-tools
+      - name: Install WireGuard (Linux)
+        if: matrix.os == 'linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy wireguard-tools
+      - name: Install WireGuard (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $base = 'https://download.wireguard.com/windows-client/'
+          $msi = [regex]::Matches((Invoke-WebRequest $base).Content, 'wireguard-${{ matrix.arch }}-[0-9.]+\.msi').Value |
+              Sort-Object -Unique { [version]($_ -replace '.*-([0-9.]+)\.msi', '$1') } | Select-Object -Last 1
+          if (-not $msi) { throw "no WireGuard installer listed at $base" }
+          Invoke-WebRequest "$base$msi" -OutFile "$env:RUNNER_TEMP\$msi"
+          $sig = Get-AuthenticodeSignature "$env:RUNNER_TEMP\$msi"
+          if ($sig.Status -ne 'Valid') { throw "$msi is not validly signed" }
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList "/i `"$env:RUNNER_TEMP\$msi`" /qn DO_NOT_LAUNCH=1"
+          if ($p.ExitCode -ne 0) { throw "msiexec exited $($p.ExitCode)" }
+
+      # Without [standard]: its accelerators have no Windows-on-ARM wheels, and
+      # the control plane here is a fixture.
+      - name: Install what the control plane needs
+        run: |
+          sed 's/\[standard\]//' api/requirements.txt > "$RUNNER_TEMP/req.txt"
+          python -m pip install -q -r "$RUNNER_TEMP/req.txt"
+
+      - name: Connect, change region, disconnect
+        timeout-minutes: 8
+        env: { PYTHONUTF8: '1' }
+        run: |
+          sudo=(); [ "${{ matrix.os }}" = windows ] || sudo=(sudo env "PATH=$PATH" PYTHONUTF8=1)
+          "${sudo[@]}" "$(command -v python)" tests/desktop/connect.py "$CLIENT"
 
   linux:
     name: Linux install (${{ matrix.image }}, ${{ matrix.runner }})
