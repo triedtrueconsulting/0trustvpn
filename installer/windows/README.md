@@ -15,6 +15,14 @@ installer/windows/
 └── README.md           (this file)
 ```
 
+## Build without a Windows PC
+
+`.github/workflows/windows-msi.yml` runs `build.ps1` on a GitHub-hosted Windows
+runner, installs and uninstalls the result, and leaves the MSI as the
+`windows-msi` artifact on the run. It is unsigned and the workflow holds no
+keys: add the MSI to the release, then run `scripts/sign-release.sh` on the
+machine that has the release key.
+
 ## Prerequisites (build host)
 
 Windows 10/11 or Windows Server. **The MSI can only be built on Windows**
@@ -26,8 +34,8 @@ Install:
 # .NET 6 or later (for WiX)
 winget install Microsoft.DotNet.SDK.8
 
-# WiX Toolset v4
-dotnet tool install --global wix
+# WiX Toolset v5. Pinned: v6+ carries a maintenance fee and build.ps1 refuses it
+dotnet tool install --global wix --version 5.0.2
 
 # Windows SDK (for signtool.exe; only needed if you're signing)
 winget install Microsoft.WindowsSDK.10

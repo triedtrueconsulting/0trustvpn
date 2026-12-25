@@ -1,0 +1,131 @@
+# Builds the Windows MSI that web/download.html links, on a GitHub-hosted
+# Windows runner, because WiX only runs on Windows.
+#
+# UNSIGNED, on purpose, and it must stay that way here: this workflow reads no
+# secrets and holds no key. The PGP signature over SHA256SUMS is made on the
+# operator's own machine by scripts/sign-release.sh. It publishes nothing
+# either - the output is a workflow artifact for a human to pick up.
+name: windows-msi
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'installer/windows/**'
+      - '.github/workflows/windows-msi.yml'
+
+concurrency:
+  group: windows-msi-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  msi:
+    name: msi
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      # Git for Windows rewrites LF to CRLF on checkout. The client embeds its
+      # GUI's html/css/js, so that alone yields a different 0trust.exe.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache-dependency-path: client/go.sum
+
+      # v5, not newer: v6+ carries the Open Source Maintenance Fee. See
+      # installer/windows/build.ps1, which refuses to run against it.
+      - name: Install WiX
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "could not install WiX" }
+
+      # The download page is the one source for the version and file name.
+      - name: Read the file name the download page links
+        run: |
+          $page = Get-Content web/download.html -Raw
+          if ($page -notmatch '/releases/([0-9.]+)/(0trust-[\w.-]+-x64\.msi)') {
+              throw "web/download.html links no x64 MSI"
+          }
+          "VERSION=$($Matches[1])" >> $env:GITHUB_ENV
+          "MSI=$($Matches[2])"     >> $env:GITHUB_ENV
+
+      - name: Build
+        run: ./installer/windows/build.ps1 -Version $env:VERSION -Arch x64 -UnsignedOnPurpose
+
+      - name: Check the name matches the download page
+        run: |
+          if (-not (Test-Path "installer/windows/$env:MSI")) {
+              Get-ChildItem installer/windows/*.msi
+              throw "the download page wants $env:MSI and the build did not produce it"
+          }
+
+      # The MSI must carry the same client as the raw .exe offered beside it.
+      # A version with no published release yet has nothing to compare with.
+      - name: Check the client inside is the released one
+        run: |
+          $url = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/claude/app-builds/releases/$env:VERSION/SHA256SUMS"
+          $r = Invoke-WebRequest $url -SkipHttpErrorCheck
+          if ($r.StatusCode -eq 404) {
+              Write-Host "::warning::no published $env:VERSION release to compare with"
+              exit 0
+          }
+          if ($r.StatusCode -ne 200) { throw "could not read SHA256SUMS: HTTP $($r.StatusCode)" }
+          $name = "0trust-$env:VERSION-windows-amd64.exe"
+          $line = ([string]$r.Content -split "`n") | Where-Object { $_.Trim().EndsWith("  $name") }
+          if (-not $line) { throw "SHA256SUMS has no line for $name" }
+          $want = ($line -split '\s+')[0]
+          $got = (Get-FileHash client/dist/0trust-windows-amd64.exe).Hash.ToLower()
+          if ($got -ne $want) { throw "client differs from the released one: $got, released $want" }
+          Write-Host "client matches the released $name ($got)"
+
+      # Building is not evidence that it installs.
+      - name: Install it, run it, uninstall it
+        run: |
+          $msi = (Resolve-Path "installer/windows/$env:MSI").Path
+          $exe = "$env:ProgramFiles\0trust\0trust.exe"
+          function Invoke-Msi($verb) {
+              $p = Start-Process msiexec -Wait -PassThru -ArgumentList `
+                  "$verb `"$msi`" /qn /norestart /l*v `"$env:RUNNER_TEMP\msi$($verb.Trim('/')).log`""
+              if ($p.ExitCode -ne 0) { throw "msiexec $verb exited $($p.ExitCode)" }
+          }
+          Invoke-Msi '/i'
+          $want = (Get-FileHash client/dist/0trust-windows-amd64.exe).Hash
+          if ((Get-FileHash $exe).Hash -ne $want) { throw "installed client is not the one built" }
+          & $exe version
+          if ($LASTEXITCODE -ne 0) { throw "installed client does not run" }
+          Invoke-Msi '/x'
+          foreach ($p in $exe, "$env:ProgramData\0trust") {
+              if (Test-Path $p) { throw "$p survived the uninstall" }
+          }
+
+      - name: Upload installer logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msi-logs
+          path: ${{ runner.temp }}/msi*.log
+          if-no-files-found: ignore
+
+      - name: Record the hash
+        run: |
+          $h = (Get-FileHash "installer/windows/$env:MSI").Hash.ToLower()
+          "$h  $env:MSI" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi
+          path: installer/windows/${{ env.MSI }}
+          if-no-files-found: error
