@@ -17,6 +17,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -44,11 +45,37 @@ func hexKey(b64 string) string {
 	return hex.EncodeToString(raw)
 }
 
+// forwardDNS answers queries that arrive in the tunnel, as a real node does.
+func forwardDNS(pc net.PacketConn, upstream string) {
+	for {
+		buf := make([]byte, 4096)
+		n, from, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		go func() {
+			c, err := net.Dial("udp", upstream)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := c.Write(buf[:n]); err != nil {
+				return
+			}
+			if n, err := c.Read(buf); err == nil {
+				_, _ = pc.WriteTo(buf[:n], from)
+			}
+		}()
+	}
+}
+
 func main() {
 	node := flag.String("node", "", "node id")
 	api := flag.String("api", "", "control plane base URL")
 	psk := flag.String("psk", "", "node credential")
 	port := flag.Int("port", 0, "UDP port to listen on")
+	dns := flag.String("dns", "", "resolver to pass the tunnel's DNS queries to")
 	flag.Parse()
 
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -77,6 +104,14 @@ func main() {
 		log.Fatal(http.Serve(ln, http.HandlerFunc(
 			func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, *node) })))
 	}()
+
+	if *dns != "" {
+		pc, err := tnet.ListenUDPAddrPort(netip.MustParseAddrPort("10.64.0.1:53"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		go forwardDNS(pc, net.JoinHostPort(*dns, "53"))
+	}
 
 	// Go away with the test, however the test ends: it holds our stdin.
 	go func() {

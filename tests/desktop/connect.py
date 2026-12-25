@@ -14,7 +14,7 @@ exited 0.
 
 It takes over the machine's default route while it runs. Meant for CI runners.
 """
-import os, subprocess, sys, threading, time, urllib.request
+import os, socket, subprocess, sys, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "emulation"))
@@ -122,15 +122,19 @@ if sys.platform == "darwin":
     # wg-quick routes the node's address through the real gateway, so the tunnel
     # cannot capture its own packets. Our nodes are on 127.0.0.1, where that
     # cuts off the nodes and the control plane, and a customer's never is. Hide
-    # those two calls from it. Undoing them instead made wg-quick, which watches
-    # for route changes, redo them for as long as the tunnel was up.
-    shim = os.path.join(tmp, "bin")
-    os.mkdir(shim)
-    with open(os.path.join(shim, "route"), "w") as f:
-        f.write('#!/bin/sh\ncase " $* " in *" monitor "*|*" get "*) ;; '
-                '*" 127.0.0.1 "*) exit 0 ;; esac\nexec /sbin/route "$@"\n')
-    os.chmod(f.name, 0o755)
-    ENV["PATH"] = shim + os.pathsep + ENV["PATH"]
+    # those calls from it. Undoing them instead made wg-quick, which watches for
+    # route changes, redo them. wg-quick puts the system's own directories first
+    # in PATH, so only a function gets ahead of the real command.
+    ENV["BASH_FUNC_route%%"] = (
+        '() { case " $* " in *" get "*) ;; *" 127.0.0.1 "*) return 0 ;; esac; '
+        'command route "$@"; }')
+
+# With the tunnel up this machine resolves through the node, as a customer does,
+# and a CI runner that cannot look up its own service is lost.
+resolver = ""
+if sys.platform == "darwin":
+    with open("/etc/resolv.conf") as f:
+        resolver = next((l.split()[1] for l in f if l.startswith("nameserver ")), "")
 
 peer_bin = os.path.join(tmp, "wgpeer.exe" if WINDOWS else "wgpeer")
 subprocess.run(["go", "build", "-o", peer_bin, "."], cwd=os.path.join(HERE, "wgpeer"),
@@ -147,7 +151,7 @@ try:
     import sqlite3
     for region, port in NODES.items():
         p = subprocess.Popen([peer_bin, "-node", region, "-api", H.API,
-                              "-psk", H.NODE_PSK, "-port", str(port)],
+                              "-psk", H.NODE_PSK, "-port", str(port), "-dns", resolver],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         peers.append(p)
         pub = p.stdout.readline().strip()
@@ -166,6 +170,12 @@ try:
     check("and traffic reaches that node", who_answers() == "zur", repr(who_answers()))
     code, out = client("status")
     tunnel = next((l for l in out.splitlines() if l.strip().startswith("tunnel")), "")
+    if resolver:
+        try:
+            found = socket.getaddrinfo("github.com", 443)
+        except OSError as e:
+            found, tunnel = [], f"{tunnel}; {e}"
+        check("names resolve through the tunnel", bool(found), tunnel)
     check("status says the tunnel is up", code == 0 and "up" in tunnel, tunnel)
 
     code, out = client("connect", "rey")
