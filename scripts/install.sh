@@ -1965,6 +1965,7 @@ render_common_locations() {
     # Renewing an existing account. Rate-limited with signup rather than the
     # general api zone: it opens an invoice, so it costs the same to abuse.
     location = /renew   { try_files /renew.html =404; }
+    location = /invite  { try_files /invite.html =404; }
     # Landing pages. /proxy is the indexable page ABOUT the reader; /surf is
     # the reader itself and stays noindex, because it renders other people's
     # pages under our origin.

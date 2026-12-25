@@ -36,6 +36,7 @@ PAGES = [
     ("/multi-hop-vpn",    "multi-hop-vpn.html",   "0.8", "monthly"),
     ("/linux-vpn",        "linux-vpn.html",       "0.8", "monthly"),
     ("/renew",            "renew.html",           "0.6", "monthly"),
+    ("/invite",           "invite.html",          "0.5", "monthly"),
     ("/download",         "download.html",        "0.9", "weekly"),
     ("/help",             "help.html",            "0.8", "weekly"),
     ("/audit",            "audit.html",           "0.8", "monthly"),

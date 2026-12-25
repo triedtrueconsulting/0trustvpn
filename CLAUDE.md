@@ -909,6 +909,17 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   somebody. A new landing page needs a route in install.sh and nginx/, a row in
   gen-sitemap.py and gen-seo.py, and a link from the home page footer.
 
+- **Invite codes give a free month to both sides, and forget who invited
+  whom** (operator decision, 2026-12-25). `api/referrals.py` is all of it. The
+  friend's month lands with their first payment and `record_refund` takes it
+  back; the inviter's lands 35 days later, from `sweep.py`, which then deletes
+  the link. All THREE settle paths (webhook, `poll_invoices.credit`,
+  `manual_settle`) must call `referrals.on_settled`. Never add a list of who
+  used a code. The code sits after the `#` in a link so it reaches no log.
+  Self-invites cannot be told apart from real ones; `ZTV_REFERRALS_ENABLED`
+  turns the scheme off. privacy.html, terms.html, audit.html, AUDIT.md and
+  `db-no-stale-invite-links` state the retention and move together.
+
 - **The CDN disclosure is rendered per deployment, not shipped as-is.**
   privacy.html §5a and llms.txt each carry two fenced versions
   (`<!-- CDN:BEGIN behind -->` / `<!-- CDN:BEGIN direct -->`), and

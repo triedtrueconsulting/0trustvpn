@@ -137,6 +137,8 @@ file for the governing law — resolves to a real jurisdiction.
 | Account token (hash) | YES | `accounts.token_hash` | Subscription + 30d, then deleted | Sole credential |
 | Subscription expiry | YES | `accounts.expires_at` | Subscription + 30d, then deleted | Required to enforce duration |
 | Account status | YES | `accounts.status` | Subscription + 30d, then deleted | active / expired / banned |
+| Whose invite code was used | Only if one is entered | `invite_links` | Until the reward is settled: 35 days after the first payment, 60 days after signup if never paid | Both accounts get a free month. The only place two accounts are connected. Verified by `db-no-stale-invite-links` |
+| Own invite code, months earned | Only if asked for | `invite_codes` | With the account | A count, never which accounts earned it |
 | Invoice id and USD amount | YES | `invoices` | Deleted with the account | Refunds, and the only revenue record |
 
 "Subscription + 30d" is `ZTV_ACCOUNT_RETAIN_DAYS`, set to the refund window
@@ -880,6 +882,7 @@ document. If one fails, the claim above it is the one that needs answering.
 | `db-no-abandoned-signups` | No unpaid signups retained past 7 days |
 | `db-no-stale-trial-nonces` | No trial nonces retained past 24h |
 | `db-no-stale-expired-accounts` | Expired accounts purged after the refund window |
+| `db-no-stale-invite-links` | Invite links deleted once the reward is settled |
 
 **§4. WEB-TIER**
 

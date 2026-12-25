@@ -62,6 +62,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 
 import ops_alerts
+import referrals
 
 log = logging.getLogger("0trust.api")
 
@@ -479,6 +480,7 @@ def init_db():
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     with db() as conn:
         conn.executescript(SCHEMA)
+        conn.executescript(referrals.SCHEMA)
         for table, column, decl in MIGRATIONS:
             have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in have:
@@ -700,6 +702,8 @@ class AccountCreateRequest(BaseModel):
     # with no wallet behind it sends the customer to an address that does not
     # exist, and they would have no way to know.
     currency: str = Field("", description="BTC | ZEC | XMR (provider-dependent)")
+    # Somebody's invite code. Only means anything before the first payment.
+    invite: str = Field("", max_length=32)
 
     @field_validator("currency")
     @classmethod
@@ -990,7 +994,9 @@ def public_config() -> dict:
         t_enabled = trial_enabled(conn)
         t_days = trial_days(conn)
         t_devices = trial_max_devices(conn)
+        invites = referrals.enabled(conn)
     return {
+        "invites": {"enabled": invites, "days": referrals.REWARD_DAYS},
         "trial": {
             "enabled": t_enabled,
             "days": t_days,
@@ -1105,6 +1111,45 @@ def _validate_regions(conn, entry: str, exit_: Optional[str]) -> None:
 # ACCOUNT
 # ----------------------------------------------------------------------------
 
+def _attach_invite(conn, account_id: int, code: str, now: int) -> None:
+    """A bad code is refused out loud: silently dropping it would let someone
+    pay expecting a month that was never coming."""
+    try:
+        referrals.attach(conn, account_id, code, now)
+    except referrals.InviteError as e:
+        raise HTTPException(400, str(e))
+
+
+class InviteResponse(BaseModel):
+    code: str
+    days: int            # what each side gets
+    hold_days: int       # how long after the payment the inviter's lands
+    pending: int         # paid invitations still inside the refund window
+    months_earned: int
+
+
+@app.post("/api/v1/account/invite", response_model=InviteResponse)
+def invite_code(account: dict = Depends(require_account)):
+    """
+    This account's invite code, made on first request. POST because it writes.
+
+    Counts only. Which accounts used the code is not returned, and once each
+    reward is settled it is not known either.
+    """
+    with db(write=True) as conn:
+        if not referrals.enabled(conn):
+            raise HTTPException(404, "Invite codes are not in use right now")
+        if not referrals.has_paid(conn, account["id"]):
+            raise HTTPException(
+                403, "You can invite people once you have paid for a month")
+        row = referrals.code_for(conn, account["id"])
+        return InviteResponse(
+            code=referrals.display(row["code"]), days=referrals.REWARD_DAYS,
+            hold_days=referrals.HOLD_DAYS,
+            pending=referrals.pending(conn, account["id"]),
+            months_earned=row["months_earned"])
+
+
 @app.post("/api/v1/account", response_model=AccountCreateResponse)
 def create_account(req: AccountCreateRequest):
     """
@@ -1122,6 +1167,8 @@ def create_account(req: AccountCreateRequest):
             (token_hash, now),
         )
         account_id = cur.lastrowid
+        if req.invite:
+            _attach_invite(conn, account_id, req.invite, now)
 
     # BTCPay is a network call — deliberately outside the transaction, since
     # holding SQLite's write lock across a 10s HTTP timeout would stall every
@@ -1191,6 +1238,7 @@ class TrialRedeemRequest(BaseModel):
     signature: str = Field(..., pattern=r"^[0-9a-f]{64}$")
     solution: str = Field(..., max_length=64)
     source: str = Field("web", max_length=16)
+    invite: str = Field("", max_length=32)
 
 
 class TrialResponse(BaseModel):
@@ -1289,6 +1337,9 @@ def redeem_trial(req: TrialRedeemRequest):
         )
         conn.execute("UPDATE trial_grants SET account_id = ? WHERE nonce = ?",
                      (cur.lastrowid, req.nonce))
+        if req.invite:
+            # Inside the transaction: a refused code must not burn the stamp.
+            _attach_invite(conn, cur.lastrowid, req.invite, now)
 
     return TrialResponse(token=token, plan="trial", expires_at=expires,
                          days=days, max_devices=max_devices)
@@ -1391,6 +1442,9 @@ def mark_notice_read(notice_id: int, account: dict = Depends(require_account)):
 def topup(req: AccountCreateRequest, account: dict = Depends(require_account)):
     """Open another invoice for an existing account. Extends on payment."""
     amount = PRICING[req.months]
+    if req.invite:
+        with db(write=True) as conn:
+            _attach_invite(conn, account["id"], req.invite, int(time.time()))
     invoice = create_invoice(account["id"], req.months, amount,
                              coin=req.currency)
     now = int(time.time())
@@ -1639,6 +1693,7 @@ def _apply_webhook(body: bytes, headers) -> dict:
                    WHERE id = ?""",
                 (new_expiry, acc["id"]),
             )
+            referrals.on_settled(conn, acc["id"], invoice_id, now)
         elif event_type in (EXPIRED, INVALID):
             # Never walk a settled invoice backwards — providers can emit an
             # expiry for an invoice that settled late.

@@ -39,6 +39,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ops_alerts
+import referrals
 
 DB_PATH = os.environ.get("ZTV_DB_PATH", "/var/lib/0trust/0trust.db")
 RETAIN_FAILED_INVOICES_SECS = 30 * 86400
@@ -129,6 +130,20 @@ def main():
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=30000")
+
+    # ---- 0. Give inviters the months that are due ----
+    # First, so somebody whose own time ends in this very run is extended
+    # rather than expired and then revived.
+    conn.executescript(referrals.SCHEMA)     # a database from before invites
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        n_rewards = referrals.settle_due(conn, now)
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    if n_rewards:
+        log.info("gave %d invite rewards", n_rewards)
 
     # ---- 1a. Warn before expiry, while the account is still usable ----
     # Deliberately ahead of the flip below: an account that expires during

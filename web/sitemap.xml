@@ -36,6 +36,11 @@
     <priority>0.6</priority>
   </url>
   <url>
+    <loc>https://0trustvpn.com/invite</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+  </url>
+  <url>
     <loc>https://0trustvpn.com/download</loc>
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>

@@ -151,6 +151,10 @@ SETTING_SPECS: dict[str, dict] = {
                            "default": "20",
                            "label": "Proof-of-work difficulty (bits)"},
 
+    "ZTV_REFERRALS_ENABLED": {"type": "bool", "secret": False, "group": "trial",
+                              "default": "1",
+                              "label": "Invite codes (a free month for both sides)"},
+
     # --- operations ---
     # Where node-down and disk alerts get pushed. Any endpoint that accepts a
     # JSON POST: a Slack incoming webhook, ntfy, Discord, or your own. There

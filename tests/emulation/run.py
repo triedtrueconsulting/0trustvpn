@@ -57,6 +57,7 @@ MODULES = [
     ("ios",          "the iOS app's wire contract, entitlements and tunnel path"),
     ("release",      "cut a signed release and verify it (skips without gpg)"),
     ("backup",       "back the control plane up, restore it, serve from it"),
+    ("referrals",    "invite codes pay both sides once, and the link is forgotten"),
     ("indexnow",     "tell search engines about changed pages, and only those"),
     ("canary",       "sign a warrant canary and age it until the check fires"),
     ("audit",        "the audit pack, its verifier, and the launch gate"),

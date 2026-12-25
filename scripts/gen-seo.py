@@ -259,6 +259,7 @@ def graphs():
                      ("status.html", "/status"),
                      ("trial.html", "/trial"),
                      ("renew.html", "/renew"),
+                     ("invite.html", "/invite"),
                      ("proxy.html", "/proxy"),
                      ("crypto-vpn.html", "/crypto-vpn"),
                      ("multi-hop-vpn.html", "/multi-hop-vpn"),

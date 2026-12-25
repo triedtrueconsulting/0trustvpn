@@ -31,7 +31,7 @@ H.boot(DB, workers=2)
 
 class Site(http.server.SimpleHTTPRequestHandler):
     """web/ plus the nginx path rewrites, so /trial and /privacy resolve."""
-    ROUTES = {"/trial": "/trial.html", "/renew": "/renew.html",
+    ROUTES = {"/trial": "/trial.html", "/renew": "/renew.html", "/invite": "/invite.html",
               "/proxy": "/proxy.html", "/crypto-vpn": "/crypto-vpn.html",
               "/multi-hop-vpn": "/multi-hop-vpn.html", "/linux-vpn": "/linux-vpn.html",
               "/status": "/status.html",

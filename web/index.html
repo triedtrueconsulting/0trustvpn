@@ -268,6 +268,8 @@
   .modal-close:hover { background: var(--raised); color: var(--ink); }
   .modal h3 { font: 400 32px/36px var(--serif); margin: 0 0 8px; }
   .modal p { color: var(--ink-dim); margin: 0; }
+  .modal .invite-field { margin-top: 24px; }
+  .modal .invite-field p { margin-top: 8px; font-size: 14px; line-height: 22px; }
   .modal .btn-primary { width: 100%; min-height: 48px; margin-top: 24px; }
   .stage { display: none; }
   .stage.active { display: block; animation: rise .25s var(--ease); }
@@ -668,6 +670,7 @@
       <a href="/status">Status</a>
       <a href="/download">Download</a>
       <a href="/renew">Renew an account</a>
+      <a href="/invite">Invite a friend</a>
     </div>
     <div class="footer-col">
       <h3>Guides</h3>
@@ -719,6 +722,14 @@
           <span class="dur">3 months</span><span class="price">$13</span><span class="save">save $2</span></button>
         <button type="button" class="duration-card" data-months="12" data-price="48" aria-pressed="false" onclick="selectDuration(this)">
           <span class="dur">12 months</span><span class="price">$48</span><span class="save">save $12</span></button>
+      </div>
+      <div class="invite-field hide" data-invite="field">
+        <label for="inviteCode">Invite code (optional)</label>
+        <input id="inviteCode" type="text" data-invite="input" maxlength="16"
+               autocomplete="off" spellcheck="false" autocapitalize="characters">
+        <p class="hide" data-invite="note">You get a free month on top when your
+        payment arrives, and so does the person who invited you.</p>
+        <p class="err hide" id="inviteErr" role="alert"></p>
       </div>
       <button class="btn-primary" onclick="goToStage(2)">Generate account</button>
     </div>
@@ -826,12 +837,15 @@
     // Nothing to save and nothing to pay for until there is a token.
     next.disabled = document.getElementById('copyBtn').disabled = true;
     currentToken = ''; currentInvoice = null;
+    let refused = '';
     try {
       const res = await fetch(`${API_BASE}/api/v1/account`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ months: selectedMonths }),
+        body: JSON.stringify({ months: selectedMonths,
+          invite: document.getElementById('inviteCode').value.trim() }),
       });
+      if (res.status === 400) refused = (await res.json()).detail;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       currentToken = data.token;
@@ -841,6 +855,15 @@
     } catch (e) {
       console.error('Account creation failed:', e);
       document.getElementById('uuidValue').textContent = '—';
+      if (refused) {
+        // The one failure the customer can fix, so go back to where they can.
+        goToStage(1);
+        const e1 = document.getElementById('inviteErr');
+        e1.textContent = `${refused}. Correct it, or clear the field to go on without one.`;
+        e1.classList.remove('hide');
+        document.getElementById('inviteCode').focus();
+        return;
+      }
       err.textContent = 'Could not generate an account. Nothing was charged. '
         + 'Close this and try again in a moment.';
       err.classList.remove('hide');
@@ -973,7 +996,7 @@
     if (e.key === 'Escape') return closeSignup();
     if (e.key !== 'Tab') return;
     // Keep the keyboard inside the dialog while it covers the page.
-    const stops = [...overlay.querySelectorAll('button')].filter(b => b.offsetParent && !b.disabled);
+    const stops = [...overlay.querySelectorAll('button, input')].filter(b => b.offsetParent && !b.disabled);
     const first = stops[0], last = stops[stops.length - 1], at = document.activeElement;
     if (!overlay.contains(at) || (e.shiftKey && (at === first || at.classList.contains('modal')))) {
       e.preventDefault(); (e.shiftKey ? last : first).focus();
@@ -988,6 +1011,7 @@
 <script src="/vendor/qrcode.min.js"
         integrity="sha256-xUHvBjJ4hahBW8qN9gceFBibSFUzbe9PNttUvehITzY="
         referrerpolicy="no-referrer"></script>
+<script src="/invite.js"></script>
 
 </body>
 </html>
