@@ -300,7 +300,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        image: ['debian:12', 'ubuntu:24.04', 'fedora:latest', 'opensuse/tumbleweed', 'archlinux:latest']
+        image: ['debian:12', 'debian:13', 'ubuntu:22.04', 'ubuntu:24.04', 'fedora:latest', 'opensuse/tumbleweed', 'archlinux:latest']
         exclude:
           # No official ARM image, and no ARM package on the page.
           - { runner: ubuntu-24.04-arm, image: 'archlinux:latest' }
@@ -319,12 +319,13 @@ jobs:
           case "$IMAGE" in
             debian*|ubuntu*) apt-get update -qq; apt-get install -y ./0trust_*_$g.deb ;;
             fedora*)         dnf install -y ./0trust-*.$d.rpm ;;
-            opensuse*)       zypper -n install --allow-unsigned-rpm ./0trust-*.$d.rpm ;;
+            opensuse*)       zypper -n install --recommends --allow-unsigned-rpm ./0trust-*.$d.rpm ;;
             archlinux*)      pacman -Sy --noconfirm; pacman -U --noconfirm ./0trust-*.pkg.tar.zst ;;
           esac
           0trust version
           command -v wg-quick
-          command -v resolvconf || echo "NO RESOLVCONF"
+          # Without it wg-quick refuses our config and no tunnel comes up.
+          command -v resolvconf
           0trust gui >/tmp/gui.log 2>&1 & sleep 4
           bash -c 'exec 3<>/dev/tcp/127.0.0.1/51827; printf "GET / HTTP/1.0\r\nHost: 127.0.0.1:51827\r\n\r\n" >&3; head -n1 <&3' | grep 200
           S

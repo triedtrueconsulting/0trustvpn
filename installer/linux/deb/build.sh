@@ -26,10 +26,16 @@ command -v dpkg-deb >/dev/null || die "dpkg-deb not found (apt-get install dpkg-
 
 mkdir -p "$OUT_DIR"
 
+# The config we write carries a DNS line, which wg-quick hands to
+# resolvconf(8); without that command it aborts and takes the tunnel down
+# again. Debian and Raspberry Pi OS install none. Ubuntu has it in
+# systemd-resolved, and before 24.04 in systemd itself - named here so nobody
+# there gets a second resolver installed over a working one.
+RESOLVER="openresolv | resolvconf | systemd-resolved | systemd (<< 250)"
+
 build_arch() {
     local deb_arch="$1"    # amd64 / arm64 / armhf
     local go_arch="$2"     # amd64 / arm64 / armv6
-    local extra_deps="${3:-}"
     local src_bin="$BIN_DIR/0trust-linux-$go_arch"
     [[ -f "$src_bin" ]] || die "$src_bin missing — build the Go client first"
 
@@ -56,7 +62,7 @@ Architecture: $deb_arch
 Maintainer: 0trust <0trustvpn@proton.me>
 Section: net
 Priority: optional
-Depends: wireguard-tools, libc6$extra_deps
+Depends: wireguard-tools, libc6, $RESOLVER
 Recommends: wireguard
 Homepage: https://0trustvpn.com/
 Description: Privacy-first mesh VPN client
@@ -92,11 +98,7 @@ EOF
 
 build_arch amd64 amd64
 build_arch arm64 arm64
-# 32-bit Raspberry Pi OS. The config we write carries a DNS line, and wg-quick
-# hands that to resolvconf(8) — when the command is missing it aborts and takes
-# the tunnel down again. Raspberry Pi OS does not install one, so this package
-# has to ask for it.
-build_arch armhf armv6 ", openresolv | resolvconf | systemd-resolved"
+build_arch armhf armv6     # 32-bit Raspberry Pi OS, every model
 
 cat <<EOF
 
