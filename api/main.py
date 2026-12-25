@@ -45,6 +45,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -61,6 +62,8 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 
 import ops_alerts
+
+log = logging.getLogger("0trust.api")
 
 # ============================================================================
 # CONFIG
@@ -576,6 +579,30 @@ def _next_address_index(chain: str = "btc") -> int:
     return idx
 
 
+def _fresh_address_index(coin: str) -> int:
+    """
+    The next index whose address has never received anything.
+
+    The counter is in the database, so restoring a backup winds it back, and
+    the addresses handed out since are handed out again. Some of those have
+    been paid: the next customer's invoice would settle on somebody else's
+    money. If the explorer does not answer, take the index as it is, since an
+    explorer outage must not stop sales.
+    """
+    watch = provider()
+    for _ in range(50):
+        index = _next_address_index(coin.lower())
+        try:
+            if not any(watch.address_received(
+                    watch.address_for(index, coin), coin, min_conf=1)):
+                break
+        except PaymentError as e:
+            log.warning("could not check whether a %s address is unused: %s",
+                        coin, e)
+            break
+    return index
+
+
 def create_invoice(account_id: int, months: int, amount_usd: float,
                    coin: str = "") -> dict:
     """
@@ -601,7 +628,7 @@ def create_invoice(account_id: int, months: int, amount_usd: float,
             # One counter per coin: sharing one would skip indices in each
             # wallet and leave gaps an operator restoring from seed has to
             # scan past.
-            kwargs["index"] = _next_address_index(coin.lower())
+            kwargs["index"] = _fresh_address_index(coin)
     try:
         return provider().create_invoice(
             amount_usd=amount_usd,
@@ -613,7 +640,10 @@ def create_invoice(account_id: int, months: int, amount_usd: float,
     except HTTPException:
         raise
     except PaymentError as e:
-        # Don't leak provider internals to clients
+        # Don't leak provider internals to clients, but do tell the operator:
+        # every one of these is a sale that did not happen.
+        log.error("could not create an invoice (%s): %s",
+                  payments.provider_name(), e)
         raise HTTPException(502, "Payment processor unavailable") from e
 
 
@@ -1280,8 +1310,13 @@ def account_status(account: dict = Depends(require_account)):
                  AND n.id NOT IN (SELECT notice_id FROM notice_reads
                                   WHERE account_id = ?)""",
             (account["id"], now, account["id"])).fetchone()[0]
+    # The sweep writes "expired" once an hour; the clock decides it sooner.
+    # Until it ran, a customer already cut off was told "active".
+    status = account["status"]
+    if status == "active" and expires and expires <= now:
+        status = "expired"
     return AccountStatusResponse(
-        status=account["status"],
+        status=status,
         expires_at=expires or None,
         # Round UP, not down. Floor division showed "0 days remaining" beside
         # status "active" for the whole final day of a subscription, and showed
@@ -2420,11 +2455,14 @@ def node_provision(req: NodeProvisionRequest, request: Request):
             # Its old peers pointed at a key that no longer exists. Clearing
             # the assignments makes the next /wg/register place those devices
             # somewhere live instead of onto a node that cannot answer them.
-            conn.execute("DELETE FROM device_nodes WHERE node_id = ?", (node_id,))
-            conn.execute(
-                "DELETE FROM hop_pairs WHERE entry_node = ? OR exit_node = ?",
-                (node_id, node_id),
-            )
+            # Not when the key is the one it had: that is a software refresh,
+            # and clearing would cut off every customer who is connected.
+            if (prior["pubkey"], prior["endpoint"]) != (req.pubkey, endpoint):
+                conn.execute("DELETE FROM device_nodes WHERE node_id = ?", (node_id,))
+                conn.execute(
+                    "DELETE FROM hop_pairs WHERE entry_node = ? OR exit_node = ?",
+                    (node_id, node_id),
+                )
         else:
             node_id = _next_node_id(conn, req.region)
             conn.execute(

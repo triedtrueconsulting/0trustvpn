@@ -125,6 +125,11 @@ ztv_egress_ruleset() {
 table inet ztv_egress
 delete table inet ztv_egress
 table inet ztv_egress {
+  # Mesh addresses opening connections right now. Memory only, forgotten a
+  # minute after the last one.
+  set new4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+  set new6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+
   chain forward {
     type filter hook forward priority 0; policy accept;
 
@@ -150,7 +155,11 @@ table inet ztv_egress {
     ip6 daddr { fc00::/7, fe80::/10 } drop
 
     # Throttle connection storms (scan mitigation) without touching browsing.
-    ct state new limit rate over 80/second drop
+    # Counted per customer. One limit for the whole node let a single scanner
+    # stop everybody else opening anything, and with the default burst of five
+    # packets one ordinary page load was enough to hit it.
+    ct state new update @new4 { ip saddr limit rate over 100/second burst 500 packets } drop
+    ct state new update @new6 { ip6 saddr limit rate over 100/second burst 500 packets } drop
   }
 }
 EOF

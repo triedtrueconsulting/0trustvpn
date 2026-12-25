@@ -259,7 +259,11 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
 - **One address per invoice.** The index comes from the `address_index`
   counter inside `db(write=True)`; two signups sharing an address makes two
   payments of the same amount impossible to attribute. A plain address in
-  `WALLET_BTC` is accepted but reused, and the dashboard says so.
+  a wallet slot is refused. It used to be accepted and reused, and since an
+  invoice settles when its address has received enough, every subscription
+  after the first sale was free. `_fresh_address_index()` also skips an
+  address that already holds money, because restoring a backup winds the
+  counter back.
 - **Free trial: one week, no identity.** A browser grinds a proof-of-work
   stamp, redeems it for an ordinary anonymous token, and the account expires in
   `ZTV_TRIAL_DAYS` days (default 7) with a lower device cap. Paying converts the
@@ -799,7 +803,7 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   requires them identical, and runs six hostile bodies through it.
 
 - **Behind a CDN, `$remote_addr` is the edge and four things read it.** The
-  six `limit_req` zones, `X-Real-IP` (which feeds `admin._login_attempts` and
+  seven `limit_req` zones, `X-Real-IP` (which feeds `admin._login_attempts` and
   the admin audit log), and the `$remote_addr_anon` log map. Without the
   realip config every visitor behind one Cloudflare edge shares a rate-limit
   bucket, eight failed logins from anywhere lock the operator out, and the

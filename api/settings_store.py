@@ -92,8 +92,8 @@ SETTING_SPECS: dict[str, dict] = {
 
     # --- business wallets: where crypto actually lands ---
     # An extended PUBLIC key, so a fresh address is derived per invoice. A
-    # plain address is accepted and reused, which the dashboard warns about:
-    # two customers owing the same amount become impossible to tell apart.
+    # plain address is not offered at checkout: every invoice after the first
+    # sale would settle on the money already there.
     "WALLET_BTC": {"type": "text", "secret": False, "group": "wallets",
                    "label": "BTC xpub / zpub"},
     "WALLET_ZEC": {"type": "text", "secret": False, "group": "wallets",

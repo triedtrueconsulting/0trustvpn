@@ -401,13 +401,20 @@ def reconcile_routes(peers: list[dict]) -> None:
     except FileNotFoundError:
         log.warning("no `ip` binary — cannot manage peer routes")
         return
+    no_v6 = False
     for dst in sorted(want - have):
+        if no_v6 and ":" in dst:
+            continue
         r = subprocess.run(_ip_cmd(dst) + ["route", "replace", dst, "dev",
                                            WG_IFACE, "proto", ROUTE_PROTO],
                            capture_output=True, text=True)
         if r.returncode != 0:
             log.warning("could not add route %s dev %s: %s",
                         dst, WG_IFACE, r.stderr.strip())
+            # On a host without IPv6 every one of these fails. With a
+            # thousand customers, trying them all again on each change held
+            # the next customer's tunnel up for seconds.
+            no_v6 = no_v6 or ":" in dst
     for dst in sorted(have - want):
         subprocess.run(_ip_cmd(dst) + ["route", "del", dst, "dev", WG_IFACE,
                                        "proto", ROUTE_PROTO],

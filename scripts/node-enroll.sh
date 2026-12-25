@@ -64,15 +64,20 @@ CONTROL_URL="${CONTROL_URL%/}"
 umask 077
 mkdir -p "$WG_DIR" "$CONF_DIR" "$STATE_DIR"
 
-# --- 1. a key that has never existed before ---------------------------------
-# Unconditionally regenerated. If /etc/wireguard is somehow NOT tmpfs, this is
-# also what stops yesterday's key living on: it is overwritten every boot.
-wg genkey > "$WG_DIR/$WG_IFACE.key"
+# --- 1. a key that has never existed before this boot -----------------------
+# On tmpfs, a key that is there was made since the last boot, so this run is a
+# software refresh: keep it, or every connected customer is cut off until they
+# reconnect by hand. If /etc/wireguard is somehow NOT tmpfs, it is overwritten
+# every time, which is what stops yesterday's key living on.
+KEEP="${ZTV_KEEP_KEY:-0}"
+grep -qE "[[:space:]]$WG_DIR[[:space:]]+tmpfs" /proc/mounts && KEEP=1
+[[ -s "$WG_DIR/$WG_IFACE.key" ]] || KEEP=0
+[[ "$KEEP" == 1 ]] || wg genkey > "$WG_DIR/$WG_IFACE.key"
 wg pubkey < "$WG_DIR/$WG_IFACE.key" > "$WG_DIR/$WG_IFACE.pub"
 chmod 600 "$WG_DIR/$WG_IFACE.key"
 PUBKEY="$(cat "$WG_DIR/$WG_IFACE.pub")"
 
-# The relay key, minted fresh on the same schedule as the WireGuard key and
+# The relay key, kept or minted fresh on the same schedule as the WireGuard key and
 # for the same reason: this box keeps nothing across a reboot. A client
 # holding the previous one is not stranded by that — the node's WireGuard key
 # changed too, so its tunnel was already dead and the next connect re-fetches
@@ -82,7 +87,9 @@ if [[ "$OBFS_PORT" != "0" ]]; then
     if [[ "$OBFS_PORT" == "$WG_PORT" ]]; then
         die "OBFS_PORT ($OBFS_PORT) is the WireGuard port — pick another"
     fi
-    OBFS_KEY="$(openssl rand -base64 32)" \
+    [[ "$KEEP" != 1 ]] || OBFS_KEY="$(sed -n 's/^ZTV_OBFS_KEY=//p' \
+        "$CONF_DIR/obfs.env" 2>/dev/null || true)"
+    [[ -n "$OBFS_KEY" ]] || OBFS_KEY="$(openssl rand -base64 32)" \
         || die "could not mint an obfuscation key (is openssl installed?)"
 fi
 
@@ -151,7 +158,7 @@ print(d["node_id"], d["node_psk"], "rejoined" if d.get("rejoined") else "joined"
 [[ -n "$NODE_ID" && -n "$NODE_PSK" ]] || die "control plane returned no node id"
 
 if [[ "$REJOINED" == "rejoined" ]]; then
-    log "rejoined the mesh as $NODE_ID (fresh key after reboot)"
+    log "rejoined the mesh as $NODE_ID ($([[ "$KEEP" == 1 ]] && echo "same key" || echo "fresh key after reboot"))"
 else
     log "joined the mesh as $NODE_ID"
 fi

@@ -322,7 +322,7 @@ attacker plus up to 254 people who share their prefix, which on a mobile
 carrier or a university is a lot of customers.
 
 We keep the truncation and skip the jail. The web tier is rate-limited where
-the full address exists but is never written down: six nginx `limit_req_zone`
+the full address exists but is never written down: seven nginx `limit_req_zone`
 zones (tightest on signup at 5r/m and the trial at 3r/m), and the admin
 login's own counter in `api/admin.py`, keyed on source and attempted
 username, held in memory and swept. Neither writes an address anywhere.
@@ -710,7 +710,7 @@ journalctl -u 0trust-api --since "1 hour ago" \
 ## 8. Backups
 
 The control-plane SQLite database **is** backed up — encrypted, off-host,
-on a nightly schedule (`scripts/backup.sh` → `age`-encrypted, pushed
+on an hourly schedule (`scripts/backup.sh` → `age`-encrypted, pushed
 off-site). This is an operational necessity: the database is the only
 record that a given (hashed) token has paid through a given expiry date.
 Without backups, losing the host would forfeit every customer's paid
@@ -746,7 +746,9 @@ Backup security properties:
   cleartext snapshot is shredded immediately after encryption
 - Stored off the control-plane host (the host that has the data shouldn't
   be the only host that has the backup)
-- Rotated: 7 daily, 4 weekly, 12 monthly
+- Rotated: 24 hourly, 7 daily, 4 weekly; off-site copies are deleted after
+  35 days. So a deleted account is gone from every backup within five weeks,
+  which is what privacy.html §8 says
 - Restore procedure documented and practiced quarterly (`docs/DR.md`)
 
 Out of scope of 0trust's claim:

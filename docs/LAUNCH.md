@@ -193,7 +193,7 @@ Then:
       sudo /opt/0trust-src/scripts/audit-verify.sh
       ```
       Most checks should PASS or SKIP. Investigate any FAIL before continuing.
-- [ ] **Enable nightly database backups** (do this before you have any customers, so the habit + cron are in place):
+- [ ] **Enable hourly database backups** (do this before you have any customers, so the habit + cron are in place):
       ```bash
       # Recipients file from Day 1 (your age public key)
       sudo install -Dm600 /dev/stdin /etc/0trust/backup-recipients.txt <<<'age1your_public_key_here'

@@ -15,8 +15,10 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -160,6 +162,16 @@ func main() {
 
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "✗ %s\n", err)
+		// Our own requests go through the tunnel, so a dead one also stops us
+		// asking for another, or finding out that the subscription ended and
+		// paying for it. Taking it down unasked would expose traffic, so that
+		// stays the user's call.
+		var netErr *url.Error
+		if errors.As(err, &netErr) && wg.IsUp() {
+			fmt.Fprintln(os.Stderr, "  The current tunnel may not be getting through: the node is down, or the\n"+
+				"  subscription ended. Run: sudo 0trust disconnect, then try again\n"+
+				"  (your traffic is unprotected in between)")
+		}
 		os.Exit(1)
 	}
 }
@@ -578,15 +590,6 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 		// Including a 409. Registering a known device succeeds, so a conflict
 		// means the account is at its device limit, and there is no config
 		// to carry on with.
-		var apiErr *api.APIError
-		if !asAPIErr(err, &apiErr) && wg.IsUp() {
-			// The request itself goes through the tunnel that is up now, so a
-			// dead node also stops us asking for another one. Taking it down
-			// unasked would expose traffic, so that stays the user's call.
-			return fmt.Errorf("%w\n  The current tunnel may not be getting through. "+
-				"Run: sudo 0trust disconnect\n  and then connect again "+
-				"(your traffic is unprotected in between)", err)
-		}
 		return err
 	}
 	if len(resp.Peers) == 0 {

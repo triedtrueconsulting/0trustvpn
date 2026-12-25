@@ -76,7 +76,7 @@
 #   --cloudflare-lock-origin (production) the above, and firewall 80/443 to
 #                            Cloudflare's ranges so nobody reaches the origin
 #                            directly. Implies --cloudflare.
-#   --backup-key <age1...>   (production) encrypt nightly backups to this age
+#   --backup-key <age1...>   (production) encrypt hourly backups to this age
 #                            PUBLIC key and enable the timer. Without it the
 #                            backup unit stays installed and disabled, as it
 #                            always has — there is no key to encrypt to.
@@ -86,6 +86,9 @@
 #   --dry-run                render everything, touch no system state
 # ============================================================================
 set -euo pipefail
+# A root shell with a loose umask would leave the database directory and the
+# code the services run writable by any local user.
+umask 022
 
 MODE="" DOMAIN="" EMAIL=""
 REFRESH_NODE_FILES=0
@@ -284,7 +287,7 @@ harden_sshd() {
 # appearing in argv. A --provision-token flag still wins over it.
 CONTROL_URL="" PROVISION_TOKEN="${ZTV_PROVISION_TOKEN:-}" REGION="" NODE_ROLE="both" WG_PORT="51820"
 OBFS_PORT="0" WG_PORT_GIVEN=0
-# An age PUBLIC key (age1…) to encrypt nightly backups to. Empty leaves the
+# An age PUBLIC key (age1…) to encrypt hourly backups to. Empty leaves the
 # backup timer installed and disabled, which is what it has always been.
 BACKUP_RECIPIENT=""
 SWAP_SIZE=""
@@ -621,7 +624,7 @@ collect_production() {
 
     if [[ -z "$BACKUP_RECIPIENT" ]]; then
         printf '\n%s  --- backups ---%s\n' "$GRN" "$NC"
-        ask BACKUP_RECIPIENT "age public key to encrypt nightly backups to, or \"skip\"" \
+        ask BACKUP_RECIPIENT "age public key to encrypt hourly backups to, or \"skip\"" \
             "skip" v_age \
 "Without one the backup timer stays installed and switched OFF, which is
      where it has always been left — and the database holds every account's
@@ -717,7 +720,7 @@ confirm_plan() {
         printf '    domain        %s\n' "$DOMAIN"
         printf '    cert email    %s\n' "$EMAIL"
         printf '    backups       %s\n' \
-               "$([[ -n "$BACKUP_RECIPIENT" ]] && echo "nightly, encrypted to ${BACKUP_RECIPIENT:0:12}…" \
+               "$([[ -n "$BACKUP_RECIPIENT" ]] && echo "hourly, encrypted to ${BACKUP_RECIPIENT:0:12}…" \
                                                || echo "OFF — nothing is backed up")"
         printf '    payments      %s\n' \
                "$([[ -n "$WALLET_BTC" ]] && echo "watch (BTC, address per invoice)" \
@@ -945,9 +948,9 @@ VENV="$PREFIX/api/.venv"
 #
 # This re-runs exactly install_node_files() — one definition of the list —
 # then restarts the units and CHECKS the result rather than announcing it.
-# Enrolment generates a fresh WireGuard key, so customers on this node
-# re-handshake: a brief interruption, by design, and the same thing a reboot
-# does.
+# The node keeps the WireGuard key it made at boot, so customers stay
+# connected through this. A reboot is different: the key is new, and customers
+# on this node have to connect again.
 if [[ $REFRESH_NODE_FILES -eq 1 ]]; then
     [[ $DRY_RUN -eq 1 || $EUID -eq 0 ]] || die "--refresh-node-files needs root"
     ETC_NODE="${ZTV_ETC_NODE:-/etc/0trust-node.env}"
@@ -1515,7 +1518,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
         "$PREFIX/proxy/"
 
     # 0trust-backup.service runs $PREFIX/scripts/backup.sh. Installing the
-    # unit without the script it invokes leaves a timer that fails nightly.
+    # unit without the script it invokes leaves a timer that fails every hour.
     mkdir -p "$PREFIX/scripts"
     install -o 0trust -g 0trust -m 0755 \
         "$REPO_DIR/scripts/backup.sh" "$PREFIX/scripts/backup.sh"
@@ -1765,7 +1768,7 @@ if [[ -n "$BACKUP_RECIPIENT" ]]; then
         note "age is not installed, so the backup timer would fail every night —
        apt-get install age, then: systemctl enable --now 0trust-backup.timer"
     elif systemctl is-enabled 0trust-backup.timer >/dev/null 2>&1; then
-        ok "nightly encrypted backups ON, to ${BACKUP_RECIPIENT:0:12}…"
+        ok "hourly encrypted backups ON, to ${BACKUP_RECIPIENT:0:12}…"
     else
         note "the backup timer would not enable — systemctl status 0trust-backup.timer"
     fi
@@ -2377,7 +2380,7 @@ server {
     location / { try_files \$uri \$uri/ /index.html; }
 }
 EOF
-        nginx -t && systemctl reload nginx
+        nginx -t && systemctl reload-or-restart nginx
         certbot certonly --webroot -w /var/www/acme \
             -d "$DOMAIN" -d "www.$DOMAIN" \
             --email "$EMAIL" --agree-tos --no-eff-email --non-interactive \
@@ -2436,7 +2439,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
     # remember to start a timer.
     systemctl enable --now 0trust-poll.timer
     systemctl enable nginx >/dev/null 2>&1 || true
-    systemctl reload nginx || systemctl restart nginx
+    systemctl reload-or-restart nginx
 
     # Prove the control plane actually answers before saying it is up.
     #

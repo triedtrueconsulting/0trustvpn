@@ -407,6 +407,11 @@ status</code> shows which of the two you have.</p>
   because there is no identity attached to it to close.
 </p>
 <p>
+  The account database is backed up every hour, encrypted to a key that is
+  not on the server. Backups are kept for up to five weeks, so a deleted
+  account disappears from the last of them within five weeks of its deletion.
+</p>
+<p>
   <strong>If you hold your token, we can act on a request; if you do not, we
   cannot.</strong> This paragraph used to say flatly that we could not
   perform a per-user export or deletion on request, and that was not right.
@@ -472,7 +477,7 @@ $ 0trust notices         <span class="comment"># anything we have sent you</span
   Stopping paying deletes the account: it expires, and the sweeper erases the
   row and everything hanging off it 30 days later (section 8). If you want it
   gone sooner, email us from anywhere with your account token and we will
-  delete it that day. The token is the proof &mdash; we have nothing else to
+  delete it that day; encrypted backups age out as section 8 describes. The token is the proof &mdash; we have nothing else to
   check you against.
 </p>
 <p>
