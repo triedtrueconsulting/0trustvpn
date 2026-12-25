@@ -4,8 +4,8 @@
 # UNSIGNED, on purpose, and it must stay that way here: this workflow reads no
 # secrets and holds no key. The PGP signature over SHA256SUMS and the APK's
 # signature are both made on the operator's own machine by
-# scripts/sign-release.sh. It publishes nothing either - the output is one
-# workflow artifact, "release", laid out as releases/<version>/ expects.
+# scripts/sign-release.sh. The output is one workflow artifact, "release",
+# laid out as releases/<version>/ expects; only the publish job goes further.
 name: apps
 
 on:
@@ -409,3 +409,51 @@ jobs:
           S
           docker run --rm -e IMAGE='${{ matrix.image }}' -v "$PWD/t.sh:/t.sh" -v "$(ls -d "$PWD"/*/):/r" \
               '${{ matrix.image }}' sh /t.sh
+
+  # ------------------------------------------------------------- publish ----
+  # The one job that can write, approved by the owner for 0.1.0 alone. It runs
+  # only for a commit that asks for it with a "Publish-Release: 0.1.0" line,
+  # after everything above has passed, and touches only claude/app-builds.
+  # Still unsigned: sign-release.sh does that, on the owner's machine.
+  publish:
+    name: Publish 0.1.0 to claude/app-builds
+    needs: [release, ios, desktop, linux]
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REV }}
+          path: source
+          persist-credentials: false
+      - id: asked
+        run: |
+          if git -C source log -1 --format=%B | grep -qx 'Publish-Release: 0.1.0'; then
+              echo "yes=1" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.asked.outputs.yes
+        uses: actions/download-artifact@v4
+        with: { name: release, path: new }
+      - if: steps.asked.outputs.yes
+        uses: actions/checkout@v4
+        with: { ref: claude/app-builds, path: builds }
+      - name: Replace the 0.1.0 files
+        if: steps.asked.outputs.yes
+        run: |
+          [ "$(ls new)" = 0.1.0 ] || { echo "::error::the build is not 0.1.0"; exit 1; }
+          (cd new/0.1.0 && sha256sum --strict -c SHA256SUMS)
+          grep -q "^Source rev: *$REV$" new/0.1.0/build-info.txt
+          cd builds
+          if [ -e releases/0.1.0/SHA256SUMS.asc ]; then
+              echo "::error::0.1.0 is already signed; not replacing it"; exit 1
+          fi
+          rm -r releases/0.1.0
+          cp -r ../new/0.1.0 releases/0.1.0
+          git add -A releases/0.1.0
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Final 0.1.0 build of every app, unsigned, from ${REV::7}"
+          git push origin HEAD:refs/heads/claude/app-builds
