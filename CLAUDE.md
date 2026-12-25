@@ -84,6 +84,8 @@ proxy/                            Visitor web proxy (/surf):
                                   guards.py (the security argument),
                                   rewrite.py, server.py
 tests/emulation/                  Full-stack suite: boots the product, drives it
+tests/desktop/                    Real tunnels with the real client on macOS,
+                                  Windows and Linux runners (apps.yml only)
 web/                              (site.css is the shared look, map.svg the route
                                   chart, img/ real app screenshots)
                                   Landing + status/download/help/audit/privacy/
