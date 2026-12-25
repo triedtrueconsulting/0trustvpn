@@ -21,6 +21,16 @@
     <priority>0.8</priority>
   </url>
   <url>
+    <loc>https://0trustvpn.com/multi-hop-vpn</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://0trustvpn.com/linux-vpn</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
     <loc>https://0trustvpn.com/renew</loc>
     <changefreq>monthly</changefreq>
     <priority>0.6</priority>

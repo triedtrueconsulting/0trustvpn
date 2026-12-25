@@ -244,7 +244,7 @@
   .pricing li:first-child { border-top: 0; }
 
   footer { margin-top: 128px; border-top: 1px solid var(--line); padding: 64px 24px 40px; }
-  .footer-grid { max-width: 1200px; margin: 0 auto 64px; display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 40px; }
+  .footer-grid { max-width: 1200px; margin: 0 auto 64px; display: grid; grid-template-columns: 2fr repeat(4, 1fr); gap: 40px; }
   .footer-brand { font: 700 18px/24px var(--mono); }
   .footer-brand span { color: var(--amber); }
   .footer-tag { color: var(--ink-dim); margin: 8px 0 0; }
@@ -668,6 +668,13 @@
       <a href="/status">Status</a>
       <a href="/download">Download</a>
       <a href="/renew">Renew an account</a>
+    </div>
+    <div class="footer-col">
+      <h3>Guides</h3>
+      <a href="/linux-vpn">VPN for Linux</a>
+      <a href="/multi-hop-vpn">Multi-hop explained</a>
+      <a href="/crypto-vpn">Paying in crypto</a>
+      <a href="/proxy">Free web proxy</a>
     </div>
     <div class="footer-col">
       <h3>Trust</h3>

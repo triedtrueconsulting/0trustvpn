@@ -33,6 +33,7 @@ class Site(http.server.SimpleHTTPRequestHandler):
     """web/ plus the nginx path rewrites, so /trial and /privacy resolve."""
     ROUTES = {"/trial": "/trial.html", "/renew": "/renew.html",
               "/proxy": "/proxy.html", "/crypto-vpn": "/crypto-vpn.html",
+              "/multi-hop-vpn": "/multi-hop-vpn.html", "/linux-vpn": "/linux-vpn.html",
               "/status": "/status.html",
               "/download": "/download.html", "/help": "/help.html",
               "/privacy": "/privacy.html", "/terms": "/terms.html",
@@ -546,7 +547,8 @@ try:
     # and nothing in the suite looks at it. That is bug class #17 with the
     # currency claim attached, and the currency claim has already shipped
     # wrong once.
-    for page in ("/proxy.html", "/crypto-vpn.html"):
+    for page in ("/proxy.html", "/crypto-vpn.html",
+                 "/multi-hop-vpn.html", "/linux-vpn.html"):
         _, raw = get(page)
         body = visible(raw)
         named = [n for n, c in others.items()
@@ -895,6 +897,21 @@ try:
               canon and og_url and og_url.group(1) == canon.group(1),
               f"{og_url.group(1) if og_url else None} vs "
               f"{canon.group(1) if canon else None}")
+
+    # A page only the sitemap knows about is one a crawler gives little weight
+    # and a visitor never finds. /crypto-vpn had a single link, from /proxy.
+    footer = pages["index.html"].split("<footer>")[1]
+    for route in ("/proxy", "/crypto-vpn", "/multi-hop-vpn", "/linux-vpn"):
+        check(f"the home page footer links to {route}", f'href="{route}"' in footer)
+
+    # Every command a guide tells people to type has to be one the client has.
+    cli = open(os.path.join(H.REPO, "client", "cmd", "0trust", "main.go")).read()
+    for name in ("multi-hop-vpn.html", "linux-vpn.html"):
+        for cmd in set(re.findall(r"\b0trust ([a-z]+)", pages[name])):
+            check(f"{name}: 0trust {cmd} exists", f'case "{cmd}"' in cli)
+        for flag in set(re.findall(r"(?<=\s)--[a-z-]+", re.sub(r"(?s)<!--.*?-->", "", pages[name]))
+                        + re.findall(r"<code>(--[a-z-]+)", pages[name])):
+            check(f"{name}: {flag} exists", f'"{flag}"' in cli)
 
     # og:image is the difference between a shared link that looks like a
     # product and one that looks like a pasted URL.

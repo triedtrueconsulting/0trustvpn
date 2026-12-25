@@ -124,7 +124,7 @@
           "name": "Refunds?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Within 30 days, yes, full refund via BTCPay's dispute flow — just ask. After that the bandwidth is used and we can't get it back."
+            "text": "Within 30 days, yes, in full. Email us your invoice ID and a crypto address and we send it back by hand. The time it paid for comes off your subscription. The terms have the detail."
           }
         },
         {
@@ -140,7 +140,7 @@
           "name": "How often does the multi-hop pair rotate?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Every 24 hours by default; the 0trust-rotate.timer systemd unit fires every 6 hours with jitter. You can rotate manually with sudo 0trust rotate any time — the tunnel hot-swaps without dropping existing connections."
+            "text": "A pair is good for 24 hours and has to be rotated before then: sudo 0trust rotate , or the rotate button in the desktop app. The client does not schedule this for you, so if you stay connected for longer than a day, put the command in root’s crontab every twelve hours. If a pair has already lapsed, connect again."
           }
         },
         {
@@ -401,8 +401,9 @@
   <div class="q">
     <h3 id="refunds">Refunds?</h3>
     <p>
-      Within 30 days, yes, full refund via BTCPay's dispute flow — just
-      ask. After that the bandwidth is used and we can't get it back.
+      Within 30 days, yes, in full. Email us your invoice ID and a crypto
+      address and we send it back by hand. The time it paid for comes off your
+      subscription. The <a href="/terms#refunds">terms</a> have the detail.
     </p>
   </div>
 
@@ -432,10 +433,11 @@
   <div class="q">
     <h3 id="how-often-does-the-multi-hop-pair-rotate">How often does the multi-hop pair rotate?</h3>
     <p>
-      Every 24 hours by default; the <code>0trust-rotate.timer</code>
-      systemd unit fires every 6 hours with jitter. You can rotate
-      manually with <code>sudo 0trust rotate</code> any time — the
-      tunnel hot-swaps without dropping existing connections.
+      A pair is good for 24 hours and has to be rotated before then:
+      <code>sudo 0trust rotate</code>, or the rotate button in the desktop
+      app. The client does not schedule this for you, so if you stay
+      connected for longer than a day, put the command in root&rsquo;s crontab
+      every twelve hours. If a pair has already lapsed, connect again.
     </p>
   </div>
 
