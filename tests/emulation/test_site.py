@@ -310,7 +310,7 @@ try:
                   "not this file, so the browser will refuse to run it")
 
     print("\n[5a] every page finishes its own styling")
-    # Each page carries its own <style> block. Two of them had no rule for a
+    # Each page used to carry the whole look itself. Two of them had no rule for a
     # plain <a>, so every prose link rendered in browser-default blue,
     # underlined, on a warm-dark page — the surest sign of an unfinished site,
     # on the pages a cautious customer reads hardest before trusting anyone
@@ -322,11 +322,16 @@ try:
     for f in public:
         name = os.path.basename(f)
         src = open(f).read()
+        # The rules live in the shared stylesheet now, so what a page is
+        # judged on is its own styles plus the sheet, and only if it links it.
+        if '<link rel="stylesheet" href="/site.css">' in src:
+            src += _re.sub(r"/\*.*?\*/", "", open(os.path.join(WEB, "site.css")).read(),
+                           flags=_re.S)
         check(f"{name} styles its links",
               _re.search(r"(^|[\s,])a\s*\{[^}]*color", src, _re.M) is not None,
               "no `a { color: ... }` rule — links fall back to browser blue")
         check(f"{name} shows a keyboard focus ring",
-              "focus-visible" in src,
+              "a:focus-visible" in src,
               "nothing visible when tabbing through the page")
 
     # The site's mark is 0trustvpn; 0trust is the CLI's name. Four pages used
@@ -564,7 +569,7 @@ try:
           'data-pay="codes"' in home and "cfg.currencies" in home,
           "hardcoded copy drifts the moment the provider changes")
     check("and the served fallback is the Bitcoin one",
-          "PAID IN BITCOIN" in home, home[:200])
+          "data-pay=\"codes\">Paid in Bitcoin<" in home, home[:200])
 
     # privacy.html is where someone decides whether to trust the payment
     # story, so it has to be specific rather than reassuring.
@@ -689,6 +694,27 @@ try:
           fonts_decl and "/fonts/faces.css" in fonts_decl[0]
           and "googleapis" not in fonts_decl[0],
           f"the funnel's front door is the page this matters most on: {fonts_decl}")
+
+    print("\n[look] every page carries the shared look, and it is one look")
+    # trial, renew, proxy, crypto-vpn and the three translations named the
+    # brand faces and never linked the file that defines them, so they rendered
+    # in whatever the browser fell back to. Nothing errors when that happens.
+    unlinked = []
+    for f in sorted(glob.glob(os.path.join(H.REPO, "web", "*.html"))):
+        n = os.path.basename(f)
+        if n == "admin.html":
+            continue    # the operator dashboard has its own stylesheet
+        head = open(f, encoding="utf-8").read().split("</head>")[0]
+        for sheet in ("/fonts/faces.css", "/site.css"):
+            if head.count(f'href="{sheet}"') != 1:
+                unlinked.append(f"{n}: {sheet} x{head.count(sheet)}")
+    check("every page links the fonts and the stylesheet once", not unlinked, unlinked)
+    with open(os.path.join(H.REPO, "web", "map.svg"), "rb") as a_, \
+         open(os.path.join(H.REPO, "client", "internal", "gui", "assets",
+                           "map.svg"), "rb") as b_:
+        check("the site and the desktop window draw the same chart",
+              a_.read() == b_.read(),
+              "web/map.svg and gui/assets/map.svg are one file kept twice")
 
     print("\n[hero] the first paragraph anyone reads is accurate")
     # The hero is the most-read copy in the product and it carried three
