@@ -87,8 +87,9 @@ java -cp "$CACHE/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
 # A compiler that crashed read nothing, so it found no errors either.
 if grep -qE '^(exception: |Exception in thread|Error: )' "$LOG"; then
     echo "FAIL: the Kotlin compiler crashed, so nothing was checked:"
-    grep -E '^(exception: |Exception in thread|Error: )' "$LOG" | head -3
-    echo "Kotlin $KOTLIN_VERSION needs Java 17 or 21; this is $(java -version 2>&1 | grep -m1 version)"
+    grep -m3 -E '^(exception: |Exception in thread|Error: )' "$LOG"
+    echo "Kotlin $KOTLIN_VERSION needs Java 17 or 21. This is:"
+    java -version 2>&1
     exit 1
 fi
 
