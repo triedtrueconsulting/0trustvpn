@@ -319,7 +319,8 @@ jobs:
           case "$IMAGE" in
             debian*|ubuntu*) apt-get update -qq; apt-get install -y ./0trust_*_$g.deb ;;
             fedora*)         dnf install -y ./0trust-*.$d.rpm ;;
-            opensuse*)       zypper -n install --recommends --allow-unsigned-rpm ./0trust-*.$d.rpm ;;
+            opensuse*)       zypper -n install --recommends --allow-unsigned-rpm ./0trust-*.$d.rpm
+                             zypper se --provides resolvconf openresolv /usr/sbin/resolvconf /usr/bin/resolvconf; rpm -qR wireguard-tools; grep -n 'resolvconf\|netconfig' /usr/bin/wg-quick; ls -l /sbin/netconfig /usr/bin/resolvectl ;;
             archlinux*)      pacman -Sy --noconfirm; pacman -U --noconfirm ./0trust-*.pkg.tar.zst ;;
           esac
           0trust version

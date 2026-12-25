@@ -61,7 +61,8 @@ Outputs land in `installer/linux/{deb,nfpm,appimage}/out/`.
 - Installs the desktop entry at `/usr/share/applications/0trust.desktop` so 0trust appears in the application menu under Network/Security
 - Installs the SVG icon at `/usr/share/icons/hicolor/scalable/apps/0trust.svg`
 - Depends on `wireguard-tools` (so `wg`, `wg-quick` are available)
-- Recommends `wireguard` (the kernel-module package; not strictly required on 5.6+ kernels which have WireGuard in mainline)
+- Depends on a `resolvconf` command, which `wg-quick` needs for the config's DNS line, and links it to `resolvectl` on Ubuntu 22.04, which has the resolver but not the name
+- Does not pull in the `wireguard` package: kernels since 5.6 have WireGuard built in, and where no installed kernel package says so, apt picks a whole new kernel to satisfy it
 - Refreshes the icon + desktop cache in `postinst` so the launcher appears immediately without a logout
 
 After install, customers can:
