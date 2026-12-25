@@ -4,10 +4,10 @@ A branded SwiftUI client with its own WireGuard packet-tunnel extension. It
 does what the Android app does: sign in with an account token, pick entry and
 exit regions, connect, manage the devices on the account.
 
-**The source is complete. Nobody has compiled it.** There is no Swift compiler
-in the environment this was written in, and SwiftUI, NetworkExtension and
-Security have no Linux implementation to compile against even if there were.
-Everything below about what is verified, and what is not, is meant literally.
+**The source is complete and it compiles, unsigned, for a device** —
+`.github/workflows/apps.yml` does that on a GitHub Mac on every change here.
+**Nobody has run it.** That needs an Apple team, because iOS installs nothing
+unsigned, and the tunnel extension does not run in the Simulator.
 
 ## Building it
 

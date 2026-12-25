@@ -272,11 +272,10 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   Overstating it would be claim-vs-reality drift on our most visible page.
 - **iOS:** the branded app was built on explicit go-ahead (2026-09-04). The
   source under `mobile/ios/` is complete — SwiftUI app plus a WireGuardKit
-  packet-tunnel extension, `project.yml` generates the Xcode project — but
-  **nothing has ever compiled it**: there is no Swift toolchain in the build
-  environment and SwiftUI/NetworkExtension have no Linux SDK. Treat the first
-  `xcodegen generate && xcodebuild` on a Mac as the real gate and expect to fix
-  compile errors there. `mobile/ios/build.sh` is the release path (archive,
+  packet-tunnel extension, `project.yml` generates the Xcode project. **It
+  compiles, unsigned, for a device** (`apps.yml`, on a GitHub Mac, first green
+  2026-12-25) and **nothing has ever run it**. WireGuardKit comes from
+  `fetch-wireguard.sh`, which pins a commit and patches what Xcode refuses. `mobile/ios/build.sh` is the release path (archive,
   export, and a `--check` mode that runs the Mac-independent parts anywhere);
   it carries the same "nobody has run this" warning for the same reason.
   Shipping it still needs the Apple Developer Program, the
