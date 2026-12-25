@@ -14,7 +14,7 @@ exited 0.
 
 It takes over the machine's default route while it runs. Meant for CI runners.
 """
-import os, subprocess, sys, time, urllib.request
+import os, subprocess, sys, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "emulation"))
@@ -61,6 +61,27 @@ def interfaces():
     p = subprocess.run([WG, "show", "interfaces"], text=True, capture_output=True)
     return p.stdout.split()
 
+
+def keep_loopback():
+    """
+    Put 127.0.0.1 back on lo0 whenever wg-quick moves it.
+
+    On macOS wg-quick routes the node's address through the real gateway, so
+    the tunnel cannot capture its own packets. Our nodes are on 127.0.0.1, and
+    a customer's never is: here that cuts off the nodes and the control plane.
+    """
+    while True:
+        p = subprocess.run(["route", "-n", "get", "127.0.0.1"],
+                           text=True, capture_output=True)
+        if "interface: lo0" not in p.stdout:
+            for args in (["delete", "-inet", "127.0.0.1"],
+                         ["add", "-inet", "127.0.0.1", "-interface", "lo0"]):
+                subprocess.run(["route", "-q", "-n", *args], capture_output=True)
+        time.sleep(0.2)
+
+
+if sys.platform == "darwin":
+    threading.Thread(target=keep_loopback, daemon=True).start()
 
 tmp = H.tempdir("0trust-desktop-")
 db = os.path.join(tmp, "db.sqlite")
