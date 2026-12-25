@@ -379,9 +379,12 @@ CREATE INDEX IF NOT EXISTS idx_trial_grants_time ON trial_grants(redeemed_at);
 -- on the entry DNATs that port to the exit's WG listener. The client's
 -- WG handshake uses the EXIT's pubkey, so the entry cannot decrypt.
 --
--- expires_at: pairs rotate every ~24h to cap traffic-correlation windows.
--- The sweeper deletes expired rows; clients call /wg/rotate to get a fresh
--- pair before the deadline.
+-- A pair lasts as long as its device, like device_nodes. It used to lapse
+-- after 24h and nothing renewed it: a customer who stayed connected lost all
+-- traffic the next time their network changed, and could not reconnect,
+-- because the dead tunnel also carried the request for a new pair.
+-- /wg/rotate still hands out a fresh one. expires_at is unused; databases
+-- made before this have it as NOT NULL.
 CREATE TABLE IF NOT EXISTS hop_pairs (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   device_id       INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -393,14 +396,13 @@ CREATE TABLE IF NOT EXISTS hop_pairs (
   exit_node       TEXT NOT NULL REFERENCES mesh_nodes(id) ON DELETE CASCADE,
   entry_port      INTEGER NOT NULL,
   created_at      INTEGER NOT NULL,
-  expires_at      INTEGER NOT NULL,
+  expires_at      INTEGER NOT NULL DEFAULT 0,
   rotation_count  INTEGER NOT NULL DEFAULT 0,
   UNIQUE (entry_node, entry_port)
 );
 CREATE INDEX IF NOT EXISTS idx_hop_pairs_device  ON hop_pairs(device_id);
 CREATE INDEX IF NOT EXISTS idx_hop_pairs_entry   ON hop_pairs(entry_node);
 CREATE INDEX IF NOT EXISTS idx_hop_pairs_exit    ON hop_pairs(exit_node);
-CREATE INDEX IF NOT EXISTS idx_hop_pairs_expires ON hop_pairs(expires_at);
 """
 
 
@@ -771,7 +773,6 @@ class WGRegisterResponse(BaseModel):
     multihop: bool = False
     entry_node: str | None = None
     exit_node: str | None = None
-    expires_at: int | None = None   # epoch secs; multi-hop only
     # True when entry and exit turn out to be the same machine — a one-box
     # test deployment. The route is real; the privacy property is not.
     same_host: bool = False
@@ -1682,7 +1683,6 @@ MESH_NETWORK6 = os.environ.get("ZTV_MESH_NETWORK6", "fd0e:5f7a:c21b::/48")
 
 MULTIHOP_PORT_MIN = 52000
 MULTIHOP_PORT_MAX = 59999
-HOP_PAIR_TTL_SECS = 24 * 3600  # rotate every 24h
 
 
 def _allocate_entry_port(conn, entry_node: str) -> int:
@@ -1814,10 +1814,10 @@ def _allocate_hop_pair(
         """INSERT INTO hop_pairs
              (device_id, entry_node, exit_node, entry_port,
               created_at, expires_at, rotation_count)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, 0, ?)""",
         (
             device_id, entry["id"], exit_["id"], port,
-            now, now + HOP_PAIR_TTL_SECS, prior_rotation + 1,
+            now, prior_rotation + 1,
         ),
     )
     return {
@@ -1825,7 +1825,6 @@ def _allocate_hop_pair(
         "entry": entry,
         "exit": exit_,
         "port": port,
-        "expires_at": now + HOP_PAIR_TTL_SECS,
     }
 
 
@@ -1899,7 +1898,6 @@ def _multihop_response(mesh_ip: str, pair: dict,
         multihop=True,
         entry_node=entry["id"],
         exit_node=exit_["id"],
-        expires_at=pair["expires_at"],
         same_host=same_host,
         mtu=WG_MTU,
         # The entry node's relay, on the entry port this device was given —
@@ -2203,7 +2201,6 @@ def wg_rotate(
     brief tunnel flap as the client reloads its wg config).
 
     Use cases:
-      - Cron-driven daily rotation from the client
       - Manual rotation if you suspect a node is compromised
       - Re-routing through a different entry/exit region
 
@@ -2659,11 +2656,10 @@ def list_forwards(node_id: str, caller: Optional[str] = Depends(require_node)):
                JOIN accounts a       ON a.id          = d.account_id
                JOIN mesh_nodes mn    ON mn.id         = hp.exit_node
                WHERE hp.entry_node = ?
-                 AND hp.expires_at > ?
                  AND a.status      = 'active'
                  AND a.expires_at  > ?
                  AND mn.active     = 1""",
-            (node_id, int(time.time()), int(time.time())),
+            (node_id, int(time.time())),
         ).fetchall()
     return {
         "forwards": [

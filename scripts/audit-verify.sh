@@ -241,10 +241,10 @@ check db-no-private-key "No customer private-key column" -- bash -c "
     [[ -z \"\$leaked\" ]] || { echo \"private key column: \$leaked\"; exit 1; }
 "
 
-check db-hop-pairs-ttl "All hop_pairs have non-null expires_at" -- bash -c "
+check db-hop-pairs-current "Only the current route of a registered device is kept" -- bash -c "
     [[ -f '$DB_PATH' ]] || exit 77
-    unbounded=\$(sqlite3 '$DB_PATH' 'SELECT COUNT(*) FROM hop_pairs WHERE expires_at IS NULL OR expires_at = 0;')
-    [[ \"\$unbounded\" == '0' ]] || { echo \"\$unbounded hop_pairs have no TTL\"; exit 1; }
+    extra=\$(sqlite3 '$DB_PATH' 'SELECT (SELECT COUNT(*) FROM hop_pairs) - (SELECT COUNT(DISTINCT p.device_id) FROM hop_pairs p JOIN devices d ON d.id = p.device_id);')
+    [[ \"\$extra\" == '0' ]] || { echo \"\$extra hop_pairs are past routes or belong to no device\"; exit 1; }
 "
 
 check db-failed-invoices-gc "No failed invoices older than 30d" -- bash -c "

@@ -347,6 +347,10 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   per-customer prefix, which would be a tracking identifier.
 - **Multi-hop requires entry ≠ exit.** Enforced by `_validate_regions()` in
   the API, shared by both register and rotate endpoints.
+- **A multi-hop pair lasts as long as its device.** It lapsed after 24 hours
+  and nothing shipped renewed it. Renewal in the client is no answer: a laptop
+  asleep past the deadline wakes with a dead tunnel holding the default route,
+  so the renewal request cannot get out either.
 - **A node joins the mesh by registering itself, never by hand-written SQL.**
   `install.sh --mode node` on a fresh Ubuntu 24.04 VPS does the whole thing:
   RAM-only hardening, a keypair generated in tmpfs, `POST /api/v1/node/provision`

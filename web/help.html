@@ -140,7 +140,7 @@
           "name": "How often does the multi-hop pair rotate?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Every 24 hours by default; the 0trust-rotate.timer systemd unit fires every 6 hours with jitter. You can rotate manually with sudo 0trust rotate any time — the tunnel hot-swaps without dropping existing connections."
+            "text": "Each time you connect, and whenever you ask: run sudo 0trust rotate or press Rotate now in the desktop app. Otherwise the pair stays the same for as long as you are connected."
           }
         },
         {
@@ -432,10 +432,9 @@
   <div class="q">
     <h3 id="how-often-does-the-multi-hop-pair-rotate">How often does the multi-hop pair rotate?</h3>
     <p>
-      Every 24 hours by default; the <code>0trust-rotate.timer</code>
-      systemd unit fires every 6 hours with jitter. You can rotate
-      manually with <code>sudo 0trust rotate</code> any time — the
-      tunnel hot-swaps without dropping existing connections.
+      Each time you connect, and whenever you ask: run
+      <code>sudo 0trust rotate</code> or press Rotate now in the desktop app.
+      Otherwise the pair stays the same for as long as you are connected.
     </p>
   </div>
 

@@ -206,9 +206,9 @@ advertising anonymity as non-compliant with its own claims.
 
 | Field | Stored? | Where | Retention | Justification |
 |-------|---------|-------|-----------|---------------|
-| Entry node ID | YES | `hop_pairs.entry_node` | 24h (auto-rotated) | Required to allocate UDP port |
-| Exit node ID | YES | `hop_pairs.exit_node` | 24h | Required to route packets |
-| Allocated UDP port | YES | `hop_pairs.entry_port` | 24h | Required for nftables DNAT |
+| Entry node ID | YES | `hop_pairs.entry_node` | Current route only; replaced on every multi-hop connect, deleted with the device | Required to allocate UDP port |
+| Exit node ID | YES | `hop_pairs.exit_node` | Same | Required to route packets |
+| Allocated UDP port | YES | `hop_pairs.entry_port` | Same | Required for nftables DNAT |
 | Customer's traffic content | NO | — | — | Entry node literally cannot decrypt (WG is e2e to exit) |
 | Customer's traffic destinations | NO | — | — | Exit decrypts but does not log |
 
@@ -607,7 +607,7 @@ at all as a result. An auditor reconciling this table against the schema in
 | `accounts` | Token hash, plan, expiry | Deleted 30 days after expiry — the refund window in terms.html §4; unpaid signups deleted after 7 days |
 | `devices` | Pubkey + customer label | Released 7 days after the account expires; deleted with the account |
 | `invoices` | Amount, status, checkout URL | Deleted with the account; failed invoices GC'd after 30 days |
-| `hop_pairs` | Entry/exit node refs, port | 24h auto-rotation |
+| `hop_pairs` | Entry/exit node refs, port | Current route only: rewritten on every multi-hop connect, deleted on a single-hop connect or with the device |
 | `mesh_nodes` | Node ID, pubkey, public IP | Persistent for static nodes; ephemeral nodes pruned 1h after last heartbeat |
 | `provision_tokens` | Token hash + region/role | Burned on use; row deleted 24h after that |
 | `trial_grants` | A random nonce we generated | 24h — long enough that a solved stamp cannot be reused, then gone. Detached from the account before the account is deleted, so a stamp cannot be redeemed twice |
@@ -847,7 +847,7 @@ document. If one fails, the claim above it is the one that needs answering.
 | `db-no-plaintext-token` | No plaintext token columns anywhere |
 | `db-no-customer-ip` | No IP-address column anywhere |
 | `db-no-private-key` | No customer private-key column |
-| `db-hop-pairs-ttl` | All hop_pairs have non-null expires_at |
+| `db-hop-pairs-current` | Only the current route of a registered device is kept |
 | `db-failed-invoices-gc` | No failed invoices older than 30d |
 
 **§4. WEB-TIER (nginx) LOGS**
@@ -944,10 +944,10 @@ The operator is required to declare these proactively:
 2. **The systemd journal default retention is 7 days.** Apart from
    ephemeral nodes (where it's volatile), control-plane logs persist 7
    days, including any operational error messages.
-3. **Hop-pair rotation only happens every 24h by default.** A motivated
-   adversary observing 24h of traffic on one entry can still correlate.
-   Customers wanting tighter rotation should `0trust rotate` manually
-   or set the timer to 1h.
+3. **A multi-hop pair does not rotate by itself.** It changes on every
+   connect and on `0trust rotate`, and otherwise stays for as long as the
+   tunnel does. An adversary watching both ends can correlate traffic by
+   timing and volume, and rotating would not stop that.
 4. **A seized mesh node still learns the customers routed through it.**
    `/wg/peers` is scoped: a node receives only the public keys and mesh IPs
    of devices actually routed through it, so one node's PSK no longer

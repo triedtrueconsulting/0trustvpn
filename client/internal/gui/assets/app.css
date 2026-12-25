@@ -91,7 +91,7 @@ h2 { font: 500 14px/20px var(--sans); color: var(--ink); }
   border-top: 1px solid var(--line);
   color: var(--ink-dim);
 }
-.session .v { flex: 1; color: var(--ink); }
+.session .k { flex: 1; }
 .status-block {
   display: flex;
   align-items: center;

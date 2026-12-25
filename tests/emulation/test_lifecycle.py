@@ -536,6 +536,11 @@ try:
                  created_at,expires_at,rotation_count)
                  VALUES (?,'zur-77','buc-01',58999,?,?,0)""",
               (dev, int(time.time()), int(time.time()) + 86400))
+    # A customer two days into one multi-hop connection, with the expiry that
+    # pairs used to have already past.
+    c.execute("UPDATE hop_pairs SET created_at = ?, expires_at = ? "
+              "WHERE entry_node != 'zur-77'",
+              (int(time.time()) - 2 * 86400, int(time.time()) - 86400))
     c.commit(); c.close()
 
     # Things that used to grow without bound.
@@ -570,6 +575,13 @@ try:
     check("sweeper survives a dead node that still has a live hop_pair",
           sw.returncode == 0,
           f"exit={sw.returncode}\n{(sw.stderr or sw.stdout)[-700:]}")
+
+    entry_port = int(rr["peers"][0]["endpoint"].rsplit(":", 1)[1])
+    st, fw = H.call("GET", f"/api/v1/wg/forwards?node_id={rr['entry_node']}",
+                    headers={"X-Node-PSK": H.NODE_PSK})
+    check("a multi-hop route still works after a day connected",
+          st == 200 and entry_port in [f["entry_port"] for f in fw["forwards"]],
+          f"{st} {fw}, wanted port {entry_port}")
 
     c = sqlite3.connect(DB)
     def has(sql, *a):
