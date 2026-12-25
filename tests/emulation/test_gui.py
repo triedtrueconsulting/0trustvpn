@@ -240,6 +240,26 @@ try:
             print("      (not root: the tunnel path is exercised when this "
                   "module runs as root)")
 
+        print("\n[3a] the route is drawn on the chart, and only claims what is up")
+        # The line is solid when a tunnel is up and dashed while it is only a
+        # selection. Drawing the first for the second would be a picture of a
+        # connection that does not exist.
+        live = "live" in (page.get_attribute("#route-line", "class") or "")
+        check("the line is solid only with a tunnel up", live == CONNECTED,
+              f"live={live} connected={CONNECTED}")
+        if not CONNECTED:
+            before = page.get_attribute("#route-line", "d")
+            page.select_option("#exit-select", "rey")
+            check("picking an exit redraws the route",
+                  page.get_attribute("#route-line", "d") != before)
+            page.wait_for_timeout(3500)
+            check("and the 3s poll does not undo the choice",
+                  page.input_value("#exit-select") == "rey")
+            page.select_option("#exit-select", "")
+        check("every live region is marked",
+              page.locator("#route-marks .mark").count() == 4,
+              page.locator("#route-marks .mark").count())
+
         print("\n[3b] the kill switch is reachable without the CLI")
         # A safety control that only exists as a command-line flag is one most
         # customers will never turn on.
@@ -428,7 +448,6 @@ try:
         check("device names are not uppercased by CSS", "sidecar" in listed2,
               f"rendered as {[l for l in listed2.splitlines() if 'idecar' in l.lower()]}")
 
-        page.on("dialog", lambda d: d.accept())
         rows = page.query_selector_all("#devices-list .device-row")
         target = None
         for row in rows:
@@ -438,6 +457,17 @@ try:
         check("found the sidecar row", target is not None)
         if target:
             target.query_selector("button").click()
+            page.wait_for_selector("#confirm-modal:not(.hidden)", timeout=5000)
+            check("removal is confirmed in our own dialog, naming the device",
+                  "sidecar" in page.inner_text("#confirm-title"),
+                  page.inner_text("#confirm-title"))
+            check("with the safe answer focused",
+                  page.evaluate("() => document.activeElement.id") == "confirm-cancel")
+            page.keyboard.press("Escape")
+            check("escape cancels it", not page.is_visible("#confirm-modal")
+                  and "sidecar" in page.inner_text("#devices-list"))
+            target.query_selector("button").click()
+            page.click("#confirm-ok")
             page.wait_for_function(
                 "() => !document.getElementById('devices-list').textContent.toLowerCase().includes('sidecar')",
                 timeout=20000)
@@ -474,6 +504,7 @@ try:
             check("found this device's row", this_row is not None)
         if this_row:
             this_row.query_selector("button").click()
+            page.click("#confirm-ok")
             page.wait_for_function(
                 "() => document.getElementById('devices-list').textContent.includes('No devices')",
                 timeout=25000)

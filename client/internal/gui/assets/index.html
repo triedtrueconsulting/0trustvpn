@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>0trust</title>
+<title>0trustvpn</title>
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="stylesheet" href="/fonts/faces.css">
 <link rel="stylesheet" href="/app.css">
@@ -12,38 +12,50 @@
 
 <div class="window">
   <header class="titlebar">
-    <div class="brand">
-      <span class="zero">0</span><span class="word">trust</span>
-    </div>
+    <div class="brand"><span class="zero">0</span>trustvpn</div>
     <div class="version">v0.1.0</div>
   </header>
 
   <!-- LOGGED-OUT VIEW -->
-  <section id="view-login" class="view">
-    <div class="hero">
-      <h1>Welcome.</h1>
-      <p class="muted">Sign in with your account token to connect.</p>
-    </div>
-    <div class="card">
-      <label class="label">Account token</label>
-      <input id="token-input" type="text" placeholder="XXXX-XXXX-XXXX-XXXX"
-             maxlength="19" autocomplete="off" spellcheck="false">
-      <button id="login-btn" class="btn-primary">Sign in</button>
-      <p id="login-err" class="error hidden"></p>
-    </div>
+  <section id="view-login" class="view hidden">
+    <div class="login">
+      <div class="login-chart">
+        <svg viewBox="90 10 820 560" preserveAspectRatio="xMidYMin slice" aria-hidden="true">
+          <image href="/map.svg" width="1000" height="720"/>
+        </svg>
+        <div class="login-lede">
+          <h1>Three countries, one token</h1>
+          <p class="muted">Your traffic leaves from Switzerland, Iceland or
+            Romania. The token is the whole account.</p>
+        </div>
+      </div>
 
-    <div class="card" id="trial-card">
-      <label class="label">No account yet?</label>
-      <p class="hint">Get <span data-trial="label">one week</span> free. No email,
-        no card, no name — the same anonymous token a paying customer gets, with
-        a clock on it.</p>
-      <button id="trial-btn" class="btn-ghost">Start a free
-        <span data-trial="unit">week</span></button>
-      <p id="trial-status" class="hint hidden"></p>
-      <p id="trial-err" class="error hidden"></p>
-      <p class="hint">Already paid? <a href="https://0trustvpn.com" target="_blank">0trustvpn.com →</a></p>
-    </div>
+      <div class="login-forms">
+        <div class="card">
+          <h2>Sign in</h2>
+          <div class="field">
+            <label class="label" for="token-input">Account token</label>
+            <input id="token-input" type="text" placeholder="XXXX-XXXX-XXXX-XXXX"
+                   maxlength="19" autocomplete="off" spellcheck="false">
+          </div>
+          <button id="login-btn" class="btn-primary">Sign in</button>
+          <p id="login-err" class="error hidden"></p>
+        </div>
 
+        <div class="card" id="trial-card">
+          <h2>No account yet?</h2>
+          <p class="hint">Get <span data-trial="label">one week</span> free. No email,
+            no card, no name — the same anonymous token a paying customer gets, with
+            a clock on it.</p>
+          <button id="trial-btn" class="btn-ghost">Start a free
+            <span data-trial="unit">week</span></button>
+          <p id="trial-status" class="hint hidden"></p>
+          <p id="trial-err" class="error hidden"></p>
+          <p class="hint">Rather pay now? <a href="https://0trustvpn.com" target="_blank">Get
+            a token at 0trustvpn.com</a></p>
+        </div>
+      </div>
+    </div>
   </section>
 
   <!-- LOGGED-IN VIEW -->
@@ -53,106 +65,128 @@
          customer. Empty and hidden until something is waiting. -->
     <div id="notices" class="notices hidden"></div>
 
-    <!-- BIG STATUS -->
-    <div class="status-block">
-      <div class="status-light" id="status-light"></div>
-      <div>
-        <div class="status-label" id="status-text">Disconnected</div>
-        <div class="status-sub" id="status-sub">no tunnel</div>
-      </div>
-      <button id="toggle-btn" class="btn-large">Connect</button>
-    </div>
-
-    <!-- ROUTING -->
-    <div class="card">
-      <div class="row">
-        <div class="flex">
-          <label class="label">Entry region</label>
-          <select id="entry-select"></select>
+    <div class="columns">
+      <!-- CONNECTION: the state, the route on the chart, the route controls -->
+      <div class="card connection">
+        <div class="status-block">
+          <div class="status-light" id="status-light"></div>
+          <div class="status-words">
+            <div class="status-label" id="status-text">Disconnected</div>
+            <div class="status-sub" id="status-sub">No tunnel</div>
+          </div>
+          <button id="toggle-btn" class="btn-primary btn-large">Connect</button>
         </div>
-        <div class="flex">
-          <label class="label">Exit region</label>
-          <select id="exit-select">
-            <option value="">— (single-hop)</option>
-          </select>
+
+        <!-- The route line is dashed while it is only a selection and solid
+             once a tunnel is really up. "You" is parked in the Atlantic
+             because the client does not know where you are and does not ask. -->
+        <svg id="chart" class="chart" viewBox="90 10 820 560"
+             preserveAspectRatio="xMidYMin slice" role="img" aria-label="Route">
+          <image href="/map.svg" width="1000" height="720"/>
+          <path id="route-line" class="route-line" pathLength="1"/>
+          <g id="route-marks"></g>
+        </svg>
+
+        <div class="route">
+          <div class="row">
+            <div class="field">
+              <label class="label" for="entry-select">Entry</label>
+              <select id="entry-select"></select>
+            </div>
+            <div class="field">
+              <label class="label" for="exit-select">Exit</label>
+              <select id="exit-select">
+                <option value="">Same as entry (single-hop)</option>
+              </select>
+            </div>
+          </div>
+          <p class="hint" id="route-hint">
+            Single-hop: one node terminates your tunnel and routes to the internet.
+          </p>
+        </div>
+
+        <!-- Only while a multi-hop tunnel is up. Which countries it uses is
+             already in the status line and on the chart. -->
+        <div class="session hidden" id="hop-details">
+          <span class="k">This pair rotates</span>
+          <span class="v mono" id="kv-rotates">—</span>
+          <button id="rotate-btn" class="btn-ghost">Rotate now</button>
         </div>
       </div>
-      <div class="hint" id="route-hint">
-        Single-hop: one node terminates your tunnel and routes to the internet.
-      </div>
-    </div>
 
-    <!-- MULTI-HOP SESSION DETAILS -->
-    <div class="card" id="hop-details">
-      <div class="kv-row"><span class="k">mode</span>          <span class="v" id="kv-mode">—</span></div>
-      <div class="kv-row"><span class="k">entry node</span>    <span class="v mono" id="kv-entry">—</span></div>
-      <div class="kv-row"><span class="k">exit node</span>     <span class="v mono" id="kv-exit">—</span></div>
-      <div class="kv-row"><span class="k">rotates</span>       <span class="v mono" id="kv-rotates">—</span></div>
-      <button id="rotate-btn" class="btn-ghost">Rotate now</button>
-    </div>
+      <div class="side">
+        <!-- PROTECTION -->
+        <div class="card">
+          <h2>Protection</h2>
+          <div class="setting">
+            <label class="ks-toggle" for="ks-toggle">
+              <span class="setting-name">Kill switch</span>
+              <span id="ks-label">off</span>
+              <input type="checkbox" id="ks-toggle">
+            </label>
+            <p class="hint" id="ks-hint"></p>
+          </div>
+          <div class="setting">
+            <label class="ks-toggle" for="ob-toggle">
+              <span class="setting-name">DPI protection</span>
+              <span id="ob-label">off</span>
+              <input type="checkbox" id="ob-toggle">
+            </label>
+            <p class="hint" id="ob-hint"></p>
+          </div>
+        </div>
 
-    <!-- ACCOUNT -->
-    <div class="card">
-      <div class="kv-row"><span class="k">account</span>       <span class="v mono" id="kv-token">—</span></div>
-      <div class="kv-row"><span class="k">subscription</span>  <span class="v" id="kv-sub">—</span></div>
-      <div class="kv-row"><span class="k">expires</span>       <span class="v mono" id="kv-exp">—</span></div>
-      <div class="kv-row"><span class="k">devices</span>       <span class="v" id="kv-dev">—</span></div>
-      <div class="kv-row">
-        <span class="k">kill switch</span>
-        <span class="v">
-          <label class="ks-toggle">
-            <input type="checkbox" id="ks-toggle">
-            <span id="ks-label">off</span>
-          </label>
-        </span>
-      </div>
-      <p class="hint" id="ks-hint"></p>
-      <div class="kv-row">
-        <span class="k">DPI protection</span>
-        <span class="v">
-          <label class="ks-toggle">
-            <input type="checkbox" id="ob-toggle">
-            <span id="ob-label">off</span>
-          </label>
-        </span>
-      </div>
-      <p class="hint" id="ob-hint"></p>
-      <div class="btn-row">
-        <button id="topup-btn" class="btn-ghost">Extend subscription</button>
-        <button id="devices-btn" class="btn-ghost">Manage devices</button>
-        <button id="export-btn" class="btn-ghost">Add mobile device</button>
-        <button id="logout-btn" class="btn-ghost danger">Sign out</button>
+        <!-- ACCOUNT -->
+        <div class="card">
+          <h2>Account</h2>
+          <div class="kv">
+            <div class="kv-row"><span class="k">Token</span>        <span class="v mono" id="kv-token">—</span></div>
+            <div class="kv-row"><span class="k">Subscription</span> <span class="v" id="kv-sub">—</span></div>
+            <div class="kv-row"><span class="k">Expires</span>      <span class="v mono" id="kv-exp">—</span></div>
+            <div class="kv-row"><span class="k">Devices</span>      <span class="v mono" id="kv-dev">—</span></div>
+          </div>
+          <div class="btn-grid">
+            <button id="topup-btn" class="btn-ghost">Extend subscription</button>
+            <button id="devices-btn" class="btn-ghost">Manage devices</button>
+            <button id="export-btn" class="btn-ghost">Add mobile device</button>
+            <button id="logout-btn" class="btn-ghost danger">Sign out</button>
+          </div>
+        </div>
       </div>
     </div>
+  </section>
 
-  <div id="topup-panel" class="card hidden">
-    <h3>Extend your subscription</h3>
-    <p class="hint">Months you add stack on top of what you have — nothing is
-      lost by paying early.</p>
-    <div class="btn-row" id="topup-terms"></div>
-    <div id="topup-detail" class="hidden">
-      <p class="hint" id="topup-amount"></p>
-      <label class="k">Send to</label>
-      <input id="topup-address" class="mono" readonly>
-      <p class="hint" id="topup-note">Send the exact amount. Your account
-        extends on confirmation — there is nothing to click afterwards, and
-        closing this window does not cancel it.</p>
-      <p class="hint mono" id="topup-status"></p>
-    </div>
-    <p id="topup-err" class="error hidden"></p>
-    <div class="btn-row">
-      <button id="topup-close" class="btn-ghost">Close</button>
+  <!-- EXTEND SUBSCRIPTION -->
+  <div id="topup-panel" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="topup-title">
+    <div class="modal-inner">
+      <div class="modal-head">
+        <h2 id="topup-title">Extend your subscription</h2>
+        <button id="topup-close" class="x-btn" aria-label="Close"></button>
+      </div>
+      <p class="muted">Months you add stack on top of what you have — nothing is
+        lost by paying early.</p>
+      <div class="btn-row" id="topup-terms"></div>
+      <div id="topup-detail" class="hidden">
+        <p class="amount" id="topup-amount"></p>
+        <div class="field">
+          <label class="label" for="topup-address">Send to</label>
+          <input id="topup-address" class="mono" readonly>
+        </div>
+        <p class="hint" id="topup-note">Send the exact amount. Your account
+          extends on confirmation — there is nothing to click afterwards, and
+          closing this window does not cancel it.</p>
+        <p class="hint" id="topup-status"></p>
+      </div>
+      <p id="topup-err" class="error hidden"></p>
     </div>
   </div>
 
-  </section>
-
-  <!-- EXPORT MODAL -->
-  <div id="devices-modal" class="modal hidden">
+  <!-- DEVICES -->
+  <div id="devices-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="devices-title">
     <div class="modal-inner">
       <div class="modal-head">
-        <h2>Devices</h2>
-        <button id="devices-close" class="x-btn">×</button>
+        <h2 id="devices-title">Devices</h2>
+        <button id="devices-close" class="x-btn" aria-label="Close"></button>
       </div>
       <p class="muted" id="devices-count">—</p>
       <div id="devices-list"></div>
@@ -162,28 +196,33 @@
     </div>
   </div>
 
-  <div id="export-modal" class="modal hidden">
+  <!-- MOBILE EXPORT -->
+  <div id="export-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="export-title">
     <div class="modal-inner">
       <div class="modal-head">
-        <h2>Mobile device</h2>
-        <button id="export-close" class="x-btn">×</button>
+        <h2 id="export-title">Add a mobile device</h2>
+        <button id="export-close" class="x-btn" aria-label="Close"></button>
       </div>
 
-      <div id="export-step1">
+      <div id="export-step1" class="stack">
         <p class="muted">
-          Generates a new WireGuard config for an iOS or Android device,
-          using the same routing settings as your current selection.
-          Scan the QR with the official WireGuard app.
+          Creates a new WireGuard config for an iOS or Android device, using
+          the entry and exit you have selected. Scan the QR with the official
+          WireGuard app.
         </p>
-        <label class="label">Device name</label>
-        <input id="export-name" type="text" value="phone" maxlength="40">
+        <div class="field">
+          <label class="label" for="export-name">Device name</label>
+          <input id="export-name" type="text" value="phone" maxlength="40">
+        </div>
         <button id="export-go" class="btn-primary">Create QR code</button>
       </div>
 
-      <div id="export-step2" class="hidden">
+      <div id="export-step2" class="stack hidden">
         <img id="export-qr" alt="WireGuard config QR">
-        <div class="kv-row" style="margin-top:16px"><span class="k">mode</span> <span class="v mono" id="export-mode">—</span></div>
-        <p class="hint" style="margin-top:12px">
+        <div class="kv">
+          <div class="kv-row"><span class="k">Mode</span> <span class="v" id="export-mode">—</span></div>
+        </div>
+        <p class="hint">
           In the WireGuard app: <strong>Add tunnel → Create from QR code</strong>.
           The QR contains a private key — don't photograph anyone else's screen with it.
         </p>
@@ -192,8 +231,22 @@
     </div>
   </div>
 
+  <!-- CONFIRM. The browser's own confirm() is an OS dialog headed
+       "127.0.0.1:51827 says", on the two actions that most need to read as
+       ours. -->
+  <div id="confirm-modal" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+    <div class="modal-inner modal-small">
+      <h2 id="confirm-title"></h2>
+      <p class="muted" id="confirm-body"></p>
+      <div class="btn-row end">
+        <button id="confirm-cancel" class="btn-ghost">Cancel</button>
+        <button id="confirm-ok" class="btn-danger"></button>
+      </div>
+    </div>
+  </div>
+
   <!-- TOAST -->
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" role="status"></div>
 </div>
 
 <script src="/app.js"></script>

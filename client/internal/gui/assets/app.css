@@ -1,642 +1,459 @@
+/* 0trustvpn desktop window.
+   Quiet neutral surfaces, one accent, and one rich element: the chart with
+   the route on it. Everything sits on a 4px grid. Sizes: 12 / 13 / 14 / 20 /
+   40. Weights 400 and 500. Mono is for things you compare character by
+   character (tokens, addresses, dates, counts), never for labels. */
 :root {
   --bg: #0c0c0a;
-  --bg-elev: #14140f;
-  --bg-card: #1a1a14;
+  --surface: #131310;
+  --raised: #1e1d19;
   --ink: #f4ede0;
   --ink-dim: #a8a094;
-  --ink-faint: #6b6359;
+  --ink-faint: #8c8477;      /* 5.2:1 on --bg: the quietest text allowed */
   --line: #2a2820;
   --amber: #d4a574;
-  --amber-bright: #e8b87d;
+  --amber-bright: #e0b689;
   --terra: #c44536;
+  --terra-text: #e07a6b;     /* --terra is 3.9:1 on --bg, too low for text */
   --moss: #7d8f5a;
+  --moss-text: #9db073;
 
-  /* Elevation. Cards were flat fills a shade off the page, which on a dark
-     UI reads as "nothing is here" rather than "this is a surface". A top
-     highlight and a real shadow give them an edge without brightening the
-     palette. */
-  --card-top: rgba(244,237,224,0.045);
-  --shadow-1: 0 1px 2px rgba(0,0,0,0.4);
-  --shadow-2: 0 4px 16px rgba(0,0,0,0.45), 0 1px 2px rgba(0,0,0,0.6);
-  --shadow-lift: 0 10px 30px rgba(0,0,0,0.55);
-  --focus: 0 0 0 3px rgba(212,165,116,0.28);
+  --focus: 0 0 0 2px var(--bg), 0 0 0 4px var(--amber);
+  --r-card: 14px;
   --r: 8px;
-  --r-sm: 5px;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --sans: 'IBM Plex Sans', system-ui, sans-serif;
+  --serif: 'Instrument Serif', Georgia, serif;
+  --mono: 'JetBrains Mono', ui-monospace, monospace;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
-html, body {
+html { color-scheme: dark; }
+body {
   background: var(--bg);
   color: var(--ink);
-  font-family: 'IBM Plex Sans', system-ui, sans-serif;
-  font-weight: 300;
-  line-height: 1.5;
-  font-size: 15px;
+  font: 400 14px/20px var(--sans);
   min-height: 100vh;
+  padding: 0 24px 32px;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-body {
-  background-image:
-    linear-gradient(rgba(244,237,224,0.025) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(244,237,224,0.025) 1px, transparent 1px);
-  background-size: 64px 64px;
-  display: flex;
-  justify-content: center;
-  padding: 24px 16px;
-}
+.window { max-width: 1120px; margin: 0 auto; }
+.hidden { display: none !important; }
+.mono { font-family: var(--mono); font-size: 13px; }
+.muted { color: var(--ink-dim); }
+.stack { display: flex; flex-direction: column; gap: 16px; }
 
-.window {
-  width: 100%;
-  max-width: 560px;
+/* TITLEBAR */
+.titlebar {
+  height: 64px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.brand { font: 700 16px/1 var(--mono); }
+.brand .zero { color: var(--amber); }
+.version { font: 400 12px/16px var(--mono); color: var(--ink-faint); }
+
+/* SURFACES */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  padding: 20px;
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
+h2 { font: 500 14px/20px var(--sans); color: var(--ink); }
 
-/* TITLEBAR */
-.titlebar {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  padding: 8px 4px 20px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 8px;
-}
-.brand {
-  font-family: 'JetBrains Mono', monospace;
-  font-weight: 700;
-  font-size: 22px;
-  letter-spacing: -0.02em;
-}
-.brand .zero { color: var(--amber); font-size: 28px; }
-.brand .word { color: var(--ink); }
-.version {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 11px;
-  color: var(--ink-faint);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-}
-
-/* HERO (login view) */
-.hero { padding: 8px 4px 20px; }
-.hero h1 {
-  font-family: 'Instrument Serif', serif;
-  font-weight: 400;
-  font-size: 48px;
-  line-height: 1;
-  letter-spacing: -0.02em;
-  margin-bottom: 12px;
-}
-.muted { color: var(--ink-dim); font-size: 15px; }
-
-/* CARDS */
-.card {
-  background:
-    linear-gradient(180deg, var(--card-top) 0%, transparent 42%),
-    var(--bg-elev);
-  border: 1px solid var(--line);
-  border-radius: var(--r);
-  padding: 22px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  position: relative;
-  overflow: hidden;
-  box-shadow: var(--shadow-2);
-}
-.card::before {
-  content: '';
-  position: absolute;
-  top: 0; left: 16px; right: 16px;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(212,165,116,0.3), transparent);
-}
-
-.label {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 11px;
-  color: var(--ink-faint);
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-}
-
-/* INPUTS */
-/* `input:not([type])` matters: an <input> with no type attribute behaves as
-   text but is NOT matched by [type="text"], so it falls through to the
-   browser default. That is what happened to the top-up address field — the
-   one element in the whole payment flow a customer must read exactly — which
-   rendered as a cramped white-bordered box in the middle of a dark card. */
-input[type="text"], input:not([type]), select {
-  background: var(--bg);
-  border: 1px solid var(--line);
-  color: var(--ink);
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 15px;
-  padding: 14px 16px;
-  border-radius: var(--r-sm);
-  width: 100%;
-  letter-spacing: 0.05em;
-  outline: none;
-  transition: border-color .18s ease, box-shadow .18s ease, background .18s ease;
-}
-/* The OS-drawn dropdown arrow was the one piece of chrome on this window that
-   did not belong to the product. Draw our own. */
-select {
-  appearance: none;
-  -webkit-appearance: none;
-  /* Region labels like "ZUR Zurich, CH" ran under the chevron at 15px in two
-     narrow columns. Slightly smaller type and more room on the right. */
-  font-size: 14px;
-  padding-right: 46px;
-  text-overflow: ellipsis;
-  background-image:
-    url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5 6 6.5 11 1.5' fill='none' stroke='%23a8a094' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 16px center;
-  cursor: pointer;
-}
-select:hover { border-color: #3a3728; }
-input[type="text"]:focus, input:not([type]):focus, select:focus {
-  border-color: var(--amber);
-  box-shadow: var(--focus);
-}
-input[type="text"]::placeholder, input:not([type])::placeholder { color: var(--ink-faint); }
-
-/* BUTTONS */
-button {
-  font-family: 'JetBrains Mono', monospace;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  cursor: pointer;
-  border-radius: var(--r-sm);
-  transition: background .15s ease, border-color .15s ease, color .15s ease,
-              transform .08s ease, box-shadow .15s ease;
-}
-/* Keyboard users get the same affordance mouse users do. :focus-visible so a
-   click does not leave a ring behind. */
-button:focus-visible,
-input:focus-visible,
-select:focus-visible,
-a:focus-visible {
-  outline: none;
-  box-shadow: var(--focus);
-}
-button:active:not(:disabled) { transform: translateY(1px); }
-.btn-primary {
-  background: linear-gradient(180deg, var(--amber-bright), var(--amber));
-  color: var(--bg);
-  border: none;
-  padding: 14px 18px;
-  font-size: 13px;
-  width: 100%;
-  box-shadow: var(--shadow-1);
-}
-.btn-primary:hover {
-  background: linear-gradient(180deg, #f0c48c, var(--amber-bright));
-  box-shadow: 0 2px 10px rgba(212,165,116,0.25);
-}
-.btn-primary:disabled {
-  opacity: 0.45; cursor: not-allowed;
-  background: var(--amber); box-shadow: none;
-}
-
-.btn-large {
-  background: linear-gradient(180deg, var(--amber-bright), var(--amber));
-  color: var(--bg);
-  border: none;
-  padding: 16px 28px;
-  font-size: 14px;
-  min-width: 148px;
-  font-weight: 700;
-  box-shadow: 0 2px 12px rgba(212,165,116,0.18), var(--shadow-1);
-}
-.btn-large:hover {
-  background: linear-gradient(180deg, #f0c48c, var(--amber-bright));
-  box-shadow: 0 4px 18px rgba(212,165,116,0.3);
-}
-/* Disconnect is destructive-ish and must not look like the primary action.
-   Outlined, and only turns red on approach. */
-.btn-large.connected {
-  background: transparent;
-  color: var(--ink-dim);
-  border: 1px solid var(--line);
-  box-shadow: none;
-}
-.btn-large.connected:hover {
-  border-color: var(--terra);
-  color: var(--terra);
-  background: rgba(196,69,54,0.06);
-}
-
-.btn-ghost {
-  background: transparent;
-  border: 1px solid var(--line);
-  color: var(--ink-dim);
-  padding: 10px 16px;
-  font-size: 11px;
-  align-self: flex-start;
-}
-.btn-ghost:hover { color: var(--amber); border-color: var(--amber); }
-/* Sign out is not "Manage devices". Its own confirm dialog says the account
-   token is the only way back in, and .danger used to change nothing until the
-   pointer was already on it — at rest it sat in the row looking exactly like
-   the three reversible actions beside it. Recede it instead: no border until
-   hovered, dimmer text, and pushed to the end of the row. */
-.btn-ghost.danger {
-  border-color: transparent;
-  color: var(--ink-faint);
-  margin-left: auto;
-}
-.btn-ghost.danger:hover { color: var(--terra); border-color: var(--terra); }
-
-/* STATUS BLOCK */
-.status-block {
-  background: var(--bg-elev);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 24px;
+/* MAIN LAYOUT */
+.view { display: flex; flex-direction: column; gap: 16px; }
+.columns {
   display: grid;
-  grid-template-columns: auto 1fr auto;
-  gap: 20px;
-  align-items: center;
+  grid-template-columns: minmax(0, 1fr) 368px;
+  gap: 16px;
+  align-items: start;
 }
+.side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+
+/* CONNECTION */
+.connection { padding: 0; gap: 0; overflow: hidden; }
+.session {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding: 12px 24px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-dim);
+}
+.session .v { flex: 1; color: var(--ink); }
+.status-block {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 24px 24px 20px;
+}
+.status-words { flex: 1; min-width: 0; }
+.status-label { font: 400 40px/44px var(--serif); letter-spacing: -0.01em; }
+.status-sub { color: var(--ink-dim); margin-top: 4px; }
 .status-light {
-  width: 14px;
-  height: 14px;
+  width: 10px; height: 10px;
   border-radius: 50%;
   background: var(--ink-faint);
-  box-shadow: 0 0 0 4px rgba(107,99,89,0.12);
-  transition: background .3s ease, box-shadow .3s ease;
   position: relative;
   flex: 0 0 auto;
+  transition: background-color .18s var(--ease);
 }
-/* A ring that expands and fades, rather than the whole dot blinking. Blinking
-   reads as a fault light; this reads as a heartbeat. */
-.status-light.connected {
-  background: var(--moss);
-  box-shadow: 0 0 0 4px rgba(125,143,90,0.18), 0 0 14px rgba(125,143,90,0.45);
-}
-.status-light.connected::after,
+.status-light.connected { background: var(--moss-text); }
+.status-light.busy { background: var(--amber); }
+/* Motion only while something is actually in progress. */
 .status-light.busy::after {
   content: '';
   position: absolute;
   inset: -4px;
   border-radius: 50%;
-  border: 1px solid currentColor;
-  color: var(--moss);
-  animation: ring 2.4s ease-out infinite;
+  border: 1px solid var(--amber);
+  animation: ring 1.2s var(--ease) infinite;
 }
-.status-light.busy {
-  background: var(--amber);
-  box-shadow: 0 0 0 4px rgba(212,165,116,0.18), 0 0 14px rgba(212,165,116,0.4);
-}
-.status-light.busy::after { color: var(--amber); animation-duration: 1s; }
 @keyframes ring {
-  0%   { transform: scale(0.85); opacity: 0.7; }
-  70%  { transform: scale(1.7);  opacity: 0; }
-  100% { transform: scale(1.7);  opacity: 0; }
-}
-/* Anyone who has asked not to see motion should not get a pulsing light. */
-@media (prefers-reduced-motion: reduce) {
-  .status-light.connected::after, .status-light.busy::after { animation: none; }
-}
-.status-label {
-  font-family: 'Instrument Serif', serif;
-  font-size: 28px;
-  line-height: 1.1;
-  letter-spacing: -0.01em;
-}
-.status-sub {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 11px;
-  color: var(--ink-faint);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  margin-top: 4px;
+  from { transform: scale(0.7); opacity: 0.8; }
+  to   { transform: scale(1.8); opacity: 0; }
 }
 
-/* ROWS */
-.row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 14px;
+.chart {
+  display: block;
+  width: 100%;
+  aspect-ratio: 820 / 560;
+  border-block: 1px solid var(--line);
 }
-.flex { display: flex; flex-direction: column; gap: 8px; }
+.route-line {
+  fill: none;
+  stroke: var(--ink-faint);
+  stroke-width: 1.5;
+  stroke-dasharray: .008 .012;
+  stroke-linecap: round;
+}
+.route-line.live {
+  stroke: var(--amber);
+  stroke-width: 2.5;
+  stroke-dasharray: 1;
+  animation: draw .5s var(--ease);
+}
+@keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+.mark circle { fill: var(--bg); stroke: var(--ink-faint); stroke-width: 1.5; }
+.mark.on circle { stroke: var(--amber); stroke-width: 2.5; }
+.mark.exit circle { fill: var(--amber); }
+.mark text { font: 500 15px var(--sans); fill: var(--ink-dim);
+             paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
+.mark .role { font-weight: 400; fill: var(--ink-faint); }
+.mark.on text { fill: var(--ink); }
+.mark.on .role { fill: var(--amber); }
+
+.route { padding: 20px 24px 24px; display: flex; flex-direction: column; gap: 12px; }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.label { font-size: 13px; color: var(--ink-dim); }
+
+/* INPUTS
+   `input:not([type])` matters: an <input> with no type attribute behaves as
+   text but is NOT matched by [type="text"], so it falls through to the
+   browser default. That is what happened to the top-up address field — the
+   one element in the whole payment flow a customer must read exactly. */
+input[type="text"], input:not([type]), select {
+  width: 100%;
+  height: 44px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  color: var(--ink);
+  padding: 0 12px;
+  outline: none;
+  transition: border-color .15s var(--ease);
+}
+input[type="text"], input:not([type]) { font: 400 14px/20px var(--mono); }
+select {
+  font: 400 14px/20px var(--sans);
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 36px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23a8a094' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+}
+select option { background: var(--raised); color: var(--ink); }
+input:hover, select:hover { border-color: #45423a; }
+input[type="text"]:focus, input:not([type]):focus, select:focus {
+  border-color: var(--amber);
+}
+input::placeholder { color: var(--ink-faint); }
+
+/* BUTTONS */
+button {
+  font: 500 14px/20px var(--sans);
+  height: 40px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: var(--r);
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color .15s var(--ease), border-color .15s var(--ease),
+              color .15s var(--ease), transform .12s var(--ease);
+}
+button:active:not(:disabled) { transform: scale(0.98); }
+button:disabled { opacity: .5; cursor: default; }
+/* Keyboard users get the same affordance mouse users do. :focus-visible so a
+   click does not leave a ring behind. */
+button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+a:focus-visible { border-radius: 4px; }
+
+.btn-primary { background: var(--amber); color: var(--bg); height: 44px; }
+.btn-primary:hover:not(:disabled) { background: var(--amber-bright); }
+.btn-large { min-width: 136px; }
+/* Disconnect must not look like the primary action, and must not look like
+   an error either: it is an ordinary thing to do. */
+.btn-large.connected { background: var(--raised); color: var(--ink); border-color: #3a372e; }
+.btn-large.connected:hover:not(:disabled) { background: #2a2822; }
+
+.btn-ghost { background: var(--raised); border-color: #302d25; }
+.btn-ghost:hover:not(:disabled) { background: #2a2822; }
+.btn-ghost.sel { border-color: var(--amber); }
+.card > .btn-ghost, .stack > .btn-ghost { align-self: flex-start; }
+/* Sign out recedes: the token is the only way back in, so it should not sit
+   in the group looking like the three reversible actions beside it. */
+.btn-ghost.danger { background: transparent; border-color: transparent; color: var(--ink-dim); }
+.btn-ghost.danger:hover:not(:disabled) { background: rgba(196,69,54,.12); color: var(--terra-text); }
+.btn-danger { background: var(--terra); color: #fff; }
+.btn-danger:hover { background: #ae3c2e; }
+
+.btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.btn-row.end { justify-content: flex-end; margin-top: 8px; }
+.btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.btn-grid button { padding: 0 8px; }
 
 /* KEY/VALUE */
 .kv-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 8px 0;
-  /* A solid hairline, not a dashed one: dashes at this weight read as a
-     dotted line on a form you are meant to fill in. */
-  border-bottom: 1px solid rgba(42,40,32,0.85);
-  font-size: 14px;
-  min-height: 40px;
+  gap: 16px;
+  min-height: 36px;
+  border-top: 1px solid var(--line);
 }
-.kv-row:last-of-type { border-bottom: none; }
-.kv-row .k {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 11px;
-  color: var(--ink-faint);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-}
-.kv-row .v { color: var(--ink); }
-.kv-row .v.mono { font-family: 'JetBrains Mono', monospace; font-size: 13px; }
+.kv-row:first-child { border-top: 0; }
+.kv-row .k { color: var(--ink-dim); }
+.kv-row .v { text-align: right; font-variant-numeric: tabular-nums; }
 
-/* HINTS / ERRORS */
-.hint { color: var(--ink-faint); font-size: 13px; line-height: 1.5; }
-.hint a { color: var(--amber); text-decoration: none; }
-.hint a:hover { text-decoration: underline; }
+/* SETTINGS */
+.setting { display: flex; flex-direction: column; gap: 4px; }
+.setting + .setting { border-top: 1px solid var(--line); padding-top: 16px; }
+.setting .hint { min-height: 36px; }
+/* A real switch: this is the one setting where a customer needs to be certain
+   what state they are in, so the word sits next to it. */
+.ks-toggle { display: flex; align-items: center; gap: 12px; min-height: 24px; cursor: pointer; user-select: none; }
+.setting-name { flex: 1; }
+.ks-toggle input {
+  appearance: none; -webkit-appearance: none;
+  position: relative;
+  width: 40px; height: 24px;
+  border-radius: 12px;
+  background: var(--raised);
+  border: 1px solid #45423a;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background-color .15s var(--ease), border-color .15s var(--ease);
+}
+.ks-toggle input::after {
+  content: '';
+  position: absolute; top: 3px; left: 3px;
+  width: 16px; height: 16px; border-radius: 50%;
+  background: var(--ink-dim);
+  transition: transform .15s var(--ease), background-color .15s var(--ease);
+}
+.ks-toggle input:checked { background: var(--amber); border-color: var(--amber); }
+.ks-toggle input:checked::after { transform: translateX(16px); background: var(--bg); }
+.ks-toggle input:disabled { cursor: not-allowed; opacity: .45; }
+#ks-label, #ob-label { font-size: 13px; color: var(--ink-faint); }
+
+/* TEXT ROLES */
+.hint { color: var(--ink-faint); font-size: 13px; line-height: 18px; }
+.hint strong { color: var(--ink-dim); font-weight: 500; }
+.hint.warn { color: var(--terra-text); }   /* correcting a claim, not making one */
+a { color: var(--amber); text-decoration: none; }
+a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .error {
-  color: var(--terra);
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 12px;
-  padding: 8px 12px;
-  background: rgba(196, 69, 54, 0.08);
-  border-left: 2px solid var(--terra);
-  border-radius: 2px;
-}
-
-/* TOAST */
-.toast {
-  position: fixed;
-  /* Anchored to the TOP, over the titlebar. It used to sit at bottom: 24px,
-     which is exactly where the account card's button row lands in a normal
-     window: it covered "Add mobile device" and "Sign out" and, carrying a
-     z-index they do not, swallowed their clicks too. The titlebar is the one
-     band in this layout with nothing interactive in it, so a transient
-     message can pass over it harmlessly. pointer-events stays off regardless
-     — the toast is never a click target. */
-  top: 16px; left: 50%;
-  transform: translateX(-50%);
-  pointer-events: none;
-  /* Filled, not outlined. It used to be --bg-elev with a thin amber border,
-     which is exactly what every card on this page looks like — so a toast
-     sitting in the header band read as chrome: "Signed in" looked like a
-     status badge beside the logo rather than a message about to disappear.
-     Solid amber is the same treatment as the primary button and cannot be
-     mistaken for part of the layout. Position stays at the top: it is the
-     one band with nothing interactive in it, and the previous bottom
-     anchoring covered the account card's buttons and swallowed their clicks. */
-  background: var(--amber);
-  border: 1px solid var(--amber);
-  color: var(--bg);
-  font-weight: 600;
-  padding: 12px 20px;
-  border-radius: var(--r-sm);
-  font-family: 'JetBrains Mono', monospace;
+  color: var(--terra-text);
   font-size: 13px;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, .7);
-  z-index: 100;
-  animation: toast-in 0.3s ease-out;
-}
-.toast.error { background: var(--terra); border-color: var(--terra); color: var(--ink); }
-@keyframes toast-in {
-  from { opacity: 0; transform: translate(-50%, -20px); }
-  to { opacity: 1; transform: translate(-50%, 0); }
+  padding: 8px 12px;
+  background: rgba(196, 69, 54, 0.12);
+  border-radius: var(--r);
+  overflow-wrap: anywhere;
 }
 
-/* Field labels above their control, not beside it. <label> is inline by
-   default and "Send to" was sharing a line with the address input. */
-label.k { display: block; margin: 14px 0 6px; }
+/* LOGIN */
+.login { display: grid; grid-template-columns: minmax(0, 1fr) 368px; gap: 16px; }
+.login-chart {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  overflow: hidden;
+}
+.login-chart svg { display: block; width: 100%; aspect-ratio: 820 / 560; border-bottom: 1px solid var(--line); }
+.login-lede { padding: 32px; }
+.login-lede h1 { font: 400 40px/44px var(--serif); letter-spacing: -0.01em; margin-bottom: 8px; }
+.login-lede p { font-size: 15px; line-height: 24px; max-width: 44ch; }
+.login-forms { display: flex; flex-direction: column; gap: 16px; }
+.login-forms .card { padding: 24px; }
+#token-input { height: 48px; font-size: 15px; }
+#trial-status { color: var(--amber); }
 
-.view { display: flex; flex-direction: column; gap: 16px; }
-.hidden { display: none !important; }
-
-.btn-row { display: flex; gap: 12px; flex-wrap: wrap; }
+/* NOTICES
+   The service's only channel to a customer: no email address exists, so a
+   renewal warning that is not shown here is not shown anywhere. */
+.notices { display: flex; flex-direction: column; gap: 8px; }
+.notice {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  padding: 16px 16px 16px 20px;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: start;
+  gap: 4px 16px;
+}
+.notice.warning { border-color: rgba(212,165,116,.5); }
+.notice.urgent { border-color: var(--terra); background: rgba(196,69,54,.08); }
+.notice h3 { font: 500 14px/20px var(--sans); }
+.notice.urgent h3 { color: var(--terra-text); }
+.notice p { grid-column: 1; font-size: 13px; line-height: 20px; color: var(--ink-dim); }
+.notice .dismiss { grid-row: 1 / 3; grid-column: 2; height: 32px; padding: 0 12px; font-size: 13px;
+                   background: transparent; border-color: #302d25; color: var(--ink-dim); }
+.notice .dismiss:hover { color: var(--ink); background: var(--raised); }
 
 /* MODAL */
 .modal {
   position: fixed;
   inset: 0;
-  background: rgba(0,0,0,0.7);
-  backdrop-filter: blur(6px);
+  background: rgba(6,6,5,.76);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 24px;
   z-index: 200;
-  /* A 600px-tall window is ordinary — a 1366x768 laptop, or any half-tiled
-     window. The QR dialog is 608px, so it was clipped at BOTH edges with no
-     way to scroll to "Copy config text". */
-  overflow-y: auto;
+  animation: fade .18s var(--ease);
 }
 .modal-inner {
-  background: var(--bg-elev);
-  border: 1px solid var(--line);
-  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid #38352b;
+  border-radius: 16px;
   max-width: 480px;
   width: 100%;
   padding: 24px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  position: relative;
-  /* x hidden keeps the ::before gradient clipped to the corners; y auto lets
-     a dialog taller than the window scroll instead of losing its bottom. */
+  gap: 16px;
+  box-shadow: 0 24px 64px rgba(0,0,0,.5);
+  /* A 600px-tall window is ordinary — a 1366x768 laptop, or any half-tiled
+     window — and the QR dialog is taller than that. */
   overflow: hidden auto;
   max-height: calc(100vh - 48px);
+  animation: rise .22s var(--ease);
 }
-.modal-inner::before {
-  content: '';
-  position: absolute;
-  top: 0; left: 16px; right: 16px;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, var(--amber), transparent);
-}
-.modal-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 4px;
-}
-.modal-head h2 {
-  font-family: 'Instrument Serif', serif;
-  font-weight: 400;
-  font-size: 26px;
-  letter-spacing: -0.01em;
-}
+.modal-small { max-width: 400px; }
+.modal-inner h2 { font: 400 28px/32px var(--serif); }
+.modal-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+@keyframes fade { from { opacity: 0; } }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 .x-btn {
-  background: transparent;
-  border: 1px solid var(--line);
-  color: var(--ink-dim);
-  width: 30px; height: 30px;
-  border-radius: 2px;
-  font-size: 18px;
-  text-transform: none;
-  letter-spacing: 0;
-  cursor: pointer;
-  padding: 0;
-}
-.x-btn:hover { color: var(--terra); border-color: var(--terra); }
-
-/* --- Device manager rows -------------------------------------------------- */
-/* Each row is metadata on the left, a destructive action on the right. The
-   key is long base64, so it gets its own line rather than fighting the name
-   for horizontal space. */
-.device-row {
-  align-items: flex-start;
-  gap: 1rem;
-  padding: 0.7rem 0;
-  border-bottom: 1px solid var(--line);
-}
-.device-row:last-child { border-bottom: 0; }
-.device-row > div:first-child { min-width: 0; flex: 1; }
-.device-row .hint {
-  margin: 0.2rem 0 0;
-  word-break: break-all;
-  font-size: 0.78rem;
-  line-height: 1.5;
-}
-.device-row button { flex: 0 0 auto; }
-
-/* Device names are user data — render them verbatim, no text-transform. */
-.device-name {
-  color: var(--ink);
-  font-size: 0.9rem;
-  text-transform: none;
-  overflow-wrap: anywhere;
-}
-.device-name.is-this { color: var(--amber); font-weight: 600; }
-
-#devices-list { margin: 0.5rem 0 1rem; }
-#trial-card .hint { margin-top: 0.4rem; }
-#trial-status { color: var(--amber); }
-
-/* Kill-switch toggle. Deliberately plain: this is a safety control, and the
-   label has to read as its literal state rather than as decoration. */
-/* A real switch. The browser default checkbox was a white square — the one
-   control in the window that looked like it came from somewhere else, on the
-   one setting where a customer needs to be certain what state they are in. */
-.ks-toggle {
-  display: inline-flex; align-items: center; gap: 10px; cursor: pointer;
-  user-select: none;
-}
-.ks-toggle input {
-  appearance: none; -webkit-appearance: none;
-  position: relative;
-  width: 38px; height: 22px; margin: 0;
-  border-radius: 999px;
-  background: #23211a;
-  border: 1px solid var(--line);
-  cursor: pointer;
-  transition: background .18s ease, border-color .18s ease;
+  width: 36px; height: 36px; padding: 0;
   flex: 0 0 auto;
+  border-color: transparent;
+  background: transparent url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23a8a094' stroke-width='1.5' stroke-linecap='round'%3E%3Cpath d='M18 6 6 18M6 6l12 12'/%3E%3C/svg%3E") center no-repeat;
 }
-.ks-toggle input::after {
-  content: '';
-  position: absolute; top: 2px; left: 2px;
-  width: 16px; height: 16px; border-radius: 50%;
-  background: var(--ink-faint);
-  transition: transform .18s ease, background .18s ease;
-}
-.ks-toggle input:checked {
-  background: rgba(125,143,90,0.28);
-  border-color: var(--moss);
-}
-.ks-toggle input:checked::after {
-  transform: translateX(16px);
-  background: var(--moss);
-}
-.ks-toggle input:focus-visible { box-shadow: var(--focus); }
-.ks-toggle input:disabled { cursor: not-allowed; opacity: .45; }
-.ks-toggle input:disabled + #ks-label { color: var(--ink-faint); }
-#ks-label {
-  font-family: 'JetBrains Mono', monospace; font-size: 12px;
-  letter-spacing: .06em; color: var(--ink-dim); min-width: 22px;
-}
-#ks-hint { margin: .35rem 0 .75rem; min-height: 1em; }
+.x-btn:hover { background-color: var(--raised); }
 
-/* NARROW WINDOWS
-   The GUI is a browser window and people make them small. Measured: the
-   layout is clean down to 400px and breaks at 360, where .status-block's
-   rigid `auto 1fr auto` grid cannot shrink the 148px-min Connect button
-   below its content, so the button left the card and the document scrolled
-   sideways. Below 420px the status card becomes two rows and the region
-   pair stacks, which also stops the selects truncating to "ZUR Zu...". */
-@media (max-width: 420px) {
-  .status-block {
-    grid-template-columns: auto 1fr;
-    row-gap: 16px;
-  }
-  .status-block .btn-large {
-    grid-column: 1 / -1;
-    width: 100%;
-    min-width: 0;
-  }
-  .row { grid-template-columns: 1fr; }
-}
+/* Device manager rows: metadata on the left, a destructive action on the
+   right. Names are user data — rendered verbatim, no text-transform. */
+#devices-list { color: var(--ink-dim); }
+.device-row { padding: 12px 0; }
+.device-row > div:first-child { min-width: 0; flex: 1; }
+.device-row .hint { font: 400 12px/18px var(--mono); overflow-wrap: anywhere; white-space: pre-line; }
+.device-name { color: var(--ink); overflow-wrap: anywhere; margin-bottom: 4px; }
+.device-name.is-this { color: var(--amber); }
 
-/* The QR carried these as inline style attributes, which no stylesheet rule
-   can override — the short-window media query below was silently ignored
-   until they moved here. */
+/* TOP-UP */
+#topup-terms button { flex: 1 1 104px; height: 64px; display: flex; flex-direction: column;
+                      align-items: center; justify-content: center; gap: 4px; }
+#topup-terms .price { font: 400 13px/16px var(--mono); color: var(--ink-dim); }
+#topup-detail { display: flex; flex-direction: column; gap: 16px; }
+.amount { font: 500 18px/24px var(--mono); color: var(--amber); overflow-wrap: anywhere; }
+#topup-status { color: var(--ink-dim); }
+
 #export-qr {
   display: block;
   margin: 0 auto;
   background: #fff;
   padding: 8px;
-  border-radius: 4px;
-  max-width: 340px;
+  border-radius: 12px;
+  max-width: 320px;
   width: 100%;
 }
+/* Shrinking the code on a short window keeps the whole dialog, QR and
+   copy-config fallback both, on screen without hunting for a scrollbar. */
+@media (max-height: 740px) { #export-qr { max-width: 208px; } }
 
-/* A short window is the common laptop case (1366x768 leaves ~650px of
-   viewport). The QR dialog is ~608px tall, so it lost its bottom — and the
-   bottom is the copy-config fallback. Shrinking the code keeps the whole
-   dialog, QR and fallback both, on screen without hunting for a scrollbar;
-   .modal-inner's overflow stays as the backstop below this. */
-@media (max-height: 700px) {
-  #export-qr { max-width: 220px; }
+/* TOAST
+   At the top, over the titlebar: the one band with nothing interactive in it.
+   Filled, so it cannot be mistaken for part of the layout, and never a click
+   target. */
+.toast {
+  position: fixed;
+  top: 12px; left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  background: var(--ink);
+  color: var(--bg);
+  font-weight: 500;
+  padding: 10px 16px;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0,0,0,.5);
+  z-index: 300;
+  animation: toast-in .22s var(--ease);
 }
+.toast.error { background: var(--terra); color: #fff; }
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, -8px); } }
 
-/* NOTICES
-   The service's only channel to a customer: no email address exists, so a
-   renewal warning that is not shown here is not shown anywhere. */
-.notices { display: flex; flex-direction: column; gap: 10px; }
-.notice {
-  background: var(--bg-elev);
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--ink-faint);
-  border-radius: 3px;
-  padding: 14px 16px;
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 4px 12px;
+/* NARROW WINDOWS
+   The GUI is a browser window and people make them small. */
+@media (max-width: 900px) {
+  .columns, .login { grid-template-columns: minmax(0, 1fr); }
+  .login-lede { padding: 24px; }
+  .login-lede h1 { font-size: 36px; line-height: 40px; }
 }
-.notice.warning { border-left-color: var(--amber); }
-.notice.urgent  { border-left-color: var(--terra); }
-.notice h3 {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 12px;
-  letter-spacing: .04em;
-  color: var(--ink);
-  font-weight: 600;
+@media (max-width: 480px) {
+  body { padding: 0 12px 24px; }
+  .status-block { flex-wrap: wrap; padding: 20px 16px 16px; gap: 16px 12px; }
+  .status-label { font-size: 32px; line-height: 36px; }
+  .status-block .btn-large { width: 100%; }
+  .route { padding: 16px; }
+  .mark text { font-size: 26px; }
+  .session { padding: 12px 16px; }
+  .row { grid-template-columns: 1fr; }
 }
-.notice.urgent h3 { color: var(--terra); }
-.notice p {
-  grid-column: 1 / -1;
-  font-size: 13px;
-  color: var(--ink-dim);
-  margin: 0;
-}
-.notice .dismiss {
-  background: transparent;
-  border: 1px solid var(--line);
-  color: var(--ink-faint);
-  border-radius: 2px;
-  font-size: 11px;
-  padding: 4px 10px;
-  align-self: start;
-}
-.notice .dismiss:hover { color: var(--amber); border-color: var(--amber); }
+@media (max-width: 400px) { .btn-grid { grid-template-columns: 1fr; } }
 
-/* A hint that is correcting a claim, not making one. */
-.hint.warn { color: var(--terra); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
