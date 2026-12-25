@@ -179,6 +179,12 @@ func Probe(gateway string, mtu int, timeout time.Duration) Result {
 		res.Verdict, res.Detail = Unknown, "no gateway or MTU to test"
 		return res
 	}
+	// An inner datagram of exactly MTU bytes: IP (20) + UDP (8) + payload.
+	payload := mtu - 28
+	if payload < 64 {
+		res.Verdict, res.Detail = Unknown, "MTU too small to build a probe"
+		return res
+	}
 
 	small, sid := dnsQuery("a.root-servers.net", 0)
 	dst := net.JoinHostPort(gateway, "53")
@@ -200,12 +206,6 @@ func Probe(gateway string, mtu int, timeout time.Duration) Result {
 		return res
 	}
 
-	// An inner datagram of exactly MTU bytes: IP (20) + UDP (8) + payload.
-	payload := mtu - 28
-	if payload < 64 {
-		res.Verdict, res.Detail = Unknown, "MTU too small to build a probe"
-		return res
-	}
 	large, lid := dnsQuery("a.root-servers.net", payload)
 	res.WireSize = mtu + wireOverhead
 	okLarge, err := ask(dst, large, lid, timeout)

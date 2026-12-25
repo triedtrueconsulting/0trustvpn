@@ -161,9 +161,8 @@ try:
         st, s = H.call("GET", "/api/v1/account/status", headers={"X-Account-Token": tok})
         check("the ban took effect in the control plane", st == 403, f"{st} {s}")
         page.click("#acct-detail button:has-text('Unban')")
-        page.wait_for_function(
-            "() => document.querySelector('#acct-detail').innerText.includes('Ban')",
-            timeout=15000)
+        # The exact button: the table's "Banned" heading is there throughout.
+        page.wait_for_selector("#acct-detail button:text-is('Ban')", timeout=15000)
         st, s = H.call("GET", "/api/v1/account/status", headers={"X-Account-Token": tok})
         check("unbanning restores access", st == 200, f"{st} {s}")
 

@@ -145,7 +145,17 @@ jobs:
         working-directory: mobile/android
         run: |
           test ! -e keystore.properties
-          ./gradlew --no-daemon assembleRelease
+          # Maven Central rate-limits GitHub's shared addresses. Gradle keeps
+          # what it fetched, so waiting gets further each time. Any other
+          # failure stops here at once.
+          for wait in 60 180 300 0; do
+              if ./gradlew --no-daemon assembleRelease > gradle.log 2>&1; then
+                  cat gradle.log; break
+              fi
+              cat gradle.log
+              grep -q 'status code 429' gradle.log && [ "$wait" -gt 0 ] || exit 1
+              echo "rate limited; trying again in ${wait}s"; sleep "$wait"
+          done
           v=$(grep -om1 -E '/releases/[0-9.]+/' ../../web/download.html | cut -d/ -f3)
           bt=$(ls -d "$ANDROID_HOME"/build-tools/34.* | tail -n1)
           "$bt/aapt2" dump badging app/build/outputs/apk/release/app-release-unsigned.apk > badging.txt

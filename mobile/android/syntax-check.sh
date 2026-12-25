@@ -70,6 +70,8 @@ for a in kotlin-compiler kotlin-stdlib kotlin-reflect kotlin-script-runtime \
     fetch org/jetbrains/kotlin "$a" "$KOTLIN_VERSION"
 done
 fetch org/jetbrains/intellij/deps trove4j 1.0.20200330
+# Parsing works without this one; generating code does not.
+fetch org/jetbrains annotations 13.0
 # The compiler's own IntelliJ core needs these on the classpath to start.
 fetch org/jetbrains/kotlinx kotlinx-coroutines-core-jvm "$COROUTINES_VERSION"
 fetch org/jetbrains/kotlinx kotlinx-coroutines-core "$COROUTINES_VERSION"

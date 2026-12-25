@@ -85,11 +85,14 @@ def provision(region, ip, wg_port=51820, obfs_port=0, obfs_key="", role="both"):
 
 
 def free_udp_port():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+    """Outside 52000-59999: the relay sends those to the host's own address."""
+    while True:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        if not 52000 <= p <= 59999:
+            return p
 
 
 def wg_echo(port):
