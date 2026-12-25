@@ -19,6 +19,12 @@ func wgStub(t *testing.T) (netip.AddrPort, func()) {
 	if err != nil {
 		t.Fatalf("wg stub: %v", err)
 	}
+	// The kernel can hand out a port in the multi-hop range, which the server
+	// sends to the host's own address instead of loopback.
+	if p := c.LocalAddr().(*net.UDPAddr).Port; p >= entryPortMin && p <= entryPortMax {
+		defer c.Close()
+		return wgStub(t)
+	}
 	go func() {
 		buf := make([]byte, 65535)
 		for {
@@ -367,11 +373,18 @@ func TestFlowTableIsBounded(t *testing.T) {
 
 	// The flows that DID get in still work: refusing new ones must not break
 	// the customers already on the node.
-	conns[0].SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conns[0].Write(pkt); err != nil {
-		t.Fatal(err)
+	// More than one try, because the burst above can overflow a socket buffer
+	// and UDP is allowed to lose this packet too.
+	for try := 0; try < 5; try++ {
+		if _, err = conns[0].Write(pkt); err != nil {
+			t.Fatal(err)
+		}
+		conns[0].SetReadDeadline(time.Now().Add(time.Second))
+		if _, err = conns[0].Read(make([]byte, 65535)); err == nil {
+			break
+		}
 	}
-	if _, err := conns[0].Read(make([]byte, 65535)); err != nil {
+	if err != nil {
 		t.Fatalf("an established flow stopped working once the table filled: %v", err)
 	}
 }

@@ -6,12 +6,12 @@
 Runs on every WireGuard mesh node. Behavior depends on the node's role:
 
   role = "exit" or "both":
-      Poll /api/v1/wg/peers every 30s and reconcile the wg0 peer list with
+      Poll /api/v1/wg/peers every ~5s and reconcile the wg0 peer list with
       `wg syncconf`. These are the nodes that actually terminate client
       WireGuard tunnels and NAT traffic out to the internet.
 
   role = "entry" or "both":
-      Poll /api/v1/wg/forwards?node_id=<id> every 30s and reconcile nftables
+      Poll /api/v1/wg/forwards?node_id=<id> every ~5s and reconcile nftables
       DNAT rules so the right UDP port forwards to the right exit. These
       nodes never see plaintext — they're glorified UDP proxies.
 
@@ -52,7 +52,13 @@ MESH_NETWORK6 = os.environ.get("MESH_NETWORK6", "fd0e:5f7a:c21b::/48")
 # The v6 side of MESH_GATEWAY, same derivation the control plane uses: the
 # gateway's v4 address embedded in the low 32 bits of the ULA prefix.
 MESH_GATEWAY6 = os.environ.get("MESH_GATEWAY6", "")
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "30"))
+# This is how long a customer waits. A device that has just registered, or has
+# just moved here from another region, cannot complete a handshake until this
+# node has fetched its key. At 30 seconds the client had usually given up and
+# told the customer the node was down.
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "5"))
+# Liveness does not need to be that fresh: the control plane allows minutes.
+HEARTBEAT_INTERVAL = int(os.environ.get("HEARTBEAT_INTERVAL", "30"))
 # How much to vary that, as a fraction. A node checks in over its own outbound
 # HTTPS, so the traffic itself gives nothing away — but a request to the same
 # host every 30.00 seconds, forever, is a shape. Anyone watching the node's
@@ -87,6 +93,9 @@ CONTROL_PROXY = os.environ.get("ZTV_CONTROL_PROXY", "").strip()
 # DNAT rules on every poll and multi-hop would work for whichever polled last.
 # The default is unchanged, so a normal one-node box is unaffected.
 NFT_TABLE = os.environ.get("ZTV_NFT_TABLE", "ztv_forward")
+
+# The multi-hop entry range, MULTIHOP_PORT_MIN..MAX in api/main.py.
+ENTRY_PORTS = "52000-59999"
 
 # Tables that predate the rename. Removed on first sync so a node upgrading
 # in place does not keep a stale table around forever.
@@ -392,13 +401,20 @@ def reconcile_routes(peers: list[dict]) -> None:
     except FileNotFoundError:
         log.warning("no `ip` binary — cannot manage peer routes")
         return
+    no_v6 = False
     for dst in sorted(want - have):
+        if no_v6 and ":" in dst:
+            continue
         r = subprocess.run(_ip_cmd(dst) + ["route", "replace", dst, "dev",
                                            WG_IFACE, "proto", ROUTE_PROTO],
                            capture_output=True, text=True)
         if r.returncode != 0:
             log.warning("could not add route %s dev %s: %s",
                         dst, WG_IFACE, r.stderr.strip())
+            # On a host without IPv6 every one of these fails. With a
+            # thousand customers, trying them all again on each change held
+            # the next customer's tunnel up for seconds.
+            no_v6 = no_v6 or ":" in dst
     for dst in sorted(have - want):
         subprocess.run(_ip_cmd(dst) + ["route", "del", dst, "dev", WG_IFACE,
                                        "proto", ROUTE_PROTO],
@@ -505,6 +521,17 @@ def build_nft_ruleset(forwards: list[dict]) -> str:
             f"    udp dport {f['entry_port']} dnat {fam} to {f['exit_endpoint']}")
     lines += [
         "  }",
+        # The same redirect for the obfuscation relay, which runs on this node
+        # and so never passes through prerouting.
+        "  chain output {",
+        "    type nat hook output priority dstnat;",
+    ]
+    for f in forwards:
+        fam = _dnat_family(f["exit_endpoint"])
+        lines.append(f"    fib daddr type local udp dport {f['entry_port']} "
+                     f"dnat {fam} to {f['exit_endpoint']}")
+    lines += [
+        "  }",
         "  chain postrouting {",
         "    type nat hook postrouting priority srcnat;",
         # Masquerade exactly the connections prerouting just DNAT'd.
@@ -519,6 +546,23 @@ def build_nft_ruleset(forwards: list[dict]) -> str:
         # hide from it. `ct status dnat` selects precisely the forwarded
         # flows, whatever ports they landed on.
         "    ct status dnat masquerade",
+        "  }",
+        # An entry port nobody has been given yet. A client starts sending a
+        # few seconds before this node has fetched its rule, and if the kernel
+        # accepts that first packet it remembers the flow as "not translated".
+        # Every retry then matches the remembered flow instead of the new rule,
+        # so the tunnel never comes up. A dropped packet is not remembered.
+        # (Translated packets no longer carry this port when they get here.)
+        # Only NEW flows: the range overlaps the ports this node uses for its
+        # own lookups, and dropping by number alone loses a quarter of the
+        # replies to them.
+        "  chain unassigned {",
+        "    type filter hook input priority filter - 10;",
+        f"    ct state new udp dport {ENTRY_PORTS} drop",
+        "  }",
+        "  chain unassigned_local {",
+        "    type filter hook output priority filter - 10;",
+        f"    ct state new fib daddr type local udp dport {ENTRY_PORTS} drop",
         "  }",
         "}",
     ]
@@ -561,7 +605,11 @@ def reconcile_forwards(forwards: list[dict]) -> None:
 
 def do_exit_sync(state: dict) -> None:
     peers = fetch_peers()
-    h = hash(tuple(sorted((p["public_key"], p["allowed_ips"]) for p in peers)))
+    # The pre-shared key is part of what has to match. Left out, a device that
+    # re-registered with a different one (an app update that adds support, say)
+    # kept its old entry here and could never complete a handshake again.
+    h = hash(tuple(sorted((p["public_key"], p["allowed_ips"],
+                           p.get("preshared_key") or "") for p in peers)))
     if h != state.get("peers_hash"):
         reconcile_peers(peers)
         reconcile_routes(peers)
@@ -576,7 +624,7 @@ def do_entry_sync(state: dict) -> None:
         state["forwards_hash"] = h
 
 
-def heartbeat() -> None:
+def heartbeat() -> bool:
     """
     Tell the control plane we're alive. Best-effort; failures don't block sync.
 
@@ -594,10 +642,12 @@ def heartbeat() -> None:
     )
     try:
         _OPENER.open(req, timeout=5).read()
+        return True
     except Exception as e:
         # Warn, not debug: a heartbeat that never lands means the sweeper
         # eventually marks this node dead and traffic stops being routed here.
         log.warning("heartbeat failed: %s", e)
+        return False
 
 
 def next_interval() -> float:
@@ -631,10 +681,12 @@ def main():
     else:
         log.info("starting meshd: node=%s role=%s control=direct", NODE_ID, role)
     state: dict = {}
+    next_heartbeat = 0.0
 
     while True:
         try:
-            heartbeat()
+            if time.monotonic() >= next_heartbeat and heartbeat():
+                next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
             if role in ("exit", "both"):
                 do_exit_sync(state)
             if role in ("entry", "both"):

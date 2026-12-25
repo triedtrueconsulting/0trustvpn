@@ -32,8 +32,7 @@ type State struct {
 	// single-VPS test deployment. Persisted because the window renders the
 	// multi-hop privacy claim from it, and after a reload it would otherwise
 	// go back to making that claim on a deployment that cannot keep it.
-	SameHost  bool  `json:"same_host,omitempty"`
-	ExpiresAt int64 `json:"expires_at,omitempty"` // hop pair expiry (epoch s)
+	SameHost bool `json:"same_host,omitempty"`
 
 	// MTUOverride: the tunnel MTU this device was told to use, instead of the
 	// one the control plane publishes.

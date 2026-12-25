@@ -62,9 +62,14 @@ This is a meaningful but not complete privacy property. Specifically:
    remain current)**:
    - Switzerland: constitutional right to telecom privacy (Art. 13);
      revised Federal Act on Data Protection (revFADP) effective Sept 2023;
-     no general data-retention mandate; surveillance limited by BÜPF.
-   - Iceland: no general data-retention regime for ISPs/hosts; strong
-     source-protection law (Act 38/2011); IMMI initiative baseline.
+     surveillance governed by BÜPF. Telecommunications providers must keep
+     connection metadata for six months, and the Federal Supreme Court
+     upheld that in 2018 (1C_598/2016, BGE 144 I 126). Whether and how far
+     BÜPF duties reach a VPN operator is a question for Swiss counsel.
+   - Iceland: strong source-protection law (Act 38/2011); IMMI initiative
+     baseline. The Electronic Communications Act (70/2022, Art. 89) is
+     reported to require telecoms providers to keep traffic data for six
+     months; whether it reaches a VPN operator needs Icelandic counsel.
    - Romania: Constitutional Court Decision 440/2014 struck down EU
      Data Retention Directive transposition; no general comms-data
      retention currently in force; long-established privacy-VPN
@@ -201,9 +206,9 @@ advertising anonymity as non-compliant with its own claims.
 
 | Field | Stored? | Where | Retention | Justification |
 |-------|---------|-------|-----------|---------------|
-| Entry node ID | YES | `hop_pairs.entry_node` | 24h (auto-rotated) | Required to allocate UDP port |
-| Exit node ID | YES | `hop_pairs.exit_node` | 24h | Required to route packets |
-| Allocated UDP port | YES | `hop_pairs.entry_port` | 24h | Required for nftables DNAT |
+| Entry node ID | YES | `hop_pairs.entry_node` | Current route only; replaced on every multi-hop connect, deleted with the device | Required to allocate UDP port |
+| Exit node ID | YES | `hop_pairs.exit_node` | Same | Required to route packets |
+| Allocated UDP port | YES | `hop_pairs.entry_port` | Same | Required for nftables DNAT |
 | Customer's traffic content | NO | — | — | Entry node literally cannot decrypt (WG is e2e to exit) |
 | Customer's traffic destinations | NO | — | — | Exit decrypts but does not log |
 
@@ -317,7 +322,7 @@ attacker plus up to 254 people who share their prefix, which on a mobile
 carrier or a university is a lot of customers.
 
 We keep the truncation and skip the jail. The web tier is rate-limited where
-the full address exists but is never written down: six nginx `limit_req_zone`
+the full address exists but is never written down: seven nginx `limit_req_zone`
 zones (tightest on signup at 5r/m and the trial at 3r/m), and the admin
 login's own counter in `api/admin.py`, keyed on source and attempted
 username, held in memory and swept. Neither writes an address anywhere.
@@ -411,7 +416,8 @@ swapon --show
 
 ### 5.4 The control channel, and what routing it over Tor does and does not do
 
-Every mesh node checks in with the control plane every ~30 seconds.
+Every mesh node checks in with the control plane every ~5 seconds, because
+that is how long a customer who has just connected waits to be let in.
 `ZTV_POLL_JITTER` varies that interval, which hides the **cadence** — nobody
 picks a metronome out of netflow. It does nothing about the **destination**.
 Each node opens a regular connection to the same control-plane address, so a
@@ -601,7 +607,7 @@ at all as a result. An auditor reconciling this table against the schema in
 | `accounts` | Token hash, plan, expiry | Deleted 30 days after expiry — the refund window in terms.html §4; unpaid signups deleted after 7 days |
 | `devices` | Pubkey + customer label | Released 7 days after the account expires; deleted with the account |
 | `invoices` | Amount, status, checkout URL | Deleted with the account; failed invoices GC'd after 30 days |
-| `hop_pairs` | Entry/exit node refs, port | 24h auto-rotation |
+| `hop_pairs` | Entry/exit node refs, port | Current route only: rewritten on every multi-hop connect, deleted on a single-hop connect or with the device |
 | `mesh_nodes` | Node ID, pubkey, public IP | Persistent for static nodes; ephemeral nodes pruned 1h after last heartbeat |
 | `provision_tokens` | Token hash + region/role | Burned on use; row deleted 24h after that |
 | `trial_grants` | A random nonce we generated | 24h — long enough that a solved stamp cannot be reused, then gone. Detached from the account before the account is deleted, so a stamp cannot be redeemed twice |
@@ -704,7 +710,7 @@ journalctl -u 0trust-api --since "1 hour ago" \
 ## 8. Backups
 
 The control-plane SQLite database **is** backed up — encrypted, off-host,
-on a nightly schedule (`scripts/backup.sh` → `age`-encrypted, pushed
+on an hourly schedule (`scripts/backup.sh` → `age`-encrypted, pushed
 off-site). This is an operational necessity: the database is the only
 record that a given (hashed) token has paid through a given expiry date.
 Without backups, losing the host would forfeit every customer's paid
@@ -740,7 +746,9 @@ Backup security properties:
   cleartext snapshot is shredded immediately after encryption
 - Stored off the control-plane host (the host that has the data shouldn't
   be the only host that has the backup)
-- Rotated: 7 daily, 4 weekly, 12 monthly
+- Rotated: 24 hourly, 7 daily, 4 weekly; off-site copies are deleted after
+  35 days. So a deleted account is gone from every backup within five weeks,
+  which is what privacy.html §8 says
 - Restore procedure documented and practiced quarterly (`docs/DR.md`)
 
 Out of scope of 0trust's claim:
@@ -839,7 +847,7 @@ document. If one fails, the claim above it is the one that needs answering.
 | `db-no-plaintext-token` | No plaintext token columns anywhere |
 | `db-no-customer-ip` | No IP-address column anywhere |
 | `db-no-private-key` | No customer private-key column |
-| `db-hop-pairs-ttl` | All hop_pairs have non-null expires_at |
+| `db-hop-pairs-current` | Only the current route of a registered device is kept |
 | `db-failed-invoices-gc` | No failed invoices older than 30d |
 
 **§4. WEB-TIER (nginx) LOGS**
@@ -936,10 +944,10 @@ The operator is required to declare these proactively:
 2. **The systemd journal default retention is 7 days.** Apart from
    ephemeral nodes (where it's volatile), control-plane logs persist 7
    days, including any operational error messages.
-3. **Hop-pair rotation only happens every 24h by default.** A motivated
-   adversary observing 24h of traffic on one entry can still correlate.
-   Customers wanting tighter rotation should `0trust rotate` manually
-   or set the timer to 1h.
+3. **A multi-hop pair does not rotate by itself.** It changes on every
+   connect and on `0trust rotate`, and otherwise stays for as long as the
+   tunnel does. An adversary watching both ends can correlate traffic by
+   timing and volume, and rotating would not stop that.
 4. **A seized mesh node still learns the customers routed through it.**
    `/wg/peers` is scoped: a node receives only the public keys and mesh IPs
    of devices actually routed through it, so one node's PSK no longer

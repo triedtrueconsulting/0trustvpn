@@ -46,12 +46,15 @@ mobile/android/captures/
 # project.yml is the reviewable source of the same information.
 mobile/ios/0trust.xcodeproj/
 mobile/ios/build/
+# fetch-wireguard.sh writes this, at a pinned commit.
+mobile/ios/vendor/
 mobile/ios/DerivedData/
 mobile/ios/*.xcworkspace/
 **/xcuserdata/
 
 # ─── Installer outputs ───
 installer/linux/deb/out/
+installer/linux/nfpm/out/
 installer/linux/appimage/out/
 installer/windows/*.msi
 installer/windows/obj/

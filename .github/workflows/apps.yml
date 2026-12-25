@@ -1,0 +1,411 @@
+# Builds every client app the download page links, from one commit, and tries
+# each one on the system it is for.
+#
+# UNSIGNED, on purpose, and it must stay that way here: this workflow reads no
+# secrets and holds no key. The PGP signature over SHA256SUMS and the APK's
+# signature are both made on the operator's own machine by
+# scripts/sign-release.sh. It publishes nothing either - the output is one
+# workflow artifact, "release", laid out as releases/<version>/ expects.
+name: apps
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'client/**'
+      - 'installer/**'
+      - 'mobile/**'
+      - 'scripts/release.sh'
+      - 'tests/desktop/**'
+      - 'web/download.html'
+      - '.github/workflows/apps.yml'
+
+concurrency:
+  group: apps-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The branch itself, not GitHub's throwaway merge commit: build-info.txt
+  # names the rev, and nobody can check out a rev that no branch holds.
+  REV: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  # ------------------------------------------------------------- Windows ----
+  windows:
+    name: Windows MSI (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64,   go: amd64, runner: windows-2025 }
+          - { arch: arm64, go: arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Git for Windows rewrites LF to CRLF on checkout. The client embeds its
+      # GUI's html/css/js, so that alone yields a different 0trust.exe.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REV }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache-dependency-path: client/go.sum
+
+      # v5, not newer: v6+ carries the Open Source Maintenance Fee. See
+      # installer/windows/build.ps1, which refuses to run against it.
+      - name: Install WiX
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "could not install WiX" }
+
+      # The download page is the one source for the version.
+      - name: Read the version the download page offers
+        run: |
+          $page = Get-Content web/download.html -Raw
+          if ($page -notmatch '/releases/([0-9.]+)/') { throw "web/download.html links no release" }
+          "VERSION=$($Matches[1])" >> $env:GITHUB_ENV
+          "MSI=0trust-$($Matches[1])-${{ matrix.arch }}.msi" >> $env:GITHUB_ENV
+
+      - name: Build
+        run: ./installer/windows/build.ps1 -Version $env:VERSION -Arch ${{ matrix.arch }} -UnsignedOnPurpose
+
+      # Building is not evidence that it installs.
+      - name: Install it, run it, uninstall it
+        run: |
+          $msi = (Resolve-Path "installer/windows/$env:MSI").Path
+          $exe = "$env:ProgramFiles\0trust\0trust.exe"
+          function Invoke-Msi($verb) {
+              $p = Start-Process msiexec -Wait -PassThru -ArgumentList `
+                  "$verb `"$msi`" /qn /norestart /l*v `"$env:RUNNER_TEMP\msi$($verb.Trim('/')).log`""
+              if ($p.ExitCode -ne 0) { throw "msiexec $verb exited $($p.ExitCode)" }
+          }
+          Invoke-Msi '/i'
+          $want = (Get-FileHash "client/dist/0trust-windows-${{ matrix.go }}.exe").Hash
+          if ((Get-FileHash $exe).Hash -ne $want) { throw "installed client is not the one built" }
+          & $exe version
+          if ($LASTEXITCODE -ne 0) { throw "installed client does not run" }
+          $gui = Start-Process $exe gui -PassThru
+          Start-Sleep 5
+          $r = Invoke-WebRequest http://127.0.0.1:51827/ -SkipHttpErrorCheck
+          Stop-Process $gui
+          if ($r.StatusCode -ne 200) { throw "the GUI answered $($r.StatusCode)" }
+          Start-Sleep 2
+          Invoke-Msi '/x'
+          foreach ($p in $exe, "$env:ProgramData\0trust") {
+              if (Test-Path $p) { throw "$p survived the uninstall" }
+          }
+
+      - name: Upload installer logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msi-logs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/msi*.log
+          if-no-files-found: ignore
+
+      # Lets the release job prove the MSI carries the same client as the raw
+      # .exe offered beside it.
+      - name: Record the client inside
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item "installer/windows/$env:MSI" out/
+          (Get-FileHash "client/dist/0trust-windows-${{ matrix.go }}.exe").Hash.ToLower() |
+              Out-File -NoNewline -Encoding ascii out/client-windows-${{ matrix.go }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-msi-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+
+  # ------------------------------------------------------------- Android ----
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REV }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build the release APK
+        working-directory: mobile/android
+        shell: bash
+        run: |
+          test ! -e keystore.properties
+          # Maven Central rate-limits GitHub's shared addresses, sometimes for
+          # longer than a job can wait. Then use Google's copy of it. Any other
+          # failure stops here at once.
+          if ! ./gradlew --no-daemon assembleRelease 2>&1 | tee gradle.log; then
+              grep -q 'status code 429' gradle.log || exit 1
+              echo "rate limited; using Google's mirror of Maven Central"
+              mkdir -p ~/.gradle/init.d
+              cat > ~/.gradle/init.d/central-mirror.gradle <<'EOF'
+          def swap = { repos -> repos.withType(MavenArtifactRepository).configureEach {
+              if (it.url.host == 'repo.maven.apache.org')
+                  it.url = 'https://maven-central.storage-download.googleapis.com/maven2'
+          } }
+          settingsEvaluated { s ->
+              swap(s.pluginManagement.repositories)
+              swap(s.dependencyResolutionManagement.repositories)
+          }
+          EOF
+              ./gradlew --no-daemon assembleRelease
+          fi
+          v=$(grep -om1 -E '/releases/[0-9.]+/' ../../web/download.html | cut -d/ -f3)
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/34.* | tail -n1)
+          "$bt/aapt2" dump badging app/build/outputs/apk/release/app-release-unsigned.apk > badging.txt
+          grep -E '^(package|native-code|targetSdk)' badging.txt
+          grep -q "versionName='$v'" badging.txt \
+              || { echo "::error::the APK's version is not the download page's $v"; exit 1; }
+          mkdir out
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "out/0trust-$v-unsigned.apk"
+          # The release build is minified and the debug one is not, so only a
+          # signed copy of THIS file shows whether it starts. Throwaway key,
+          # never uploaded.
+          keytool -genkeypair -alias t -keyalg RSA -keysize 2048 -validity 2 -dname CN=test \
+              -keystore /tmp/t.jks -storepass throwaway -keypass throwaway
+          "$bt/zipalign" -f -p 4 out/*.apk /tmp/a.apk
+          "$bt/apksigner" sign --ks /tmp/t.jks --ks-pass pass:throwaway --out /tmp/test.apk /tmp/a.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-android
+          path: mobile/android/out/
+          if-no-files-found: error
+      - name: Start it on an emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          img='system-images;android-34;default;x86_64'
+          (yes || true) | sdkmanager "emulator" "platform-tools" "$img" >/dev/null
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"; mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n t -k "$img" --device pixel_6
+          emulator -avd t -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect >/tmp/emu.log 2>&1 &
+          timeout 300 adb wait-for-device
+          timeout 300 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+          adb install /tmp/test.apk
+          adb logcat -c
+          adb shell am start -W -n vpn.zerotrust.app/.MainActivity
+          sleep 15
+          mkdir -p shots; adb exec-out screencap -p > shots/android.png
+          adb logcat -d > shots/logcat.txt
+          if grep -A30 'FATAL EXCEPTION' shots/logcat.txt; then echo "::error::the app crashed"; exit 1; fi
+          adb shell pidof vpn.zerotrust.app
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-test
+          path: shots/
+          if-no-files-found: ignore
+
+  # ----------------------------------------------------------------- iOS ----
+  # Not a release artifact: iOS installs nothing Apple has not signed. This
+  # answers the one question that needs a Mac and no Apple account - whether
+  # the app and its tunnel extension compile.
+  ios:
+    name: iOS compile
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REV }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache: false
+      - name: Compile for a device, without signing
+        working-directory: mobile/ios
+        run: |
+          brew install xcodegen bash >/dev/null
+          xcodebuild -version
+          ./fetch-wireguard.sh
+          xcodegen generate
+          set -o pipefail
+          xcodebuild build -project 0trust.xcodeproj -scheme 0trust -configuration Release \
+              -destination 'generic/platform=iOS' -derivedDataPath build/dd \
+              CODE_SIGNING_ALLOWED=NO 2>&1 | tee build.log \
+              | grep -E 'error:|warning: .*0trust/|BUILD|PhaseScriptExecution|fatal' || true
+          grep -q 'BUILD SUCCEEDED' build.log || { tail -n 60 build.log; exit 1; }
+
+  # ------------------------------------------------- everything together ----
+  release:
+    name: Release files
+    needs: [windows, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REV }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache-dependency-path: client/go.sum
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/parts
+      # Signing turns -unsigned.apk into the linked name, so that one link is
+      # expected to be unmet. Any other is a file the page promises and this
+      # did not build.
+      - name: Assemble
+        run: |
+          mkdir staging
+          cp "$RUNNER_TEMP"/parts/*.msi "$RUNNER_TEMP"/parts/*.apk staging/
+          v=$(grep -om1 -E '/releases/[0-9.]+/' web/download.html | cut -d/ -f3)
+          echo "V=$v" >> "$GITHUB_ENV"
+          RELEASE_UNSIGNED=1 ALLOW_PARTIAL=1 ./scripts/release.sh "$v"
+          cd "releases/$v"
+          for f in $(grep -oE "/releases/$v/[A-Za-z0-9._+-]+" ../../web/download.html | sed 's|.*/||' | sort -u); do
+              case "$f" in "0trust-$v.apk"|SHA256SUMS.asc|pubkey.asc) continue ;; esac
+              [ -e "$f" ] || { echo "::error::the download page links $f and nothing built it"; exit 1; }
+          done
+          for a in amd64 arm64; do
+              [ "$(sha256sum < "0trust-$v-windows-$a.exe" | cut -d' ' -f1)" = \
+                "$(cat "$RUNNER_TEMP/parts/client-windows-$a.txt")" ] \
+                  || { echo "::error::the $a MSI carries a different client from the .exe"; exit 1; }
+          done
+          { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: releases/
+          if-no-files-found: error
+
+  # --------------------------------------------- run the result for real ----
+  # Opens real tunnels, to two nodes in turn. Everything else in this workflow
+  # stops at "it starts", and the client was wrong on every desktop in ways
+  # that never showed there. tests/desktop/connect.py says what it proves.
+  desktop:
+    name: Connect (${{ matrix.os }}-${{ matrix.arch }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: darwin,  arch: arm64, runner: macos-15 }
+          - { os: darwin,  arch: amd64, runner: macos-15-intel }
+          - { os: windows, arch: amd64, runner: windows-2025 }
+          - { os: windows, arch: arm64, runner: windows-11-arm }
+          - { os: linux,   arch: amd64, runner: ubuntu-24.04 }
+          - { os: linux,   arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REV }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache: false
+      - uses: actions/download-artifact@v4
+        with: { name: release, path: release }
+
+      - name: Start it and open its window
+        run: |
+          b=$(ls "$PWD"/release/*/0trust-[0-9]*-${{ matrix.os }}-${{ matrix.arch }}*); chmod +x "$b"
+          echo "CLIENT=$b" >> "$GITHUB_ENV"
+          "$b" version
+          "$b" gui & sleep 5
+          curl -fsS -o /dev/null http://127.0.0.1:51827/ && echo "GUI answers"
+          kill %1
+
+      - name: Install WireGuard (macOS)
+        if: matrix.os == 'darwin'
+        run: brew install wireguard-tools
+      - name: Install WireGuard (Linux)
+        if: matrix.os == 'linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy wireguard-tools
+      - name: Install WireGuard (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $base = 'https://download.wireguard.com/windows-client/'
+          $msi = [regex]::Matches((Invoke-WebRequest $base).Content, 'wireguard-${{ matrix.arch }}-[0-9.]+\.msi').Value |
+              Sort-Object -Unique { [version]($_ -replace '.*-([0-9.]+)\.msi', '$1') } | Select-Object -Last 1
+          if (-not $msi) { throw "no WireGuard installer listed at $base" }
+          Invoke-WebRequest "$base$msi" -OutFile "$env:RUNNER_TEMP\$msi"
+          $sig = Get-AuthenticodeSignature "$env:RUNNER_TEMP\$msi"
+          if ($sig.Status -ne 'Valid') { throw "$msi is not validly signed" }
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList "/i `"$env:RUNNER_TEMP\$msi`" /qn DO_NOT_LAUNCH=1"
+          if ($p.ExitCode -ne 0) { throw "msiexec exited $($p.ExitCode)" }
+
+      # Without [standard]: its accelerators have no Windows-on-ARM wheels, and
+      # the control plane here is a fixture.
+      - name: Install what the control plane needs
+        run: |
+          sed 's/\[standard\]//' api/requirements.txt > "$RUNNER_TEMP/req.txt"
+          python -m pip install -q -r "$RUNNER_TEMP/req.txt"
+
+      - name: Connect, change region, disconnect
+        timeout-minutes: 8
+        env: { PYTHONUTF8: '1' }
+        run: |
+          sudo=(); [ "${{ matrix.os }}" = windows ] || sudo=(sudo env "PATH=$PATH" PYTHONUTF8=1)
+          "${sudo[@]}" "$(command -v python)" tests/desktop/connect.py "$CLIENT"
+
+  linux:
+    name: Linux install (${{ matrix.image }}, ${{ matrix.runner }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: ['debian:12', 'debian:13', 'ubuntu:22.04', 'ubuntu:24.04', 'fedora:latest', 'opensuse/tumbleweed', 'archlinux:latest']
+        exclude:
+          # No official ARM image, and no ARM package on the page.
+          - { runner: ubuntu-24.04-arm, image: 'archlinux:latest' }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: release }
+      # The commands download.html gives, against the distro's real
+      # repositories, so a dependency that does not exist there fails here.
+      - run: |
+          cat > t.sh <<'S'
+          set -eu
+          d=$(uname -m); case $d in x86_64) g=amd64 ;; *) g=arm64 ;; esac
+          cd /r
+          case "$IMAGE" in
+            debian*|ubuntu*) apt-get update -qq; apt-get install -y ./0trust_*_$g.deb ;;
+            fedora*)         dnf install -y ./0trust-*.$d.rpm ;;
+            opensuse*)       zypper -n install --allow-unsigned-rpm openresolv ./0trust-*.$d.rpm ;;
+            archlinux*)      pacman -Sy --noconfirm; pacman -U --noconfirm ./0trust-*.pkg.tar.zst ;;
+          esac
+          0trust version
+          command -v wg-quick
+          # Without it wg-quick refuses our config and no tunnel comes up.
+          command -v resolvconf
+          0trust gui >/tmp/gui.log 2>&1 & sleep 4
+          bash -c 'exec 3<>/dev/tcp/127.0.0.1/51827; printf "GET / HTTP/1.0\r\nHost: 127.0.0.1:51827\r\n\r\n" >&3; head -n1 <&3' | grep 200
+          S
+          docker run --rm -e IMAGE='${{ matrix.image }}' -v "$PWD/t.sh:/t.sh" -v "$(ls -d "$PWD"/*/):/r" \
+              '${{ matrix.image }}' sh /t.sh

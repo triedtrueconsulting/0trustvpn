@@ -1,13 +1,15 @@
 # 0trust VPN — Linux installers
 
-Two distribution formats, both producing the same binary plus a desktop launcher entry:
+Four distribution formats, all carrying the same binary; the packages add a desktop launcher entry:
 
 | Format | Best for | Output |
 |--------|----------|--------|
-| **`.deb`** | Debian, Ubuntu, Mint, Pop!_OS, elementary — anything Debian-derived | `0trust_0.1.0_amd64.deb`, `0trust_0.1.0_arm64.deb` |
-| **AppImage** | Anything else: Fedora, Arch, openSUSE, NixOS, etc. | `0trust-0.1.0-x86_64.AppImage` |
+| **`.deb`** | Debian, Ubuntu, Mint, Pop!_OS, elementary — anything Debian-derived | `0trust_0.1.0_amd64.deb`, `0trust_0.1.0_arm64.deb`, `0trust_0.1.0_armhf.deb` (32-bit Raspberry Pi OS) |
+| **`.rpm`** | Fedora, openSUSE | `0trust-0.1.0-1.x86_64.rpm`, `0trust-0.1.0-1.aarch64.rpm` |
+| **Arch package** | Arch and derivatives | `0trust-0.1.0-1-x86_64.pkg.tar.zst` |
+| **AppImage** | Anything else: NixOS, Void, etc. | `0trust-0.1.0-x86_64.AppImage` |
 
-For RPM-based distros that want a native package, `alien` converts the .deb cleanly; or a future iteration can add an `.rpm` builder.
+The `.rpm` is unsigned as an RPM. `dnf install ./file.rpm` accepts that and says it skipped the check; plain `rpm -i` on a current Fedora refuses it. `test_release.py` covers the checksums; the installs themselves were tried by hand (Fedora 45 with dnf, Arch with pacman, Fedora with a stand-in for `wireguard-tools`, Arch with the dependency check skipped), so repeat that when `nfpm.yaml` changes.
 
 ```
 installer/linux/
@@ -16,6 +18,9 @@ installer/linux/
 │   ├── 0trust.desktop    Desktop launcher entry
 │   ├── 0trust.svg        Application icon
 │   └── copyright         Debian copyright file
+├── nfpm/
+│   ├── build.sh          Build the .rpms and the Arch package; fetches a pinned nfpm
+│   └── nfpm.yaml         Package description for both
 ├── appimage/
 │   └── build.sh          Build AppImage; auto-fetches appimagetool
 └── README.md             (this file)
@@ -23,20 +28,23 @@ installer/linux/
 
 ## Build
 
-Both scripts read pre-built Go binaries from `client/dist/`. Build those first:
+All three scripts read pre-built Go binaries from `client/dist/`. Build those first:
 
 ```bash
 cd client
-make linux           # produces dist/0trust-linux-amd64 + dist/0trust-linux-arm64
+make linux           # produces dist/0trust-linux-{amd64,arm64,armv6}
 cd ..
 ```
 
 Then:
 
 ```bash
-# .deb (amd64 + arm64 in one run)
+# .deb (amd64 + arm64 + armhf in one run)
 sudo apt-get install -y dpkg-dev       # one-time
 ./installer/linux/deb/build.sh
+
+# .rpm + Arch package (needs only Go)
+./installer/linux/nfpm/build.sh
 
 # AppImage (x86_64)
 ./installer/linux/appimage/build.sh
@@ -45,7 +53,7 @@ sudo apt-get install -y dpkg-dev       # one-time
 ARCH=aarch64 ./installer/linux/appimage/build.sh
 ```
 
-Outputs land in `installer/linux/{deb,appimage}/out/`.
+Outputs land in `installer/linux/{deb,nfpm,appimage}/out/`.
 
 ## What the .deb does
 
@@ -53,7 +61,8 @@ Outputs land in `installer/linux/{deb,appimage}/out/`.
 - Installs the desktop entry at `/usr/share/applications/0trust.desktop` so 0trust appears in the application menu under Network/Security
 - Installs the SVG icon at `/usr/share/icons/hicolor/scalable/apps/0trust.svg`
 - Depends on `wireguard-tools` (so `wg`, `wg-quick` are available)
-- Recommends `wireguard` (the kernel-module package; not strictly required on 5.6+ kernels which have WireGuard in mainline)
+- Depends on a `resolvconf` command, which `wg-quick` needs for the config's DNS line, and links it to `resolvectl` on Ubuntu 22.04, which has the resolver but not the name
+- Does not pull in the `wireguard` package: kernels since 5.6 have WireGuard built in, and where no installed kernel package says so, apt picks a whole new kernel to satisfy it
 - Refreshes the icon + desktop cache in `postinst` so the launcher appears immediately without a logout
 
 After install, customers can:
@@ -124,6 +133,9 @@ For the 0.1.0 launch, publish:
 
 - [ ] `0trust_0.1.0_amd64.deb` + `.asc`
 - [ ] `0trust_0.1.0_arm64.deb` + `.asc`
+- [ ] `0trust_0.1.0_armhf.deb` + `.asc`
+- [ ] `0trust-0.1.0-1.x86_64.rpm`, `0trust-0.1.0-1.aarch64.rpm` + `.asc`
+- [ ] `0trust-0.1.0-1-x86_64.pkg.tar.zst` + `.asc`
 - [ ] `0trust-0.1.0-x86_64.AppImage` + `.asc`
 - [ ] `0trust-0.1.0-aarch64.AppImage` + `.asc` (optional; depends on demand)
 

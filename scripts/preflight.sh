@@ -144,8 +144,7 @@ $(w="$(grep -hoP '^WALLET_BTC=\K.*' "$ENVFILE" 2>/dev/null | tail -1)"
   else
     rc=0; ./scripts/check-wallet.sh --count 1 "$w" >/dev/null 2>&1 || rc=$?
     case "$rc" in
-      0) if [[ "$w" == [xyz]pub* ]]; then echo ok
-         else echo warn; fi ;;   # a bare address works, but is reused for everyone
+      0) echo ok ;;
       3) echo "WALLET_BTC is not the wallet pinned in scripts/wallet.pin — a truncated or wrong-account paste looks exactly like this" ;;
       *) echo "WALLET_BTC does not derive — run scripts/check-wallet.sh to see why" ;;
     esac

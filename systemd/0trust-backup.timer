@@ -1,9 +1,9 @@
 [Unit]
-Description=Nightly 0trust control plane backup
+Description=Hourly 0trust control plane backup
 
 [Timer]
-OnCalendar=*-*-* 03:30:00
-RandomizedDelaySec=15min
+OnCalendar=hourly
+RandomizedDelaySec=5min
 Persistent=true
 
 [Install]
