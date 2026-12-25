@@ -86,9 +86,7 @@ def stalled():
         print(run("netstat", "-rn")[:4000], flush=True)
         for name in ("0trust ", "wg-quick ", "networksetup ", "wireguard-go "):
             run("pkill", "-f", name)
-        if sys.platform == "darwin":
-            for service in run("networksetup", "-listallnetworkservices").splitlines()[1:]:
-                run("networksetup", "-setdnsservers", service, "Empty")
+        restore_dns()
     finally:
         os._exit(1)
 
@@ -98,31 +96,41 @@ def interfaces():
     return p.stdout.split()
 
 
-def keep_loopback():
-    """
-    Put 127.0.0.1 back on lo0 whenever wg-quick moves it.
-
-    On macOS wg-quick routes the node's address through the real gateway, so
-    the tunnel cannot capture its own packets. Our nodes are on 127.0.0.1, and
-    a customer's never is: here that cuts off the nodes and the control plane.
-    """
-    while True:
-        p = subprocess.run(["route", "-n", "get", "127.0.0.1"],
-                           text=True, capture_output=True)
-        if "interface: lo0" not in p.stdout:
-            for args in (["delete", "-inet", "127.0.0.1"],
-                         ["add", "-inet", "127.0.0.1", "-interface", "lo0"]):
-                subprocess.run(["route", "-q", "-n", *args], capture_output=True)
-        time.sleep(0.2)
+def dns_settings():
+    """What each network service on a Mac is set to resolve with."""
+    if sys.platform != "darwin":
+        return {}
+    def ask(*args):
+        return subprocess.run(["networksetup", *args], text=True, capture_output=True,
+                              timeout=30).stdout.splitlines()
+    return {s: [l for l in ask("-getdnsservers", s) if " " not in l] or ["Empty"]
+            for s in ask("-listallnetworkservices")[1:] if not s.startswith("*")}
 
 
-if sys.platform == "darwin":
-    threading.Thread(target=keep_loopback, daemon=True).start()
+def restore_dns():
+    for service, servers in DNS_BEFORE.items():
+        subprocess.run(["networksetup", "-setdnsservers", service, *servers], timeout=30)
+
 
 tmp = H.tempdir("0trust-desktop-")
 db = os.path.join(tmp, "db.sqlite")
 ENV = {**os.environ, "HOME": tmp, "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
        "APPDATA": tmp, "ZTV_API_BASE": H.API}
+DNS_BEFORE = dns_settings()
+
+if sys.platform == "darwin":
+    # wg-quick routes the node's address through the real gateway, so the tunnel
+    # cannot capture its own packets. Our nodes are on 127.0.0.1, where that
+    # cuts off the nodes and the control plane, and a customer's never is. Hide
+    # those two calls from it. Undoing them instead made wg-quick, which watches
+    # for route changes, redo them for as long as the tunnel was up.
+    shim = os.path.join(tmp, "bin")
+    os.mkdir(shim)
+    with open(os.path.join(shim, "route"), "w") as f:
+        f.write('#!/bin/sh\ncase " $* " in *" monitor "*|*" get "*) ;; '
+                '*" 127.0.0.1 "*) exit 0 ;; esac\nexec /sbin/route "$@"\n')
+    os.chmod(f.name, 0o755)
+    ENV["PATH"] = shim + os.pathsep + ENV["PATH"]
 
 peer_bin = os.path.join(tmp, "wgpeer.exe" if WINDOWS else "wgpeer")
 subprocess.run(["go", "build", "-o", peer_bin, "."], cwd=os.path.join(HERE, "wgpeer"),
@@ -170,6 +178,9 @@ try:
     time.sleep(2)
     check("and no tunnel is left", interfaces() == [], str(interfaces()))
     check("and the node no longer answers", who_answers() == "")
+    after = dns_settings()
+    check("and the DNS settings are back as they were", after == DNS_BEFORE,
+          f"{DNS_BEFORE} became {after}")
     code, out = client("status")
     tunnel = next((l for l in out.splitlines() if l.strip().startswith("tunnel")), "")
     check("status says the tunnel is down", code == 0 and "down" in tunnel, tunnel)
@@ -186,6 +197,8 @@ finally:
             for conf in ("/etc/wireguard/0trust0.conf", "/usr/local/etc/wireguard/0trust0.conf"):
                 if os.path.exists(conf):
                     subprocess.run(["wg-quick", "down", conf])
+    if dns_settings() != DNS_BEFORE:
+        restore_dns()
     for p in peers:
         p.kill()
     H.shutdown()

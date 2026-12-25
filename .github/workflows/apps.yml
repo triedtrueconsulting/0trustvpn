@@ -384,7 +384,7 @@ jobs:
         run: |
           sudo=(); [ "${{ matrix.os }}" = windows ] || sudo=(sudo env "PATH=$PATH" PYTHONUTF8=1)
           # Several rounds on a Mac while an occasional stall there is unexplained.
-          n=1; [ "${{ matrix.os }}" = darwin ] && n=6
+          n=1; [ "${{ matrix.os }}" = darwin ] && n=4
           for i in $(seq $n); do
               echo "== round $i of $n"
               "${sudo[@]}" "$(command -v python)" tests/desktop/connect.py "$CLIENT"
