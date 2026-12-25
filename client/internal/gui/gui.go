@@ -937,7 +937,7 @@ func handleTrial(w http.ResponseWriter, r *http.Request) {
 	}
 
 	base := strings.TrimRight(st.APIBase, "/")
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: api.Transport}
 
 	resp, err := client.Get(base + "/api/v1/trial/challenge")
 	if err != nil {
@@ -1159,7 +1159,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	base := strings.TrimRight(st.APIBase, "/")
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: api.Transport}
 	resp, err := client.Get(base + "/api/v1/config")
 	if err != nil {
 		writeErr(w, 502, "could not reach the server: "+err.Error())

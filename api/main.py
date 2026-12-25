@@ -540,7 +540,9 @@ def allocate_mesh_ip(conn) -> str:
     network = ipaddress.ip_network(MESH_NETWORK)
     used = {row["mesh_ip"] for row in conn.execute("SELECT mesh_ip FROM devices")}
     used.add(str(network.network_address))  # reserve .0
-    used.add(str(network.network_address + 1))  # reserve .1 (gateway)
+    # .1 is every node's gateway. A one-box test install also puts .2 and .3
+    # on itself, and its first two customers were given those addresses.
+    used.update(str(network.network_address + n) for n in (1, 2, 3))
     for host in network.hosts():
         candidate = str(host)
         if candidate not in used:

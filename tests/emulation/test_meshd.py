@@ -36,7 +36,7 @@ MESH_ENV = {
     "CONTROL_URL": H.API, "NODE_API_PSK": H.NODE_PSK,
     "NODE_ID": "zur-01", "NODE_ROLE": "both",
     "WG_PRIVKEY": f"{TMP}/wg/wg0.key",
-    "POLL_INTERVAL": "1",
+    "POLL_INTERVAL": "1", "HEARTBEAT_INTERVAL": "1",
 }
 proc = None
 try:

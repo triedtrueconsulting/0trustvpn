@@ -144,7 +144,8 @@ try:
     # reads the deployment's own configuration, so the floor has to be set up
     # rather than assumed.
     _floor_env = {"ZTV_PAYMENT_PROVIDER": "watch",
-                  "WALLET_BTC": "zpub-placeholder-not-parsed-here"}
+                  "WALLET_BTC": H.account_zpub_from_mnemonic(
+                      " ".join(["abandon"] * 11 + ["about"]))}
     _saved = {k: os.environ.get(k) for k in
               ("WALLET_BTC", "WALLET_ZEC", "MONERO_WALLET_RPC",
                "ZTV_PAYMENT_PROVIDER")}

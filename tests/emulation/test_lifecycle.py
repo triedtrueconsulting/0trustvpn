@@ -93,6 +93,8 @@ try:
     _, cs = H.call("GET", "/api/v1/account/status",
                    headers={"X-Account-Token": bc["token"]})
     check("but an expired account does read 0", cs["days_remaining"] == 0, cs)
+    check("and says expired before the hourly sweep has run",
+          cs["status"] == "expired", cs)
     cc.close()
 
     # ================= 2. DEVICE REGISTRATION =================

@@ -429,6 +429,15 @@ func main() {
           "DynamicUser=yes" in unit and "CAP_NET_ADMIN" not in unit,
           "this parses bytes from strangers; it must not hold meshd's "
           "privileges over wg, nftables and routing")
+    user = re.search(r"^User=(.+)$", unit, re.M)
+    check("under a name systemd will allocate",
+          user is not None and not user.group(1)[0].isdigit(),
+          "a dynamic user whose name starts with a digit is refused, and the "
+          "relay then never starts")
+    enrol = [l.strip() for l in open(os.path.join(
+        H.REPO, "scripts", "node-enroll.sh")) if not l.lstrip().startswith("#")]
+    check("and enrolment starts it, since an unmet condition is never retried",
+          any("--no-block restart 0trust-obfs.service" in l for l in enrol))
     check("and it is given no writable path anywhere",
           "ProtectSystem=strict" in unit and "ReadWritePaths" not in unit,
           "the relay holds no state across a restart and must never record "

@@ -824,6 +824,37 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   `cdn-realip-not-wildcard` refuses a forgeable trust list. docs/DEPLOY.md
   carries the DNS records, the cache rules and the proxy-the-API decision.
 
+- **ufw drops forwarded packets, so every node opens forwarding in ufw too.**
+  An accept in our own nftables table does not help: every table on the hook
+  votes and one drop wins. `ztv_ufw_open_forwarding` edits ufw's
+  before.rules; without it a node handshakes, answers DNS, looks healthy and
+  carries nothing.
+
+- **The obfuscation relay's packets must not enter the tunnel they carry.** On
+  Linux the relay sets `wg.RelayMark` and the config sets the same FwMark; on
+  macOS and Windows the node's address is left out of AllowedIPs. Only
+  `transport.Config` writes a client config, and only `wg.Apply` puts one in
+  force: `wg-quick up` does nothing when the interface already exists.
+
+- **`Down()` also cleans up after a tunnel that died on its own.**
+  `wg-quick down` refuses to run without the interface, which left the kill
+  switch blocking a customer who had been told "not connected".
+
+- **The client opens a new connection for every API request** (`api.Transport`).
+  A kept-alive one stays on the route it was opened on and hangs once the
+  tunnel changes.
+
+- **meshd polls every 5s and heartbeats every 30s.** A new device waits for
+  the poll, so it has to stay well under the client's 30s handshake wait.
+  Polling has its own nginx zone (`mesh`).
+
+- **A refresh keeps a node's key, a reboot does not.** `node-enroll.sh` keeps a
+  key it finds on tmpfs, and the control plane keeps the node's customers when
+  the key is unchanged.
+
+- **Backups are hourly and nothing older than five weeks is kept**, on the box
+  or off it. privacy.html §8 and AUDIT.md §8 promise that.
+
 - **Every box patches itself, and nothing reboots itself.**
   `install_auto_updates` configures unattended-upgrades on the control plane
   and every node. A RAM-only node is built so nobody logs in, and "nobody logs

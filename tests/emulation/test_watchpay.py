@@ -734,6 +734,24 @@ try:
     finally:
         fake_explorer.reset()
 
+    print("\n[last] a restored backup does not hand out paid addresses again")
+    # The counter lives in the database, so a restore winds it back.
+    fake_explorer.pay(prov.address_for(0, "BTC"), 1_000)
+    fake_explorer.pay(prov.address_for(1, "BTC"), 1_000, confirmed=False)
+    sql("UPDATE address_index SET next = 0 WHERE chain = 'btc'")
+    st, acct = H.call("POST", "/api/v1/account", {"months": 1})
+    check("the next invoice skips both", st == 200
+          and invoice(acct["invoice_id"])["derivation_index"] == 2, acct)
+    fake_explorer.reset()
+
+    print("\n[plain] a plain address is not a wallet")
+    # Every invoice after the first sale settled on the money already there.
+    plain = pay_mod.WatchOnlyProvider(
+        xpub="bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu")
+    check("BTC is not offered", "BTC" not in plain.supported(), plain.supported())
+    ok, why = plain.health()
+    check("and the dashboard says why", not ok and "extended public" in why, why)
+
 finally:
     srv.shutdown(); wsrv.shutdown(); H.shutdown()
     print(f"\n  {len(PASS)} passed, {len(FAIL)} failed")

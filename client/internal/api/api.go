@@ -23,12 +23,24 @@ type Client struct {
 	HTTP    *http.Client
 }
 
+// Transport opens a new connection for every request. The app stays running
+// while the tunnel comes up, moves and goes down, and a connection opened
+// before that is stuck on the old route: the next request used it, waited the
+// full timeout and failed, so changing region right after connecting did not
+// work.
+var Transport = func() http.RoundTripper {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DisableKeepAlives = true
+	return t
+}()
+
 func New(baseURL, token string) *Client {
 	return &Client{
 		BaseURL: baseURL,
 		Token:   token,
 		HTTP: &http.Client{
-			Timeout: 20 * time.Second,
+			Timeout:   20 * time.Second,
+			Transport: Transport,
 		},
 	}
 }
