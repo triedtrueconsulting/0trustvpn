@@ -267,8 +267,7 @@ private struct RoutingCard: View {
             .tint(.ztInk)
 
             Text(state.isMultihop
-                 ? "Multi-hop: entry decrypts nothing; exit never sees your IP. "
-                   + "The pair rotates every 24h."
+                 ? "Multi-hop: entry decrypts nothing; exit never sees your IP."
                  : "Single-hop: one node terminates your tunnel and routes to "
                    + "the internet.")
                 .font(.ztBody).foregroundColor(.ztInkDim)

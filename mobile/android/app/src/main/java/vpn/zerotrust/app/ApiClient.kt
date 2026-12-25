@@ -64,7 +64,6 @@ const val SUPPORTS_PSK = true
     val multihop: Boolean = false,
     @SerialName("entry_node") val entryNode: String? = null,
     @SerialName("exit_node")  val exitNode:  String? = null,
-    @SerialName("expires_at") val expiresAt: Long? = null,
     // Set when the control plane resolved entry and exit to the same machine:
     // a single-VPS test deployment wearing three region codes. The route is
     // real, the privacy property multi-hop exists for is not, and the app has

@@ -150,7 +150,6 @@ function render() {
   // Multi-hop details card
   if (state.multihop && state.tunnel_up) {
     $('hop-details').classList.remove('hidden');
-    $('kv-rotates').textContent = formatRotate(state.hop_expires_at);
   } else {
     $('hop-details').classList.add('hidden');
   }
@@ -262,15 +261,6 @@ function drawRoute() {
   }
 }
 
-function formatRotate(ts) {
-  if (!ts) return '—';
-  const diffMs = ts * 1000 - Date.now();
-  if (diffMs <= 0) return 'due now';
-  const hrs = Math.floor(diffMs / 3600000);
-  const mins = Math.floor((diffMs % 3600000) / 60000);
-  return hrs ? `in ${hrs}h ${mins}m` : `in ${mins}m`;
-}
-
 // With a tunnel up, a different choice in the menus is an offer to move to it,
 // not something that has already happened.
 function updateSwitch() {
@@ -301,7 +291,7 @@ function updateRouteHint() {
     return;
   }
   el.textContent =
-    'Multi-hop: entry decrypts nothing; exit never sees your IP. The pair rotates every 24h.';
+    'Multi-hop: entry decrypts nothing; exit never sees your IP.';
   el.classList.remove('warn');
 }
 
