@@ -110,6 +110,7 @@ h2 { font: 500 14px/20px var(--sans); color: var(--ink); }
   transition: background-color .18s var(--ease);
 }
 .status-light.connected { background: var(--moss-text); }
+.status-light.blocked { background: var(--terra); }
 .status-light.busy { background: var(--amber); }
 /* Motion only while something is actually in progress. */
 .status-light.busy::after {

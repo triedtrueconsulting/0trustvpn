@@ -383,9 +383,8 @@ try:
         page.wait_for_selector("#settings-groups label:has(.dim)", timeout=15000)
         # The rule is `gap: .5ch`. An earlier version of this comment blamed a
         # 0px reading on webfont metrics not existing yet, and waited on
-        # document.fonts. That was wrong: this page loads no webfonts at all —
-        # document.fonts is empty and its status reads 'loaded' from the first
-        # frame, so that wait was vacuous and the check kept failing.
+        # document.fonts. That was wrong: the page loaded no webfonts then, so
+        # that wait was vacuous and the check kept failing.
         #
         # What reads as 0 is a probe that measured nothing. getBoundingClientRect
         # returns a zero box for anything not being rendered, and two zero

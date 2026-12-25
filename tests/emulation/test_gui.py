@@ -217,7 +217,9 @@ try:
         page.click("#toggle-btn")
         if IS_ROOT:
             page.wait_for_function(
-                "() => document.getElementById('status-text').textContent.trim() !== 'Disconnected'",
+                # "Connecting" is on the way, not an outcome.
+                "() => !['Disconnected', 'Connecting'].includes("
+                "document.getElementById('status-text').textContent.trim())",
                 timeout=45000)
             st = page.inner_text("#status-text").strip()
             check("status leaves Disconnected", st != "Disconnected", st)
@@ -256,6 +258,36 @@ try:
             check("and the 3s poll does not undo the choice",
                   page.input_value("#exit-select") == "rey")
             page.select_option("#exit-select", "")
+        # An interface that exists is not a tunnel that works. The state is
+        # painted by hand here because the difference is one the stubs cannot
+        # produce: up, with no node answering.
+        def paint(**kw):
+            return page.evaluate("""(kw) => {
+              const real = state;
+              state = {...real, entry_region: 'zur', exit_region: '', ...kw};
+              routeTouched = false; render();
+              const out = {
+                text: document.getElementById('status-text').textContent,
+                sub: document.getElementById('status-sub').textContent,
+                line: document.getElementById('route-line').classList.contains('live'),
+                button: document.getElementById('toggle-btn').textContent};
+              document.getElementById('entry-select').value = 'rey';
+              document.getElementById('entry-select').dispatchEvent(new Event('change'));
+              out.offers = !document.getElementById('switch-row').classList.contains('hidden');
+              state = real; routeTouched = false; render();
+              return out;
+            }""", kw)
+        dead = paint(tunnel_up=True, tunnel_live=False)
+        check("a tunnel no node answers is never called connected",
+              "onnected" not in dead["text"] and not dead["line"]
+              and "blocked" in dead["sub"], dead)
+        check("and can still be taken down", dead["button"] == "Disconnect", dead)
+        good = paint(tunnel_up=True, tunnel_live=True)
+        check("one that answers is", good["text"] == "Connected" and good["line"], good)
+        check("choosing another route while up offers to switch", good["offers"], good)
+        down = paint(tunnel_up=False, tunnel_live=False)
+        check("with no tunnel there is nothing to switch from",
+              not down["offers"] and down["text"] == "Disconnected", down)
         check("every live region is marked",
               page.locator("#route-marks .mark").count() == 4,
               page.locator("#route-marks .mark").count())

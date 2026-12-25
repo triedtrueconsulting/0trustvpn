@@ -15,6 +15,14 @@ let routeTouched = false;    // a region menu was changed since the last connect
 let busy = false;            // a connect, disconnect or rotate is in flight
 let regionNames = {};        // code -> "Zurich, CH", from the control plane
 
+// tunnel_up means the network interface exists. tunnel_live means a node has
+// answered recently, so traffic is really getting through. Only the second may
+// be called connected. An older client does not send it.
+function isLive() {
+  if (!state || !state.tunnel_up) return false;
+  return state.tunnel_live === undefined ? true : !!state.tunnel_live;
+}
+
 // ---------------------------------------------------------------------------
 // API helpers
 // ---------------------------------------------------------------------------
@@ -103,18 +111,27 @@ function render() {
   const text = $('status-text');
   const sub = $('status-sub');
   light.classList.toggle('busy', busy);
-  light.classList.toggle('connected', !!state.tunnel_up && !busy);
-  if (state.tunnel_up) {
+  light.classList.toggle('connected', isLive() && !busy);
+  light.classList.toggle('blocked', !!state.tunnel_up && !isLive() && !busy);
+  if (busy) {
+    // The words belong to whoever called setBusy until it finishes.
+  } else if (state.tunnel_up && !isLive()) {
+    text.textContent = 'Nothing is getting through';
+    sub.textContent = 'The server is not answering, so your traffic is blocked '
+      + 'rather than sent in the clear. Pick another route, or disconnect.';
+    $('toggle-btn').textContent = 'Disconnect';
+    $('toggle-btn').classList.add('connected');
+  } else if (state.tunnel_up) {
     text.textContent = 'Connected';
     sub.textContent = state.multihop
       ? `Multi-hop, ${place(state.entry_region)} to ${place(state.exit_region)}`
       : `Single-hop through ${place(state.entry_region) || 'an unknown region'}`;
-    if (!busy) $('toggle-btn').textContent = 'Disconnect';
+    $('toggle-btn').textContent = 'Disconnect';
     $('toggle-btn').classList.add('connected');
   } else {
     text.textContent = 'Disconnected';
     sub.textContent = 'No tunnel';
-    if (!busy) $('toggle-btn').textContent = 'Connect';
+    $('toggle-btn').textContent = 'Connect';
     $('toggle-btn').classList.remove('connected');
   }
 
@@ -127,6 +144,7 @@ function render() {
     $('exit-select').value = state.exit_region || '';
   }
   updateRouteHint();
+  updateSwitch();
   drawRoute();
 
   // Multi-hop details card
@@ -213,7 +231,7 @@ function mark(at, label, name, role, cls) {
 let drawn = '';
 
 function drawRoute() {
-  const live = !!(state && state.tunnel_up);
+  const live = isLive();
   // A live tunnel shows where traffic is going, not what the menus say.
   const entry = live ? state.entry_region : $('entry-select').value;
   const exit = (live ? state.exit_region : $('exit-select').value) || '';
@@ -253,6 +271,15 @@ function formatRotate(ts) {
   return hrs ? `in ${hrs}h ${mins}m` : `in ${mins}m`;
 }
 
+// With a tunnel up, a different choice in the menus is an offer to move to it,
+// not something that has already happened.
+function updateSwitch() {
+  const differs = !!(state && state.tunnel_up) &&
+    ($('entry-select').value !== (state.entry_region || '') ||
+     $('exit-select').value !== (state.exit_region || ''));
+  $('switch-row').classList.toggle('hidden', !differs);
+}
+
 function updateRouteHint() {
   const exit = $('exit-select').value;
   const el = $('route-hint');
@@ -288,7 +315,8 @@ function toast(msg, kind = 'info') {
   el.textContent = msg;
   el.className = 'toast' + (kind === 'error' ? ' error' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 3500);
+  toastTimer = setTimeout(() => el.classList.add('hidden'),
+    kind === 'error' ? 10000 : 3500);   // an error is a sentence to read
 }
 
 // ---------------------------------------------------------------------------
@@ -452,22 +480,11 @@ $('logout-btn').addEventListener('click', async () => {
 
 $('toggle-btn').addEventListener('click', async () => {
   if (busy) return;
-  setBusy(state.tunnel_up ? 'Disconnecting…' : 'Connecting…');
+  if (!state.tunnel_up) return connect('Connecting…');
+  setBusy('Disconnecting…');
   try {
-    if (state.tunnel_up) {
-      await api('/api/disconnect', { method: 'POST' });
-      toast('Disconnected');
-    } else {
-      const body = {
-        region: $('entry-select').value,
-        exit_region: $('exit-select').value,
-      };
-      const r = await api('/api/connect', { method: 'POST', body: JSON.stringify(body) });
-      routeTouched = false;
-      ksPending = false;   // this tunnel was built with the current setting
-      obPending = false;
-      toast(r.multihop ? `Connected, ${r.entry_node} to ${r.exit_node}` : 'Connected');
-    }
+    await api('/api/disconnect', { method: 'POST' });
+    toast('Disconnected');
   } catch (e) {
     toast(e.message, 'error');
   } finally {
@@ -475,6 +492,31 @@ $('toggle-btn').addEventListener('click', async () => {
     await refresh();
   }
 });
+
+$('switch-btn').addEventListener('click', () => connect('Switching…'));
+
+// Also how a running tunnel moves to another route.
+async function connect(label) {
+  if (busy) return;
+  // The request returns once a node has answered, which is usually seconds
+  // and can be half a minute. Say what the wait is for.
+  setBusy(label, 'Waiting for the server to answer. This can take up to 30 seconds.');
+  try {
+    const r = await api('/api/connect', { method: 'POST', body: JSON.stringify({
+      region: $('entry-select').value,
+      exit_region: $('exit-select').value,
+    }) });
+    routeTouched = false;
+    ksPending = false;   // this tunnel was built with the current setting
+    obPending = false;
+    toast(r.multihop ? `Connected, ${r.entry_node} to ${r.exit_node}` : 'Connected');
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    setBusy('');
+    await refresh();
+  }
+}
 
 $('rotate-btn').addEventListener('click', async () => {
   if (busy) return;
@@ -494,21 +536,31 @@ $('rotate-btn').addEventListener('click', async () => {
   }
 });
 
-$('entry-select').addEventListener('change', () => { routeTouched = true; drawRoute(); });
+$('entry-select').addEventListener('change', () => {
+  routeTouched = true;
+  updateSwitch();
+  drawRoute();
+});
 $('exit-select').addEventListener('change', () => {
   routeTouched = true;
   updateRouteHint();
+  updateSwitch();
   drawRoute();
 });
 
 // Label the button with what is happening and hold it, so a second click
 // cannot start a second connect while the first is still waiting on a
 // handshake.
-function setBusy(label) {
+function setBusy(label, detail) {
   busy = !!label;
   const btn = $('toggle-btn');
-  btn.disabled = $('rotate-btn').disabled = busy;
-  if (busy) btn.textContent = label;
+  btn.disabled = $('rotate-btn').disabled = $('switch-btn').disabled = busy;
+  $('entry-select').disabled = $('exit-select').disabled = busy;
+  if (busy) {
+    btn.textContent = label;
+    $('status-text').textContent = label.replace('…', '');
+    $('status-sub').textContent = detail || '';
+  }
   $('status-light').classList.toggle('busy', busy);
 }
 

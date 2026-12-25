@@ -84,7 +84,9 @@ proxy/                            Visitor web proxy (/surf):
                                   guards.py (the security argument),
                                   rewrite.py, server.py
 tests/emulation/                  Full-stack suite: boots the product, drives it
-web/                              Landing + status/download/help/audit/privacy/
+web/                              (site.css is the shared look, map.svg the route
+                                  chart, img/ real app screenshots)
+                                  Landing + status/download/help/audit/privacy/
                                   terms/security + trial.html (free-trial signup)
                                   + renew.html (top up an existing token)
                                   + proxy.html / crypto-vpn.html (the two
@@ -304,8 +306,18 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   tunnel, and the app sits at "connecting" with nothing naming the cause.
 - **Design system:** warm-dark palette
   `--bg #0c0c0a  --ink #f4ede0  --amber #d4a574  --terra #c44536  --moss #7d8f5a  --line #2a2820`.
-  Fonts: Instrument Serif (headings), JetBrains Mono (technical/labels),
-  IBM Plex Sans (body). Dark-only product.
+  Fonts: Instrument Serif (headings), JetBrains Mono (things compared
+  character by character: tokens, addresses, commands — not labels),
+  IBM Plex Sans (everything else). Weights 400 and 500. Dark-only product.
+  One look across the website (`web/site.css`), the desktop window
+  (`gui/assets/app.css`) and Android (`Theme.kt`, faces bundled in `res/font`):
+  quiet neutral surfaces, one accent, and one rich element, the ROUTE CHART.
+  A dashed line is a route only selected; solid amber is a tunnel that is up —
+  never draw a solid line for a tunnel that is not. "You" sits in the Atlantic
+  because no client knows where the customer is. `web/map.svg` and
+  `gui/assets/map.svg` are one file twice (test_site.py compares them);
+  `RouteChart.kt` carries the same geometry. `web/img/` holds screenshots of
+  the shipped interfaces: retake them when the interfaces change.
 
 ## Architecture invariants (things that must stay true)
 

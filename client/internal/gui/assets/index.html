@@ -103,6 +103,10 @@
           <p class="hint" id="route-hint">
             Single-hop: one node terminates your tunnel and routes to the internet.
           </p>
+          <!-- Only while a tunnel is up and the menus name a different route. -->
+          <div id="switch-row" class="hidden">
+            <button id="switch-btn" class="btn-primary">Switch to this route</button>
+          </div>
         </div>
 
         <!-- Only while a multi-hop tunnel is up. Which countries it uses is
