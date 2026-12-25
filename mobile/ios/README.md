@@ -14,7 +14,7 @@ Everything below about what is verified, and what is not, is meant literally.
 ```bash
 cd mobile/ios
 ./build.sh --check                                    # runs anywhere, no Mac
-brew install xcodegen                                 # on the Mac
+brew install xcodegen go                              # on the Mac
 ./build.sh --version 0.1.0 --build 1 --team <TEAMID>
 ```
 
@@ -31,7 +31,7 @@ of the deliberately-unsigned Windows MSI.
 To work in the IDE instead:
 
 ```bash
-xcodegen generate && open 0trust.xcodeproj
+./fetch-wireguard.sh && xcodegen generate && open 0trust.xcodeproj
 ```
 
 The `.xcodeproj` is generated and deliberately not committed: a `project.pbxproj`
