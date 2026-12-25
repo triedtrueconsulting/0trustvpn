@@ -143,19 +143,28 @@ jobs:
           java-version: '17'
       - name: Build the release APK
         working-directory: mobile/android
+        shell: bash
         run: |
           test ! -e keystore.properties
-          # Maven Central rate-limits GitHub's shared addresses. Gradle keeps
-          # what it fetched, so waiting gets further each time. Any other
+          # Maven Central rate-limits GitHub's shared addresses, sometimes for
+          # longer than a job can wait. Then use Google's copy of it. Any other
           # failure stops here at once.
-          for wait in 60 180 300 0; do
-              if ./gradlew --no-daemon assembleRelease > gradle.log 2>&1; then
-                  cat gradle.log; break
-              fi
-              cat gradle.log
-              grep -q 'status code 429' gradle.log && [ "$wait" -gt 0 ] || exit 1
-              echo "rate limited; trying again in ${wait}s"; sleep "$wait"
-          done
+          if ! ./gradlew --no-daemon assembleRelease 2>&1 | tee gradle.log; then
+              grep -q 'status code 429' gradle.log || exit 1
+              echo "rate limited; using Google's mirror of Maven Central"
+              mkdir -p ~/.gradle/init.d
+              cat > ~/.gradle/init.d/central-mirror.gradle <<'EOF'
+          def swap = { repos -> repos.withType(MavenArtifactRepository).configureEach {
+              if (it.url.host == 'repo.maven.apache.org')
+                  it.url = 'https://maven-central.storage-download.googleapis.com/maven2'
+          } }
+          settingsEvaluated { s ->
+              swap(s.pluginManagement.repositories)
+              swap(s.dependencyResolutionManagement.repositories)
+          }
+          EOF
+              ./gradlew --no-daemon assembleRelease
+          fi
           v=$(grep -om1 -E '/releases/[0-9.]+/' ../../web/download.html | cut -d/ -f3)
           bt=$(ls -d "$ANDROID_HOME"/build-tools/34.* | tail -n1)
           "$bt/aapt2" dump badging app/build/outputs/apk/release/app-release-unsigned.apk > badging.txt
