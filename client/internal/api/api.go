@@ -261,8 +261,23 @@ func (c *Client) Status() (*Status, error) {
 	return &s, c.do("GET", "/api/v1/account/status", nil, &s)
 }
 
+// maxDeviceName is the control plane's limit, in characters.
+const maxDeviceName = 64
+
+// deviceName makes a name the control plane will accept. It is usually the
+// machine's hostname, which on macOS can run past the limit, and refusing to
+// connect over a label the customer never typed helps nobody.
+func deviceName(name string) string {
+	r := []rune(name)
+	if len(r) == 0 {
+		return "unnamed"
+	}
+	return string(r[:min(len(r), maxDeviceName)])
+}
+
 func (c *Client) Register(req RegisterReq) (*RegisterResp, error) {
 	req.SupportsPSK = supportsPSK
+	req.DeviceName = deviceName(req.DeviceName)
 	var r RegisterResp
 	return &r, c.do("POST", "/api/v1/wg/register", req, &r)
 }

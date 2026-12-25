@@ -19,6 +19,12 @@ func wgStub(t *testing.T) (netip.AddrPort, func()) {
 	if err != nil {
 		t.Fatalf("wg stub: %v", err)
 	}
+	// The kernel can hand out a port in the multi-hop range, which the server
+	// sends to the host's own address instead of loopback.
+	if p := c.LocalAddr().(*net.UDPAddr).Port; p >= entryPortMin && p <= entryPortMax {
+		defer c.Close()
+		return wgStub(t)
+	}
 	go func() {
 		buf := make([]byte, 65535)
 		for {
