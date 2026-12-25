@@ -42,6 +42,12 @@ jobs:
             api/requirements.txt
             api/requirements-dev.txt
 
+      # Kotlin 2.0.20 crashes on the newer Java that ubuntu-latest defaults to.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Install control-plane deps
         run: pip install -r api/requirements-dev.txt
 

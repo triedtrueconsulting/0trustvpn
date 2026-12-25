@@ -84,6 +84,14 @@ echo "[2/2] parsing $(ls "$SRC"/*.kt | wc -l) files"
 java -cp "$CACHE/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
      -d "$(mktemp -d)" -nowarn "$SRC"/*.kt >"$LOG" 2>&1 || true
 
+# A compiler that crashed read nothing, so it found no errors either.
+if grep -qE '^(exception: |Exception in thread|Error: )' "$LOG"; then
+    echo "FAIL: the Kotlin compiler crashed, so nothing was checked:"
+    grep -E '^(exception: |Exception in thread|Error: )' "$LOG" | head -3
+    echo "Kotlin $KOTLIN_VERSION needs Java 17 or 21; this is $(java -version 2>&1 | grep -m1 version)"
+    exit 1
+fi
+
 # Anything the parser itself rejected. Resolution failures (and the inference
 # errors they cascade into) are expected without the Android SDK.
 SYNTAX="$(grep -iE 'error: (expecting|unexpected|unbalanced|unclosed|illegal|too many characters)' "$LOG" || true)"

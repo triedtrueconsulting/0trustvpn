@@ -782,8 +782,10 @@ fun main(args: Array<String>) {
                    f"app's sources: "
                    f"{(r.stdout + r.stderr).strip()[-300:]}")
         else:
+            log = r.stdout + r.stderr
+            why = re.findall(r"^(?:exception: |Caused by: |.*error: ).*", log, re.M)
             check("the app's transport compiles on a plain JVM", compiled,
-                  (r.stdout + r.stderr)[-600:])
+                  "\n          ".join(why[:6]) or log[-600:])
 
         if compiled:
             # Reuse the Go relay and WireGuard stub from section [4], both
