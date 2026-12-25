@@ -457,9 +457,7 @@ func handleLogout(w http.ResponseWriter, r *http.Request) {
 	if st, err := config.Load(); err == nil {
 		transport.Stop(st)
 	}
-	if wg.IsUp() {
-		_ = wg.Down()
-	}
+	_ = wg.Down()
 	if err := config.Clear(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -840,9 +838,7 @@ func handleRemoveDevice(w http.ResponseWriter, r *http.Request) {
 	// no longer resolves it, so keeping it would make the next connect look
 	// like a stranger's key. Drop it and tear the tunnel down.
 	if req.Pubkey == st.PublicKey {
-		if wg.IsUp() {
-			_ = wg.Down()
-		}
+		_ = wg.Down()
 		st.PrivateKey, st.PublicKey, st.InterfaceIP = "", "", ""
 		st.EntryRegion, st.ExitRegion, st.ExpiresAt = "", "", 0
 		if err := st.Save(); err != nil {

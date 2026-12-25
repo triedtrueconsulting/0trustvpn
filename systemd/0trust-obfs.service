@@ -4,7 +4,8 @@ After=network-online.target 0trust-node-enroll.service
 Wants=network-online.target
 # The relay's key and port come from enrolment. Starting before that file
 # exists would fail-restart in a loop and fill the journal with nothing
-# useful; requiring it means the unit simply waits.
+# useful. An unmet condition is a skip, not a wait: node-enroll.sh starts
+# this unit itself once the file is there.
 ConditionPathExists=/etc/0trust/obfs.env
 
 [Service]

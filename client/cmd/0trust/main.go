@@ -319,9 +319,9 @@ func cmdLogin(args []string) error {
 func cmdLogout() error {
 	if wg.IsUp() {
 		fmt.Println("disconnecting first…")
-		if err := requireRoot(); err == nil {
-			_ = wg.Down()
-		}
+	}
+	if err := requireRoot(); err == nil {
+		_ = wg.Down()
 	}
 	if err := config.Clear(); err != nil {
 		return err
@@ -1000,12 +1000,15 @@ func cmdDisconnect() error {
 		_ = st.Save()
 		fmt.Println("✓ obfuscation relay stopped")
 	}
-	if !wg.IsUp() {
-		fmt.Println("⊘ not connected")
-		return nil
-	}
+	// Down even when nothing is up: a tunnel that died on its own leaves its
+	// firewall and routing rules behind, and they keep the machine offline.
+	up := wg.IsUp()
 	if err := wg.Down(); err != nil {
 		return err
+	}
+	if !up {
+		fmt.Println("⊘ not connected")
+		return nil
 	}
 	fmt.Println("✓ tunnel down")
 	return nil

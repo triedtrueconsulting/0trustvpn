@@ -18,6 +18,7 @@ func Up() error {
 	if IsUp() {
 		return nil
 	}
+	clearLeftovers()
 	_, err := run("wg-quick", "up", quickName())
 	return err
 }
@@ -87,9 +88,11 @@ func syncconf(text string) error {
 	return err
 }
 
-// Down tears the tunnel down. Idempotent.
+// Down tears the tunnel down, including what a tunnel that died on its own
+// left behind. Idempotent.
 func Down() error {
 	if !IsUp() {
+		clearLeftovers()
 		return nil
 	}
 	_, err := run("wg-quick", "down", quickName())

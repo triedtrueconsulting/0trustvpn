@@ -198,4 +198,12 @@ chmod 644 "$STATE_DIR/enrol.state"
 ZTV_ROOT="$ROOT" ZTV_LIBDIR="$LIBDIR" ZTV_MESH_GATEWAY="$MESH_GATEWAY" \
     "${ZTV_RUNTIME_APPLY:-$LIBDIR/node-runtime-apply.sh}"
 
+# The relay is skipped, not queued, when obfs.env is missing as it is about to
+# start, and nothing tries again. So a boot where the first enrolment attempt
+# failed came back with working WireGuard and no relay until somebody logged
+# in. --no-block: the unit is ordered after this one, so waiting would hang.
+if [[ "$OBFS_PORT" != "0" ]]; then
+    systemctl --no-block restart 0trust-obfs.service >/dev/null 2>&1 || true
+fi
+
 log "ready — meshd starts next"

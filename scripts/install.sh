@@ -2435,6 +2435,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
     # operator switching to watch-only in the dashboard does not also have to
     # remember to start a timer.
     systemctl enable --now 0trust-poll.timer
+    systemctl enable nginx >/dev/null 2>&1 || true
     systemctl reload nginx || systemctl restart nginx
 
     # Prove the control plane actually answers before saying it is up.
