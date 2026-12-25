@@ -311,7 +311,7 @@ jobs:
 
       - name: Start it and open its window
         run: |
-          b=$(ls "$PWD"/release/*/0trust-*-${{ matrix.os }}-${{ matrix.arch }}*); chmod +x "$b"
+          b=$(ls "$PWD"/release/*/0trust-[0-9]*-${{ matrix.os }}-${{ matrix.arch }}*); chmod +x "$b"
           echo "CLIENT=$b" >> "$GITHUB_ENV"
           "$b" version
           "$b" gui & sleep 5
