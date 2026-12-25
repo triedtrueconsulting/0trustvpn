@@ -17,11 +17,11 @@ installer/windows/
 
 ## Build without a Windows PC
 
-`.github/workflows/windows-msi.yml` runs `build.ps1` on a GitHub-hosted Windows
-runner, installs and uninstalls the result, and leaves the MSI as the
-`windows-msi` artifact on the run. It is unsigned and the workflow holds no
-keys: add the MSI to the release, then run `scripts/sign-release.sh` on the
-machine that has the release key.
+`.github/workflows/apps.yml` runs `build.ps1` on GitHub-hosted Windows runners
+(x64 and arm64), installs, runs and uninstalls each result, and puts both MSIs
+in the run's `release` artifact with every other client app. Nothing in it is
+signed and the workflow holds no keys: `scripts/sign-release.sh` does that on
+the machine that has the release key.
 
 ## Prerequisites (build host)
 
