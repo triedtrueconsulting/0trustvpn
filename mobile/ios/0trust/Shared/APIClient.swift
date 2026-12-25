@@ -197,7 +197,7 @@ actor APIClient {
     static let defaultBase = URL(string: "https://0trustvpn.com")!
 
     private let base: URL
-    private let session: URLSession
+    private let config: URLSessionConfiguration
 
     init(base: URL = APIClient.defaultBase) {
         self.base = base
@@ -207,7 +207,7 @@ actor APIClient {
         // The control plane is the one host this app talks to and it is
         // reached over TLS. Nothing here should ever be cached to disk.
         cfg.urlCache = nil
-        self.session = URLSession(configuration: cfg)
+        self.config = cfg
     }
 
     // MARK: Calls
@@ -335,6 +335,11 @@ actor APIClient {
     private func sendNoContent(_ method: String, _ path: String,
                                token: String?, body: [String: Any]? = nil) async throws -> Data {
         let req = try request(method, path, token: token, body: body)
+        // A session per request, so no connection outlives a tunnel change. One
+        // opened before the tunnel moved is stuck on the old route, and the
+        // next request on it would wait out the timeout.
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
         let data: Data, resp: URLResponse
         do {
             (data, resp) = try await session.data(for: req)

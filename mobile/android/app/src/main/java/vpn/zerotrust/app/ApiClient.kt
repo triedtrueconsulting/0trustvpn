@@ -3,6 +3,7 @@ package vpn.zerotrust.app
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -152,6 +153,10 @@ class ApiClient(private val baseUrl: String, private val token: String) {
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
+        // Keep no idle connections. One opened before the tunnel came up, or
+        // before it moved to another node, is stuck on the old route, and the
+        // next request on it would wait out the read timeout.
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
         .build()
 
     private val json = Json {
