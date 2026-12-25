@@ -23,12 +23,24 @@ type Client struct {
 	HTTP    *http.Client
 }
 
+// Transport opens a new connection for every request. The app stays running
+// while the tunnel comes up, moves and goes down, and a connection opened
+// before that is stuck on the old route: the next request used it, waited the
+// full timeout and failed, so changing region right after connecting did not
+// work.
+var Transport = func() http.RoundTripper {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DisableKeepAlives = true
+	return t
+}()
+
 func New(baseURL, token string) *Client {
 	return &Client{
 		BaseURL: baseURL,
 		Token:   token,
 		HTTP: &http.Client{
-			Timeout: 20 * time.Second,
+			Timeout:   20 * time.Second,
+			Transport: Transport,
 		},
 	}
 }
@@ -213,7 +225,6 @@ type RegisterResp struct {
 	Multihop     bool     `json:"multihop"`
 	EntryNode    string   `json:"entry_node"`
 	ExitNode     string   `json:"exit_node"`
-	ExpiresAt    int64    `json:"expires_at"`
 	// SameHost is set when the control plane resolved entry and exit to the
 	// same machine — a single-VPS test deployment. The route is real; the
 	// privacy property multi-hop exists for is not, and the client says so
@@ -249,8 +260,23 @@ func (c *Client) Status() (*Status, error) {
 	return &s, c.do("GET", "/api/v1/account/status", nil, &s)
 }
 
+// maxDeviceName is the control plane's limit, in characters.
+const maxDeviceName = 64
+
+// deviceName makes a name the control plane will accept. It is usually the
+// machine's hostname, which on macOS can run past the limit, and refusing to
+// connect over a label the customer never typed helps nobody.
+func deviceName(name string) string {
+	r := []rune(name)
+	if len(r) == 0 {
+		return "unnamed"
+	}
+	return string(r[:min(len(r), maxDeviceName)])
+}
+
 func (c *Client) Register(req RegisterReq) (*RegisterResp, error) {
 	req.SupportsPSK = supportsPSK
+	req.DeviceName = deviceName(req.DeviceName)
 	var r RegisterResp
 	return &r, c.do("POST", "/api/v1/wg/register", req, &r)
 }

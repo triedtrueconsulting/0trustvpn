@@ -88,29 +88,22 @@ if key[1:4] == "prv" or key.startswith(("xprv", "yprv", "zprv")):
           "compromised and move the funds.", file=sys.stderr)
     sys.exit(2)
 
-reused = not chainwatch.looks_like_xpub(key)
-if reused:
-    # payments.WatchOnlyProvider accepts a bare address and reuses it, so this
-    # is a real configuration and must not read as a broken one — but it is
-    # the worse one, and the operator should hear that here too.
-    if not re.fullmatch(r'(bc1[02-9ac-hj-np-z]{11,71}'
-                        r'|[13][1-9A-HJ-NP-Za-km-z]{25,34}'
-                        r'|t[13][1-9A-HJ-NP-Za-km-z]{25,34})', key):
-        print("REFUSED: that is neither an extended public key nor a Bitcoin "
-              "address.", file=sys.stderr)
-        print("  A wrong key does not fail at runtime — it quietly issues "
-              "addresses you cannot spend.", file=sys.stderr)
-        sys.exit(1)
-    addrs = [key]
-else:
-    try:
-        addrs = [chainwatch.receive_address(key, i, coin=coin)
-                 for i in range(count)]
-    except Exception as e:
-        print(f"REFUSED: {type(e).__name__}: {e}", file=sys.stderr)
-        print("  The key did not parse. A wrong key does not fail at runtime — "
-              "it quietly issues addresses you cannot spend.", file=sys.stderr)
-        sys.exit(1)
+if not chainwatch.looks_like_xpub(key):
+    print("REFUSED: that is not an extended public key (xpub/ypub/zpub).",
+          file=sys.stderr)
+    print("  A mistyped key issues addresses you cannot spend, and a plain "
+          "address makes every", file=sys.stderr)
+    print("  subscription after the first sale free: the money already there "
+          "settles them all.", file=sys.stderr)
+    sys.exit(1)
+try:
+    addrs = [chainwatch.receive_address(key, i, coin=coin)
+             for i in range(count)]
+except Exception as e:
+    print(f"REFUSED: {type(e).__name__}: {e}", file=sys.stderr)
+    print("  The key did not parse. A wrong key does not fail at runtime — "
+          "it quietly issues addresses you cannot spend.", file=sys.stderr)
+    sys.exit(1)
 
 if coin == "ZEC":
     kind = "Zcash transparent (t1…) — shielded addresses cannot be watched"
@@ -119,22 +112,12 @@ else:
             "z": "BIP84 native segwit (bc1…)"}.get(key[0], "unknown")
 print(f"coin  {coin}")
 print(f"key   {key[:20]}…{key[-6:]}")
-if reused:
-    print("type  a single address, reused for every invoice")
-    print("path  none — there is nothing to derive")
-else:
-    print(f"type  {kind}")
-    print(f"path  m/0/i  (external chain, one address per invoice)")
+print(f"type  {kind}")
+print(f"path  m/0/i  (external chain, one address per invoice)")
 print()
 for i, a in enumerate(addrs):
     print(f"  {i}  {a}")
 print()
-
-if reused:
-    print("This is ONE address for every customer. Two people owing the same")
-    print("amount become impossible to tell apart, and the whole payment")
-    print("history is public and linked. An account xpub fixes both.")
-    print()
 
 print("Compare the FIRST address against the next receive address your wallet")
 print("shows. If they differ, this is the wrong key or the wrong account, and")

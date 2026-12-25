@@ -76,7 +76,7 @@
 #   --cloudflare-lock-origin (production) the above, and firewall 80/443 to
 #                            Cloudflare's ranges so nobody reaches the origin
 #                            directly. Implies --cloudflare.
-#   --backup-key <age1...>   (production) encrypt nightly backups to this age
+#   --backup-key <age1...>   (production) encrypt hourly backups to this age
 #                            PUBLIC key and enable the timer. Without it the
 #                            backup unit stays installed and disabled, as it
 #                            always has — there is no key to encrypt to.
@@ -86,6 +86,9 @@
 #   --dry-run                render everything, touch no system state
 # ============================================================================
 set -euo pipefail
+# A root shell with a loose umask would leave the database directory and the
+# code the services run writable by any local user.
+umask 022
 
 MODE="" DOMAIN="" EMAIL=""
 REFRESH_NODE_FILES=0
@@ -284,7 +287,7 @@ harden_sshd() {
 # appearing in argv. A --provision-token flag still wins over it.
 CONTROL_URL="" PROVISION_TOKEN="${ZTV_PROVISION_TOKEN:-}" REGION="" NODE_ROLE="both" WG_PORT="51820"
 OBFS_PORT="0" WG_PORT_GIVEN=0
-# An age PUBLIC key (age1…) to encrypt nightly backups to. Empty leaves the
+# An age PUBLIC key (age1…) to encrypt hourly backups to. Empty leaves the
 # backup timer installed and disabled, which is what it has always been.
 BACKUP_RECIPIENT=""
 SWAP_SIZE=""
@@ -621,7 +624,7 @@ collect_production() {
 
     if [[ -z "$BACKUP_RECIPIENT" ]]; then
         printf '\n%s  --- backups ---%s\n' "$GRN" "$NC"
-        ask BACKUP_RECIPIENT "age public key to encrypt nightly backups to, or \"skip\"" \
+        ask BACKUP_RECIPIENT "age public key to encrypt hourly backups to, or \"skip\"" \
             "skip" v_age \
 "Without one the backup timer stays installed and switched OFF, which is
      where it has always been left — and the database holds every account's
@@ -717,7 +720,7 @@ confirm_plan() {
         printf '    domain        %s\n' "$DOMAIN"
         printf '    cert email    %s\n' "$EMAIL"
         printf '    backups       %s\n' \
-               "$([[ -n "$BACKUP_RECIPIENT" ]] && echo "nightly, encrypted to ${BACKUP_RECIPIENT:0:12}…" \
+               "$([[ -n "$BACKUP_RECIPIENT" ]] && echo "hourly, encrypted to ${BACKUP_RECIPIENT:0:12}…" \
                                                || echo "OFF — nothing is backed up")"
         printf '    payments      %s\n' \
                "$([[ -n "$WALLET_BTC" ]] && echo "watch (BTC, address per invoice)" \
@@ -945,9 +948,9 @@ VENV="$PREFIX/api/.venv"
 #
 # This re-runs exactly install_node_files() — one definition of the list —
 # then restarts the units and CHECKS the result rather than announcing it.
-# Enrolment generates a fresh WireGuard key, so customers on this node
-# re-handshake: a brief interruption, by design, and the same thing a reboot
-# does.
+# The node keeps the WireGuard key it made at boot, so customers stay
+# connected through this. A reboot is different: the key is new, and customers
+# on this node have to connect again.
 if [[ $REFRESH_NODE_FILES -eq 1 ]]; then
     [[ $DRY_RUN -eq 1 || $EUID -eq 0 ]] || die "--refresh-node-files needs root"
     ETC_NODE="${ZTV_ETC_NODE:-/etc/0trust-node.env}"
@@ -969,6 +972,13 @@ if [[ $REFRESH_NODE_FILES -eq 1 ]]; then
     install_node_files
 
     if [[ $DRY_RUN -eq 0 ]]; then
+        if ufw status 2>/dev/null | grep -q "^Status: active"; then
+            log "Letting customer traffic through the firewall"
+            # shellcheck source=scripts/node-runtime.sh
+            source "$REPO_DIR/scripts/node-runtime.sh"
+            ztv_ufw_open_forwarding
+            ufw reload >/dev/null || die "ufw would not reload — run: ufw reload"
+        fi
         log "Restarting enrolment and meshd"
         systemctl restart 0trust-node-enroll.service \
             || die "enrolment failed after the refresh — journalctl -u 0trust-node-enroll"
@@ -1300,7 +1310,9 @@ ENV
         if [[ "$NODE_ROLE" == "entry" || "$NODE_ROLE" == "both" ]]; then
             ufw allow 52000:59999/udp comment '0trust multi-hop' >/dev/null
         fi
+        ztv_ufw_open_forwarding
         ufw --force enable >/dev/null
+        ufw reload >/dev/null
     fi
     ok "ufw: 22, $WG_PORT/udp$([[ "$NODE_ROLE" != exit ]] && echo ', 52000-59999/udp')"
 
@@ -1506,7 +1518,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
         "$PREFIX/proxy/"
 
     # 0trust-backup.service runs $PREFIX/scripts/backup.sh. Installing the
-    # unit without the script it invokes leaves a timer that fails nightly.
+    # unit without the script it invokes leaves a timer that fails every hour.
     mkdir -p "$PREFIX/scripts"
     install -o 0trust -g 0trust -m 0755 \
         "$REPO_DIR/scripts/backup.sh" "$PREFIX/scripts/backup.sh"
@@ -1756,7 +1768,7 @@ if [[ -n "$BACKUP_RECIPIENT" ]]; then
         note "age is not installed, so the backup timer would fail every night —
        apt-get install age, then: systemctl enable --now 0trust-backup.timer"
     elif systemctl is-enabled 0trust-backup.timer >/dev/null 2>&1; then
-        ok "nightly encrypted backups ON, to ${BACKUP_RECIPIENT:0:12}…"
+        ok "hourly encrypted backups ON, to ${BACKUP_RECIPIENT:0:12}…"
     else
         note "the backup timer would not enable — systemctl status 0trust-backup.timer"
     fi
@@ -1916,8 +1928,17 @@ render_common_locations() {
         include /etc/nginx/snippets/0trust-proxy.conf;
     }
 
+    # Mesh nodes only. On their own bucket because a node's address is also the
+    # address every customer behind it appears from: sharing one meant enough
+    # connected customers could rate-limit their own node off the mesh.
+    location ~ ^/api/v1/(node/heartbeat|wg/peers|wg/forwards)$ {
+        limit_req zone=mesh burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+        include /etc/nginx/snippets/0trust-proxy.conf;
+    }
+
     location /api/v1/ {
-        limit_req zone=api burst=10 nodelay;
+        limit_req zone=api burst=100 nodelay;
         proxy_pass http://127.0.0.1:8080;
         include /etc/nginx/snippets/0trust-proxy.conf;
     }
@@ -2084,7 +2105,8 @@ LOCEOF
 render_zones() {
     cat <<'ZONEEOF'
 limit_req_zone $binary_remote_addr zone=signup:10m  rate=5r/m;
-limit_req_zone $binary_remote_addr zone=api:10m     rate=60r/m;
+limit_req_zone $binary_remote_addr zone=api:10m     rate=10r/s;
+limit_req_zone $binary_remote_addr zone=mesh:10m    rate=5r/s;
 limit_req_zone $binary_remote_addr zone=webhook:10m rate=120r/m;
 limit_req_zone $binary_remote_addr zone=surf:10m    rate=30r/m;
 limit_req_zone $binary_remote_addr zone=trial:10m   rate=3r/m;
@@ -2358,7 +2380,7 @@ server {
     location / { try_files \$uri \$uri/ /index.html; }
 }
 EOF
-        nginx -t && systemctl reload nginx
+        nginx -t && systemctl reload-or-restart nginx
         certbot certonly --webroot -w /var/www/acme \
             -d "$DOMAIN" -d "www.$DOMAIN" \
             --email "$EMAIL" --agree-tos --no-eff-email --non-interactive \
@@ -2416,7 +2438,8 @@ if [[ $DRY_RUN -eq 0 ]]; then
     # operator switching to watch-only in the dashboard does not also have to
     # remember to start a timer.
     systemctl enable --now 0trust-poll.timer
-    systemctl reload nginx || systemctl restart nginx
+    systemctl enable nginx >/dev/null 2>&1 || true
+    systemctl reload-or-restart nginx
 
     # Prove the control plane actually answers before saying it is up.
     #
@@ -2650,6 +2673,8 @@ if [[ $DO_FIREWALL -eq 1 && $DRY_RUN -eq 0 ]]; then
     # Multi-hop entry ports. Nothing on this host listens here — nftables
     # DNATs each one straight to the exit node the control plane picked.
     ufw allow 52000:59999/udp comment '0trust multi-hop' >/dev/null
+    ztv_ufw_open_forwarding
+    ufw reload >/dev/null
     ok "udp 51820-51822 and 52000-59999 opened"
 fi
 

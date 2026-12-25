@@ -138,6 +138,8 @@ func TestBuildConfigDual(t *testing.T) {
 }
 
 func TestOptionsFor(t *testing.T) {
+	defer func(f func() bool) { ipv6Unavailable = f }(ipv6Unavailable)
+	ipv6Unavailable = func() bool { return false }
 	if len(OptionsFor(false)) != 0 {
 		t.Error("OptionsFor(false) should add nothing")
 	}

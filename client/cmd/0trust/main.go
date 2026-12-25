@@ -15,8 +15,10 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -160,6 +162,16 @@ func main() {
 
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "✗ %s\n", err)
+		// Our own requests go through the tunnel, so a dead one also stops us
+		// asking for another, or finding out that the subscription ended and
+		// paying for it. Taking it down unasked would expose traffic, so that
+		// stays the user's call.
+		var netErr *url.Error
+		if errors.As(err, &netErr) && wg.IsUp() {
+			fmt.Fprintln(os.Stderr, "  The current tunnel may not be getting through: the node is down, or the\n"+
+				"  subscription ended. Run: sudo 0trust disconnect, then try again\n"+
+				"  (your traffic is unprotected in between)")
+		}
 		os.Exit(1)
 	}
 }
@@ -234,11 +246,6 @@ OBFUSCATION
 
   Not every node runs a relay. If the one you land on does not, connect
   says so and gives you a direct tunnel rather than pretending.
-
-ROTATION
-  Multi-hop pairs expire every 24h. Cron the rotate command to keep your
-  tunnel fresh automatically:
-    0 4 * * *  /usr/local/bin/0trust rotate
 
 CONNECT / DISCONNECT / ROTATE NEED ROOT
   sudo 0trust connect`)
@@ -319,9 +326,9 @@ func cmdLogin(args []string) error {
 func cmdLogout() error {
 	if wg.IsUp() {
 		fmt.Println("disconnecting first…")
-		if err := requireRoot(); err == nil {
-			_ = wg.Down()
-		}
+	}
+	if err := requireRoot(); err == nil {
+		_ = wg.Down()
 	}
 	if err := config.Clear(); err != nil {
 		return err
@@ -360,16 +367,6 @@ func cmdStatus() error {
 	if st.ExitRegion != "" {
 		mode = fmt.Sprintf("multi-hop  %s → %s", st.EntryRegion, st.ExitRegion)
 	}
-	rotateStr := "—"
-	if st.ExpiresAt > 0 {
-		remaining := time.Until(time.Unix(st.ExpiresAt, 0)).Round(time.Minute)
-		if remaining > 0 {
-			rotateStr = fmt.Sprintf("%s  (in %s)",
-				time.Unix(st.ExpiresAt, 0).Format("15:04"), remaining)
-		} else {
-			rotateStr = "due now — run: sudo 0trust rotate"
-		}
-	}
 
 	// Whether v6 is carried depends on the exit node, so it is a property of
 	// this connection rather than of the product. Say which one you have.
@@ -403,11 +400,10 @@ func cmdStatus() error {
   transport   : %s
   ipv6        : %s
   kill switch : %s
-  next rotate : %s
 `,
 		config.MaskToken(st.Token), s.Status, expiryStr, plural(s.DaysRemaining, "day"),
 		s.DeviceCount, devCap, tunnelState(), mode, transport.Describe(st),
-		ipv6Str, killStr, rotateStr)
+		ipv6Str, killStr)
 
 	// There is no email address on this account — by design — so a notice is
 	// the only way the service can tell a customer anything, including that
@@ -519,32 +515,17 @@ func wrap(text string, width int) []string {
 }
 
 // How long to wait for a peer to answer before telling the user the tunnel is
-// not working. WireGuard retries a handshake every 5s, so 15s is three
-// attempts — long enough for a slow link, short enough not to feel hung.
+// not working. The node has to fetch this device's key first, which takes up
+// to one meshd poll (~7s), and WireGuard then retries every 5s. 15s was less
+// than the old 30s poll, so a working node was often reported as down.
 const (
-	handshakeTimeout = 15 * time.Second
+	handshakeTimeout = wg.HandshakeTimeout
 	// The probe is two UDP round trips to the mesh gateway through a
 	// tunnel that has already handshaked, so it is quick when it works.
 	// When it does not, the large query is being dropped and waiting
 	// longer tells us nothing extra.
 	pathProbeTimeout = 3 * time.Second
 )
-
-// effectiveMTU picks the MTU the interface gets.
-//
-// The control plane publishes one per transport and a client must not invent
-// its own (bug class #11, and getting it wrong is invisible until full-size
-// packets vanish). The override exists for the one case the control plane
-// cannot know about: the customer's current network cannot carry that size.
-// Connect and rotate both call this, because rotate rewrites the config and
-// an override it dropped would read as "it worked until I changed region" —
-// the same reason the direct-vs-obfuscated decision lives in one place.
-func effectiveMTU(published, override int) int {
-	if override > 0 {
-		return override
-	}
-	return published
-}
 
 func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mtuOverride *int) error {
 	if err := requireRoot(); err != nil {
@@ -590,12 +571,13 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 		ExitRegion: exitRegion,
 	})
 	if err != nil {
-		var apiErr *api.APIError
-		if asAPIErr(err, &apiErr) && apiErr.Status == 409 {
-			fmt.Println("→ device already registered, fetching existing peers")
-		} else {
-			return err
-		}
+		// Including a 409. Registering a known device succeeds, so a conflict
+		// means the account is at its device limit, and there is no config
+		// to carry on with.
+		return err
+	}
+	if len(resp.Peers) == 0 {
+		return fmt.Errorf("the service returned no node to connect to — try again shortly")
 	}
 
 	if mtuOverride != nil && *mtuOverride != st.MTUOverride {
@@ -618,79 +600,59 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 			return err
 		}
 	}
-	// Any relay left over from a previous connect is pointed at the node
-	// that connect chose, which is not necessarily this one. Stop it before
-	// deciding about a new one, or the old process keeps a loopback port and
-	// the new tunnel is aimed at a relay dialling somewhere else.
-	transport.Stop(st)
+	st.InterfaceIP = resp.InterfaceIP
+	st.InterfaceIP6 = resp.InterfaceIP6
+	st.EntryRegion = region
+	st.ExitRegion = exitRegion
+	if err := st.Save(); err != nil {
+		return err
+	}
 
-	if resp != nil && len(resp.Peers) > 0 {
-		st.InterfaceIP = resp.InterfaceIP
-		st.InterfaceIP6 = resp.InterfaceIP6
-		st.EntryRegion = region
-		st.ExitRegion = exitRegion
-		st.ExpiresAt = resp.ExpiresAt
-		if err := st.Save(); err != nil {
-			return err
-		}
+	tr := transport.Apply(st, resp)
+	for _, n := range tr.Notes {
+		fmt.Printf("→ %s\n", n)
+	}
+	if err := st.Save(); err != nil {
+		return err
+	}
 
-		tr := transport.Apply(st, resp)
-		for _, n := range tr.Notes {
-			fmt.Printf("→ %s\n", n)
-		}
-		mtu := effectiveMTU(tr.MTU, st.MTUOverride)
-		if err := st.Save(); err != nil {
-			return err
-		}
-
-		cfg := wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6, resp.DNS, resp.Peers,
-			wg.OptionsFor(st.KillSwitch, mtu)...)
-		path, err := wg.WriteConfig(cfg)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("→ config written to %s\n", path)
-		if st.KillSwitch {
-			if wg.KillSwitchSupported() {
-				fmt.Println("→ kill switch ON — traffic outside the tunnel is blocked,")
-				fmt.Println("  including your local network. Turn it off with:")
-				fmt.Println("  sudo 0trust connect --no-kill-switch")
-			} else {
-				// Saying nothing here would let someone believe a setting
-				// they explicitly turned on is protecting them.
-				fmt.Println("⚠ kill switch requested but NOT available on this platform")
-				fmt.Println("  (macOS: wg-quick drives pf, not iptables — see docs)")
-			}
-		}
-
-		if resp.Multihop {
-			fmt.Printf("→ multi-hop:  entry=%s  exit=%s\n", resp.EntryNode, resp.ExitNode)
-			if resp.SameHost {
-				// A single-VPS test deployment: three region codes, one
-				// machine. The route is real, so this is worth testing, but
-				// printing the privacy claim here would be a plain lie.
-				fmt.Printf("              ⚠ entry and exit are the SAME host — this is a\n")
-				fmt.Printf("                test deployment. Routing works; nothing is hidden.\n")
-			} else {
-				fmt.Printf("              entry never decrypts; exit never sees your IP\n")
-			}
-			for _, p := range resp.Peers {
-				fmt.Printf("              relay endpoint  %s\n", p.Endpoint)
-			}
-			if resp.ExpiresAt > 0 {
-				fmt.Printf("              rotates by      %s\n",
-					time.Unix(resp.ExpiresAt, 0).Format("2006-01-02 15:04 MST"))
-			}
+	path, err := wg.Apply(transport.Config(st, resp, tr))
+	if err != nil {
+		return fmt.Errorf("could not bring the tunnel up: %w", err)
+	}
+	fmt.Printf("→ config written to %s\n", path)
+	if st.KillSwitch {
+		if wg.KillSwitchSupported() {
+			fmt.Println("→ kill switch ON — traffic outside the tunnel is blocked,")
+			fmt.Println("  including your local network. Turn it off with:")
+			fmt.Println("  sudo 0trust connect --no-kill-switch")
 		} else {
-			fmt.Printf("→ exit node:\n")
-			for _, p := range resp.Peers {
-				fmt.Printf("    %s  %s\n", p.ID, p.Endpoint)
-			}
+			// Saying nothing here would let someone believe a setting
+			// they explicitly turned on is protecting them.
+			fmt.Println("⚠ kill switch requested but NOT available on this platform")
+			fmt.Println("  (macOS: wg-quick drives pf, not iptables — see docs)")
 		}
 	}
 
-	if err := wg.Up(); err != nil {
-		return fmt.Errorf("wg-quick up: %w", err)
+	if resp.Multihop {
+		fmt.Printf("→ multi-hop:  entry=%s  exit=%s\n", resp.EntryNode, resp.ExitNode)
+		if resp.SameHost {
+			// A single-VPS test deployment: three region codes, one
+			// machine. The route is real, so this is worth testing, but
+			// printing the privacy claim here would be a plain lie.
+			fmt.Printf("              ⚠ entry and exit are the SAME host — this is a\n")
+			fmt.Printf("                test deployment. Routing works; nothing is hidden.\n")
+		} else {
+			fmt.Printf("              entry never decrypts; exit never sees your IP\n")
+		}
+		for _, p := range resp.Peers {
+			fmt.Printf("              relay endpoint  %s\n", p.Endpoint)
+		}
+	} else {
+		fmt.Printf("→ exit node:\n")
+		for _, p := range resp.Peers {
+			fmt.Printf("    %s  %s\n", p.ID, p.Endpoint)
+		}
 	}
 
 	// Bringing the interface up proves nothing. wg-quick configures a device
@@ -698,6 +660,7 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 	// user they were protected whether or not a single packet could get
 	// through — and because AllowedIPs captures the default route, the way
 	// they found out was that their internet stopped working.
+	fmt.Println("→ waiting for the node to answer (a new device takes a few seconds)")
 	hs, err := wg.WaitForHandshake(handshakeTimeout)
 	if err != nil {
 		// Could not ask (no wg binary, odd platform). Say so rather than
@@ -718,8 +681,8 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 		fmt.Println()
 		fmt.Println("  Most likely causes, in order:")
 		fmt.Println("    - UDP is blocked on this network (hotel/corporate wifi).")
-		fmt.Println("      Try a different region, or multi-hop, which uses a")
-		fmt.Println("      different port: sudo 0trust connect zur --exit rey")
+		fmt.Println("      Disconnect, then try another region, or multi-hop, which")
+		fmt.Println("      uses a different port: sudo 0trust connect zur --exit rey")
 		fmt.Println("    - the node is down — check https://0trustvpn.com/status")
 		fmt.Println("    - the subscription lapsed: 0trust status")
 		return fmt.Errorf("tunnel up but no handshake")
@@ -741,7 +704,7 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 	// holds the default route, and dropping large packets beats leaking
 	// everything in the clear.
 	if len(resp.DNS) > 0 {
-		pr := netcheck.Probe(resp.DNS[0], effectiveMTU(resp.MTU, st.MTUOverride), pathProbeTimeout)
+		pr := netcheck.Probe(resp.DNS[0], transport.EffectiveMTU(tr.MTU, st.MTUOverride), pathProbeTimeout)
 		switch pr.Verdict {
 		case netcheck.OK:
 			fmt.Printf("✓ path verified — %s\n", pr.Detail)
@@ -804,8 +767,6 @@ func cmdRotate() error {
 		return fmt.Errorf("rotate failed: %w", err)
 	}
 
-	st.ExpiresAt = resp.ExpiresAt
-
 	// Rotating moves the ENTRY node, which is the node the relay dials. The
 	// old relay is pointed at a box that is no longer in this route, so it
 	// has to be replaced, not kept — a hot-swap that left it running would
@@ -816,21 +777,24 @@ func cmdRotate() error {
 	for _, n := range tr.Notes {
 		fmt.Printf("  %s\n", n)
 	}
-	mtu := effectiveMTU(tr.MTU, st.MTUOverride)
 	if err := st.Save(); err != nil {
 		return err
 	}
 
-	cfg := wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6, resp.DNS, resp.Peers,
-		wg.OptionsFor(st.KillSwitch, mtu)...)
+	cfg := transport.Config(st, resp, tr)
 
 	// If the tunnel is up, hot-swap peers in-place. If it's down, just
 	// write the new config — next `connect` picks it up.
 	if wg.IsUp() {
-		if err := wg.SyncConfig(cfg); err != nil {
-			return fmt.Errorf("hot-swap failed: %w", err)
+		if _, err := wg.Apply(cfg); err != nil {
+			return fmt.Errorf("switching to the new pair failed: %w", err)
 		}
-		fmt.Println("✓ rotated in place (no tunnel disruption)")
+		if hs, err := wg.WaitForHandshake(handshakeTimeout); err == nil && hs.IsZero() {
+			return fmt.Errorf("the new pair did not answer within %s, so nothing is getting "+
+				"through. Traffic is blocked rather than exposed; run: sudo 0trust connect",
+				handshakeTimeout)
+		}
+		fmt.Println("✓ rotated to the new pair")
 	} else {
 		if _, err := wg.WriteConfig(cfg); err != nil {
 			return err
@@ -843,8 +807,6 @@ func cmdRotate() error {
 		if len(resp.Peers) > 0 {
 			fmt.Printf("  endpoint:  %s\n", resp.Peers[0].Endpoint)
 		}
-		fmt.Printf("  expires:   %s\n",
-			time.Unix(resp.ExpiresAt, 0).Format("2006-01-02 15:04 MST"))
 	}
 	return nil
 }
@@ -1016,12 +978,15 @@ func cmdDisconnect() error {
 		_ = st.Save()
 		fmt.Println("✓ obfuscation relay stopped")
 	}
-	if !wg.IsUp() {
-		fmt.Println("⊘ not connected")
-		return nil
-	}
+	// Down even when nothing is up: a tunnel that died on its own leaves its
+	// firewall and routing rules behind, and they keep the machine offline.
+	up := wg.IsUp()
 	if err := wg.Down(); err != nil {
 		return err
+	}
+	if !up {
+		fmt.Println("⊘ not connected")
+		return nil
 	}
 	fmt.Println("✓ tunnel down")
 	return nil

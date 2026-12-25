@@ -68,7 +68,7 @@ def node_env(box, token, region="zur", role="both", port=51820):
     return path
 
 
-def enroll(box, envfile, public_ip="203.0.113.77", ipv6="false"):
+def enroll(box, envfile, public_ip="203.0.113.77", ipv6="false", keep=False):
     """
     Run the real enrolment script against a scratch filesystem.
 
@@ -97,6 +97,8 @@ def enroll(box, envfile, public_ip="203.0.113.77", ipv6="false"):
         "ZTV_LIBDIR": os.path.join(root, "lib"),
         "ZTV_PUBLIC_IP": public_ip,
         "ZTV_NODE_IPV6": ipv6,
+        # What finding /etc/wireguard on tmpfs decides on a real node.
+        "ZTV_KEEP_KEY": "1" if keep else "0",
         "HOME": box,
     }
     return subprocess.run(["bash", ENROLL], capture_output=True, text=True,
@@ -171,6 +173,25 @@ try:
                                       "0trust.conf")),
           "clients are handed DNS = the mesh gateway; without this they "
           "connect and resolve nothing")
+
+    print("\n[3b] refreshing the software does not cut customers off")
+    # The refresh re-ran enrolment, which made a new key and dropped every
+    # assignment, so all customers on the node lost their connection until
+    # they reconnected by hand.
+    H.call("POST", "/api/v1/wg/register", {"pubkey": H.genkey(),
+           "device_name": "d", "region": "zur"},
+           headers={"X-Account-Token": H.paid_account()[0]})
+    placed = "SELECT COUNT(*) AS n FROM device_nodes WHERE node_id = ?"
+    c = sqlite3.connect(DB)            # there are other nodes in the region
+    c.execute("UPDATE device_nodes SET node_id = ?", (node_id,))
+    c.commit(); c.close()
+    before = rows(placed, (node_id,))[0]["n"]
+    rk = enroll(box, envf, keep=True)
+    now_row = rows("SELECT * FROM mesh_nodes WHERE id = ?", (node_id,))[0]
+    check("it enrols again", rk.returncode == 0, (rk.stdout + rk.stderr)[-500:])
+    check("with the key it had", now_row["pubkey"] == node.get("pubkey"), now_row)
+    check("and its customers are still assigned to it",
+          before == 1 and rows(placed, (node_id,))[0]["n"] == before, before)
 
     print("\n[4] reboot: the key is gone, the node comes back anyway")
     old_pubkey = node.get("pubkey")
@@ -400,7 +421,7 @@ try:
          f'm=importlib.util.module_from_spec(s);s.loader.exec_module(m);'
          f'print(m.next_interval())\''],
         capture_output=True, text=True, timeout=60)
-    check("an operator can turn the jitter off", r.stdout.strip() == "30.0",
+    check("an operator can turn the jitter off", r.stdout.strip() == "5.0",
           (r.stdout + r.stderr)[-200:])
 
     # A node on 443 has to be REGISTERED on 443, or the camouflage costs the

@@ -42,6 +42,12 @@ jobs:
             api/requirements.txt
             api/requirements-dev.txt
 
+      # Kotlin 2.0.20 crashes on the newer Java that ubuntu-latest defaults to.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Install control-plane deps
         run: pip install -r api/requirements-dev.txt
 
@@ -57,6 +63,13 @@ jobs:
 
       - name: Install age and gnupg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq age gnupg
+
+      # Without these the go-vulns and sast checks skip.
+      - name: Install the security scanners
+        run: |
+          pipx install semgrep
+          cd client
+          GOTOOLCHAIN=$(go env GOVERSION) go install golang.org/x/vuln/cmd/govulncheck@latest
 
       # dpkg-deb ships on ubuntu-latest, so the .deb check runs for real here
       # instead of skipping.

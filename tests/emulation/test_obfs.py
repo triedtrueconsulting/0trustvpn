@@ -85,11 +85,14 @@ def provision(region, ip, wg_port=51820, obfs_port=0, obfs_key="", role="both"):
 
 
 def free_udp_port():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+    """Outside 52000-59999: the relay sends those to the host's own address."""
+    while True:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        if not 52000 <= p <= 59999:
+            return p
 
 
 def wg_echo(port):
@@ -429,6 +432,15 @@ func main() {
           "DynamicUser=yes" in unit and "CAP_NET_ADMIN" not in unit,
           "this parses bytes from strangers; it must not hold meshd's "
           "privileges over wg, nftables and routing")
+    user = re.search(r"^User=(.+)$", unit, re.M)
+    check("under a name systemd will allocate",
+          user is not None and not user.group(1)[0].isdigit(),
+          "a dynamic user whose name starts with a digit is refused, and the "
+          "relay then never starts")
+    enrol = [l.strip() for l in open(os.path.join(
+        H.REPO, "scripts", "node-enroll.sh")) if not l.lstrip().startswith("#")]
+    check("and enrolment starts it, since an unmet condition is never retried",
+          any("--no-block restart 0trust-obfs.service" in l for l in enrol))
     check("and it is given no writable path anywhere",
           "ProtectSystem=strict" in unit and "ReadWritePaths" not in unit,
           "the relay holds no state across a restart and must never record "
@@ -770,8 +782,10 @@ fun main(args: Array<String>) {
                    f"app's sources: "
                    f"{(r.stdout + r.stderr).strip()[-300:]}")
         else:
+            log = r.stdout + r.stderr
+            why = re.findall(r"^(?:exception: |Caused by: |.*error: ).*", log, re.M)
             check("the app's transport compiles on a plain JVM", compiled,
-                  (r.stdout + r.stderr)[-600:])
+                  "\n          ".join(why[:6]) or log[-600:])
 
         if compiled:
             # Reuse the Go relay and WireGuard stub from section [4], both

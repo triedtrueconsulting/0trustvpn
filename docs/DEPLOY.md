@@ -270,9 +270,9 @@ and that dnsmasq is answering on the mesh gateway. It needs no `--mode`, no
 control URL and no token — everything it needs it reads back off the node.
 It refuses a box that is not already a node.
 
-Enrolment generates a fresh WireGuard key, so customers on the node
-re-handshake. That is a few seconds' interruption, and the same thing a
-reboot does.
+The node keeps the WireGuard key it made at boot, so connected customers stay
+connected. A **reboot** is different: the key is new, and every customer on
+the node has to connect again. Reboot nodes one at a time, at a quiet hour.
 
 `scripts/audit-verify.sh node-code-current` is the check for this: it compares
 the installed scripts against the checkout and fails if they differ. Worth

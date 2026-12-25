@@ -4,7 +4,8 @@ After=network-online.target 0trust-node-enroll.service
 Wants=network-online.target
 # The relay's key and port come from enrolment. Starting before that file
 # exists would fail-restart in a loop and fill the journal with nothing
-# useful; requiring it means the unit simply waits.
+# useful. An unmet condition is a skip, not a wait: node-enroll.sh starts
+# this unit itself once the file is there.
 ConditionPathExists=/etc/0trust/obfs.env
 
 [Service]
@@ -22,8 +23,11 @@ RestartSec=5s
 # separate unit from meshd rather than more code inside it: meshd holds
 # CAP_NET_ADMIN for all three, and that is not a privilege to hand to a
 # parser of stranger-supplied bytes.
-User=0trust-obfs
-Group=0trust-obfs
+# Not "0trust-obfs": systemd will not allocate a dynamic user whose name
+# starts with a digit. It fails the unit with "Invalid argument", so the
+# relay never started on any node.
+User=ztv-obfs
+Group=ztv-obfs
 DynamicUser=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

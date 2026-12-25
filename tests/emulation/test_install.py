@@ -710,6 +710,13 @@ http {{
         check("egress filter blocks outbound mail", "25, 465, 587" in eg, eg[:300])
         check("egress filter blocks pivoting into private ranges",
               "169.254.0.0/16" in eg and "192.168.0.0/16" in eg, eg[:300])
+        # One limit for the whole node let one scanner stop every other
+        # customer opening anything.
+        limits = [l for l in eg.splitlines()
+                  if "limit rate" in l and not l.strip().startswith("#")]
+        check("the connection limit is counted per customer",
+              len(limits) == 2 and all("saddr limit rate" in l for l in limits),
+              limits)
         if have_nft:
             r = subprocess.run(["nft", "-c", "-f", "-"], input=nat + eg,
                                capture_output=True, text=True)
@@ -1531,8 +1538,8 @@ http {{
                      "later", AGEPUB, "none", "y", "y", "y"])
     out = r.stdout + r.stderr
     check("a backup key is asked for", "age public key" in out, out[-500:])
-    check("and giving one turns nightly backups on",
-          "nightly, encrypted to" in out and "would enable 0trust-backup.timer" in out,
+    check("and giving one turns hourly backups on",
+          "hourly, encrypted to" in out and "would enable 0trust-backup.timer" in out,
           out[-600:])
 
     # Pasting the SECRET half must be refused, loudly. Whoever takes the
