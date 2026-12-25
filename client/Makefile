@@ -23,12 +23,18 @@ BUILDFLAGS := -trimpath -buildvcs=false -ldflags "$(LDFLAGS)"
 PLATFORMS := \
 	linux/amd64 \
 	linux/arm64 \
+	linux/armv6 \
 	darwin/amd64 \
 	darwin/arm64 \
 	windows/amd64 \
 	windows/arm64
 
-LINUX_ARCHES   := amd64 arm64
+# armv6 is GOARCH=arm GOARM=6: the one 32-bit ARM build that runs on every
+# Raspberry Pi. A GOARM=7 binary is faster and dies with "Illegal instruction"
+# on a Pi Zero or Pi 1.
+LINUX_ARCHES   := amd64 arm64 armv6
+# Mesh nodes are 64-bit servers; the relay is not a customer download.
+OBFS_ARCHES    := amd64 arm64
 DARWIN_ARCHES  := amd64 arm64
 WINDOWS_ARCHES := amd64 arm64
 
@@ -42,8 +48,9 @@ all: clean
 	@for p in $(PLATFORMS); do \
 		os=$${p%/*}; arch=$${p#*/}; \
 		ext=""; if [ "$$os" = "windows" ]; then ext=".exe"; fi; \
+		goarch=$$arch; [ "$$arch" = "armv6" ] && goarch=arm; \
 		echo "→ $$os/$$arch"; \
-		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$goarch GOARM=6 \
 			go build $(BUILDFLAGS) \
 				-o dist/0trust-$(VERSION)-$$os-$$arch$$ext \
 				./cmd/0trust; \
@@ -61,7 +68,7 @@ all: clean
 # nothing extra. This is what `install.sh --mode node --obfs-port` installs.
 obfs:
 	@mkdir -p dist
-	@for arch in $(LINUX_ARCHES); do \
+	@for arch in $(OBFS_ARCHES); do \
 		echo "→ obfs linux/$$arch"; \
 		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch \
 			go build $(BUILDFLAGS) -o dist/0trust-obfs-linux-$$arch \
@@ -74,8 +81,9 @@ linux:
 	@mkdir -p dist
 	@$(MAKE) --no-print-directory obfs
 	@for arch in $(LINUX_ARCHES); do \
+		goarch=$$arch; [ "$$arch" = "armv6" ] && goarch=arm; \
 		echo "→ linux/$$arch"; \
-		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch \
+		CGO_ENABLED=0 GOOS=linux GOARCH=$$goarch GOARM=6 \
 			go build $(BUILDFLAGS) -o dist/0trust-linux-$$arch ./cmd/0trust; \
 	done
 

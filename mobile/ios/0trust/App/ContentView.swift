@@ -151,6 +151,15 @@ struct MainView: View {
             await state.refreshPublic()
             await state.refreshAll()
         }
+        // The handshake lands after iOS says "connected", and WireGuard renews
+        // it every couple of minutes. Asked once, the app would sit on "no
+        // handshake yet" over a working tunnel, or keep vouching for a dead one.
+        .task(id: state.tunnelStatus) {
+            while state.tunnelStatus == .connected && !Task.isCancelled {
+                await state.refreshHandshake()
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
     }
 }
 

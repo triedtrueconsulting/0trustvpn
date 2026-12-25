@@ -60,7 +60,8 @@ mobile/ios/                       SwiftUI app + WireGuardKit packet-tunnel
                                   the names Theme.swift asks for in step.
 installer/windows/                WiX v4 MSI (0trust.wxs), build.ps1,
                                   resources/make-icon.py -> the committed .ico
-installer/linux/deb/              build.sh → .deb (amd64+arm64), TESTED working
+installer/linux/deb/              build.sh → .deb (amd64+arm64+armhf), TESTED working
+installer/linux/nfpm/             build.sh → .rpm (x86_64+aarch64) + Arch package
 installer/linux/appimage/         build.sh → AppImage (auto-fetches appimagetool)
 btcpay/                           BTCPay Server deploy + integration (lite path)
 canary/                           Warrant canary (PGP-signed weekly statements)
@@ -83,7 +84,9 @@ proxy/                            Visitor web proxy (/surf):
                                   guards.py (the security argument),
                                   rewrite.py, server.py
 tests/emulation/                  Full-stack suite: boots the product, drives it
-web/                              Landing + status/download/help/audit/privacy/
+web/                              (site.css is the shared look, map.svg the route
+                                  chart, img/ real app screenshots)
+                                  Landing + status/download/help/audit/privacy/
                                   terms/security + trial.html (free-trial signup)
                                   + renew.html (top up an existing token)
                                   + proxy.html / crypto-vpn.html (the two
@@ -271,11 +274,10 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   Overstating it would be claim-vs-reality drift on our most visible page.
 - **iOS:** the branded app was built on explicit go-ahead (2026-09-04). The
   source under `mobile/ios/` is complete — SwiftUI app plus a WireGuardKit
-  packet-tunnel extension, `project.yml` generates the Xcode project — but
-  **nothing has ever compiled it**: there is no Swift toolchain in the build
-  environment and SwiftUI/NetworkExtension have no Linux SDK. Treat the first
-  `xcodegen generate && xcodebuild` on a Mac as the real gate and expect to fix
-  compile errors there. `mobile/ios/build.sh` is the release path (archive,
+  packet-tunnel extension, `project.yml` generates the Xcode project. **It
+  compiles, unsigned, for a device** (`apps.yml`, on a GitHub Mac, first green
+  2026-12-25) and **nothing has ever run it**. WireGuardKit comes from
+  `fetch-wireguard.sh`, which pins a commit and patches what Xcode refuses. `mobile/ios/build.sh` is the release path (archive,
   export, and a `--check` mode that runs the Mac-independent parts anywhere);
   it carries the same "nobody has run this" warning for the same reason.
   Shipping it still needs the Apple Developer Program, the
@@ -303,8 +305,18 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   tunnel, and the app sits at "connecting" with nothing naming the cause.
 - **Design system:** warm-dark palette
   `--bg #0c0c0a  --ink #f4ede0  --amber #d4a574  --terra #c44536  --moss #7d8f5a  --line #2a2820`.
-  Fonts: Instrument Serif (headings), JetBrains Mono (technical/labels),
-  IBM Plex Sans (body). Dark-only product.
+  Fonts: Instrument Serif (headings), JetBrains Mono (things compared
+  character by character: tokens, addresses, commands — not labels),
+  IBM Plex Sans (everything else). Weights 400 and 500. Dark-only product.
+  One look across the website (`web/site.css`), the desktop window
+  (`gui/assets/app.css`) and Android (`Theme.kt`, faces bundled in `res/font`):
+  quiet neutral surfaces, one accent, and one rich element, the ROUTE CHART.
+  A dashed line is a route only selected; solid amber is a tunnel that is up —
+  never draw a solid line for a tunnel that is not. "You" sits in the Atlantic
+  because no client knows where the customer is. `web/map.svg` and
+  `gui/assets/map.svg` are one file twice (test_site.py compares them);
+  `RouteChart.kt` carries the same geometry. `web/img/` holds screenshots of
+  the shipped interfaces: retake them when the interfaces change.
 
 ## Architecture invariants (things that must stay true)
 

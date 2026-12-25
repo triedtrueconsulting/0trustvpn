@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Build .deb packages for 0trust client (amd64 + arm64)
+# Build .deb packages for 0trust client (amd64 + arm64 + armhf)
 # ============================================================================
-# Output: 0trust_<version>_amd64.deb  + 0trust_<version>_arm64.deb
+# Output: 0trust_<version>_{amd64,arm64,armhf}.deb
 #
 # Run from anywhere; reads $VERSION (default 0.1.0) and the prebuilt binaries
 # in client/dist/ (run `make linux` in client/ first to produce them).
@@ -26,9 +26,17 @@ command -v dpkg-deb >/dev/null || die "dpkg-deb not found (apt-get install dpkg-
 
 mkdir -p "$OUT_DIR"
 
+# The config we write carries a DNS line, which wg-quick hands to
+# resolvconf(8); without that command it aborts and takes the tunnel down
+# again. Debian and Raspberry Pi OS install none; Ubuntu 24.04 has it in
+# systemd-resolved. Ubuntu 22.04 runs systemd-resolved out of the systemd
+# package without the command: it is accepted here, so nobody gets a second
+# resolver installed over a working one, and postinst adds the missing name.
+RESOLVER="openresolv | resolvconf | systemd-resolved | systemd (<< 250)"
+
 build_arch() {
-    local deb_arch="$1"    # amd64 / arm64
-    local go_arch="$2"     # amd64 / arm64
+    local deb_arch="$1"    # amd64 / arm64 / armhf
+    local go_arch="$2"     # amd64 / arm64 / armv6
     local src_bin="$BIN_DIR/0trust-linux-$go_arch"
     [[ -f "$src_bin" ]] || die "$src_bin missing — build the Go client first"
 
@@ -55,8 +63,7 @@ Architecture: $deb_arch
 Maintainer: 0trust <0trustvpn@proton.me>
 Section: net
 Priority: optional
-Depends: wireguard-tools, libc6
-Recommends: wireguard
+Depends: wireguard-tools, libc6, $RESOLVER
 Homepage: https://0trustvpn.com/
 Description: Privacy-first mesh VPN client
  0trust is a no-logs mesh VPN with multi-hop routing across three
@@ -79,9 +86,28 @@ fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q 2>/dev/null || true
 fi
+# resolvectl is resolvconf(8) when called by that name. Only where
+# systemd-resolved really is this machine's resolver.
+if [ "$1" = configure ] && ! command -v resolvconf >/dev/null 2>&1 \
+   && [ -x /usr/bin/resolvectl ] \
+   && systemctl is-enabled -q systemd-resolved 2>/dev/null; then
+    ln -s /usr/bin/resolvectl /usr/sbin/resolvconf
+fi
 exit 0
 EOF
-    chmod 0755 "$stage/DEBIAN/postinst"
+    cat > "$stage/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+# Take back the link postinst made, never a file some package owns.
+if [ "$1" = remove ] \
+   && [ "$(readlink /usr/sbin/resolvconf 2>/dev/null)" = /usr/bin/resolvectl ] \
+   && ! dpkg -S /usr/sbin/resolvconf >/dev/null 2>&1 \
+   && ! dpkg -S /sbin/resolvconf >/dev/null 2>&1; then
+    rm -f /usr/sbin/resolvconf
+fi
+exit 0
+EOF
+    chmod 0755 "$stage/DEBIAN/postinst" "$stage/DEBIAN/postrm"
 
     # --- Build ----------------------------------------------------------
     local out_file="$OUT_DIR/0trust_${VERSION}_${deb_arch}.deb"
@@ -91,6 +117,7 @@ EOF
 
 build_arch amd64 amd64
 build_arch arm64 arm64
+build_arch armhf armv6     # 32-bit Raspberry Pi OS, every model
 
 cat <<EOF
 
