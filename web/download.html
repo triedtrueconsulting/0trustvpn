@@ -301,6 +301,26 @@ code {
       <a href="/releases/0.1.0/0trust_0.1.0_arm64.deb">Download</a>
     </div>
     <div class="binary">
+      <span class="plat">Raspberry Pi <span class="arch-suffix">.deb (32-bit Raspberry Pi OS)</span></span>
+      <span class="arch">ARMv6 / ARMv7</span>
+      <a href="/releases/0.1.0/0trust_0.1.0_armhf.deb">Download</a>
+    </div>
+    <div class="binary">
+      <span class="plat">Linux <span class="arch-suffix">.rpm (Fedora / openSUSE)</span></span>
+      <span class="arch">x86_64</span>
+      <a href="/releases/0.1.0/0trust-0.1.0-1.x86_64.rpm">Download</a>
+    </div>
+    <div class="binary">
+      <span class="plat">Linux <span class="arch-suffix">.rpm (Fedora / openSUSE)</span></span>
+      <span class="arch">ARM64</span>
+      <a href="/releases/0.1.0/0trust-0.1.0-1.aarch64.rpm">Download</a>
+    </div>
+    <div class="binary">
+      <span class="plat">Linux <span class="arch-suffix">.pkg.tar.zst (Arch)</span></span>
+      <span class="arch">x86_64</span>
+      <a href="/releases/0.1.0/0trust-0.1.0-1-x86_64.pkg.tar.zst">Download</a>
+    </div>
+    <div class="binary">
       <span class="plat">Linux <span class="arch-suffix">AppImage (universal)</span></span>
       <span class="arch">x86_64</span>
       <a href="/releases/0.1.0/0trust-0.1.0-x86_64.AppImage">Download</a>
@@ -314,6 +334,16 @@ code {
       <span class="plat">Linux <span class="arch-suffix">raw binary</span></span>
       <span class="arch">x86_64</span>
       <a href="/releases/0.1.0/0trust-0.1.0-linux-amd64">Download</a>
+    </div>
+    <div class="binary">
+      <span class="plat">Linux <span class="arch-suffix">raw binary</span></span>
+      <span class="arch">ARM64</span>
+      <a href="/releases/0.1.0/0trust-0.1.0-linux-arm64">Download</a>
+    </div>
+    <div class="binary">
+      <span class="plat">Linux <span class="arch-suffix">raw binary</span></span>
+      <span class="arch">ARMv6 / ARMv7</span>
+      <a href="/releases/0.1.0/0trust-0.1.0-linux-armv6">Download</a>
     </div>
     <div class="binary">
       <span class="plat">macOS</span>
@@ -334,6 +364,11 @@ code {
       <span class="plat">Windows <span class="arch-suffix">raw .exe</span></span>
       <span class="arch">x86_64</span>
       <a href="/releases/0.1.0/0trust-0.1.0-windows-amd64.exe">Download</a>
+    </div>
+    <div class="binary">
+      <span class="plat">Windows <span class="arch-suffix">raw .exe</span></span>
+      <span class="arch">ARM64</span>
+      <a href="/releases/0.1.0/0trust-0.1.0-windows-arm64.exe">Download</a>
     </div>
     <div class="binary">
       <span class="plat">Android <span class="arch-suffix">APK</span></span>
@@ -394,6 +429,33 @@ code {
     which is a reasonable position — the raw <code>.exe</code> behaves the
     same way, and the honest alternative is to wait until we publish a signed
     build. We will say so on this page when that changes.
+  </p>
+
+  <h2 id="linux-packages">Installing on Linux</h2>
+  <p class="callout">
+    Install a package with your package manager rather than by double-clicking
+    it, so that it also fetches <code>wireguard-tools</code>, which carries the
+    tunnel:
+  </p>
+
+  <div class="verify">
+<pre><span class="comment"># Debian, Ubuntu, Raspberry Pi OS</span>
+<span class="prompt">$</span> sudo apt install ./0trust_0.1.0_amd64.deb
+<span class="comment"># Fedora</span>
+<span class="prompt">$</span> sudo dnf install ./0trust-0.1.0-1.x86_64.rpm
+<span class="comment"># openSUSE</span>
+<span class="prompt">$</span> sudo zypper install ./0trust-0.1.0-1.x86_64.rpm
+<span class="comment"># Arch</span>
+<span class="prompt">$</span> sudo pacman -U ./0trust-0.1.0-1-x86_64.pkg.tar.zst</pre>
+  </div>
+
+  <p class="callout">
+    On a Raspberry Pi, <code>dpkg --print-architecture</code> tells you which
+    file you need: <code>arm64</code> takes the ARM64 package,
+    <code>armhf</code> the Raspberry Pi one. The packages carry no signature of
+    their own, and <code>zypper</code> will say so. The signature to check is
+    the <strong>PGP-signed checksum below</strong>, which covers every file on
+    this page.
   </p>
 
   <h2>Running the AppImage</h2>

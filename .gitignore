@@ -52,6 +52,7 @@ mobile/ios/*.xcworkspace/
 
 # ─── Installer outputs ───
 installer/linux/deb/out/
+installer/linux/nfpm/out/
 installer/linux/appimage/out/
 installer/windows/*.msi
 installer/windows/obj/
