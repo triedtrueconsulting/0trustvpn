@@ -364,6 +364,20 @@ jobs:
           sed 's/\[standard\]//' api/requirements.txt > "$RUNNER_TEMP/req.txt"
           python -m pip install -q -r "$RUNNER_TEMP/req.txt"
 
+      # The tunnel takes the default route, and a Mac runner cut off for even a
+      # moment has been lost together with its log. These routes are narrower
+      # than the tunnel's, so the runner stays online. They leave out 10/8,
+      # where the nodes answer, so the test still measures the tunnel.
+      - name: Keep the runner online (macOS)
+        if: matrix.os == 'darwin'
+        run: |
+          gw=$(route -n get default | awk '/gateway:/ {print $2}')
+          for net in 0.0.0.0/5 8.0.0.0/7 11.0.0.0/8 12.0.0.0/6 16.0.0.0/4 \
+                     32.0.0.0/3 64.0.0.0/2 128.0.0.0/2 192.0.0.0/2; do
+              sudo route -q -n add -inet "$net" "$gw"
+          done
+          netstat -rn -f inet
+
       - name: Connect, change region, disconnect
         timeout-minutes: 30
         env: { PYTHONUTF8: '1' }
