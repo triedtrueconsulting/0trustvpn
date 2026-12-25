@@ -117,6 +117,7 @@
     <li>Your devices' <strong>WireGuard public keys</strong> and assigned mesh IPs (required to route packets to you)</li>
     <li>Your chosen <strong>region(s)</strong> and routing mode</li>
     <li>Your subscription <strong>expiry date</strong>, and the <strong>invoice ID and USD amount</strong> of what you paid &mdash; kept while the subscription runs and for 30 days after it ends (the refund window), then deleted along with the account</li>
+    <li>If you use an <strong>invite code</strong>: which account's code you used, until the reward is settled &mdash; about five weeks after your first payment, or 60 days if you never pay. Then that link is deleted. If you ask for a code of your own, we keep the code and the number of free months it earned, for as long as we keep your account</li>
     <li><strong>2 days</strong> of web-server access logs, with IP addresses truncated to the /24 (IPv4) or /48 (IPv6) before they are written</li>
     <li>Up to <strong>7 days</strong> of application error logs on the control plane (tokens are hashed before logging; device keys never appear)</li>
   </ul>
@@ -227,6 +228,14 @@ about you or your device.</p>
 <p>A trial account holds exactly what a paid account holds: a hash of the
 token, an expiry date, and the public keys of devices you register. Paying
 later converts the same account; it does not create a linked record.</p>
+
+<p id="invite-codes"><strong>Invite codes.</strong> Paying a reward to two
+accounts means knowing, for a while, that one invited the other. Nothing else
+in this service connects two accounts, so using a code is always optional.
+The link is deleted when the reward is settled, as section 2 says, and
+disappears from the last encrypted backup within five weeks after that. The
+code in an invite link sits after the <code>#</code>, which your browser does
+not send to us, so opening a link records nothing.</p>
 
 <h2 id="dns-while-you-are-connected">4d. DNS while you are connected</h2>
 

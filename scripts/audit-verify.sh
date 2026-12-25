@@ -653,6 +653,19 @@ check db-no-stale-expired-accounts "Expired accounts purged after the refund win
     }
 "
 
+# The one table that connects two accounts. privacy.html section 2 gives it an
+# end date, and the sweeper is what keeps that promise.
+check db-no-stale-invite-links "Invite links deleted once the reward is settled" -- bash -c "
+    [[ -f '$DB_PATH' ]] || exit 77
+    sqlite3 '$DB_PATH' 'SELECT 1 FROM invite_links LIMIT 1;' >/dev/null 2>&1 || exit 0
+    stale=\$(sqlite3 '$DB_PATH' \"
+        SELECT COUNT(*) FROM invite_links
+        WHERE (paid_at IS NOT NULL AND paid_at < strftime('%s','now') - 36 * 86400)
+           OR (paid_at IS NULL AND created_at < strftime('%s','now') - 61 * 86400);
+    \")
+    [[ \"\$stale\" == '0' ]] || { echo \"\$stale invite links kept past the date privacy.html gives\"; exit 1; }
+"
+
 section "§4. WEB-TIER (nginx) LOGS (retention)"
 
 check nginx-log-retention "Access log retention ≤ 7 days" -- bash -c "

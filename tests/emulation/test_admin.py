@@ -682,6 +682,7 @@ try:
     same("ZTV_TRIAL_DAYS", pub["trial"]["days"], "/api/v1/config")
     same("ZTV_TRIAL_MAX_DEVICES", pub["trial"]["max_devices"], "/api/v1/config")
     same("ZTV_TRIAL_ENABLED", int(bool(pub["trial"]["enabled"])), "/api/v1/config")
+    same("ZTV_REFERRALS_ENABLED", int(bool(pub["invites"]["enabled"])), "/api/v1/config")
 
     sys.path.insert(0, os.path.join(H.REPO, "api"))
     import payments as _pay                      # noqa: E402

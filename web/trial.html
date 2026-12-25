@@ -118,6 +118,14 @@
     <p>Your browser solves a small puzzle first. That's instead of a captcha or
     an email address: it costs you about a second and makes minting trials in
     bulk expensive.</p>
+    <div class="hide" data-invite="field">
+      <label for="inviteCode">Invite code (optional)</label>
+      <input id="inviteCode" type="text" data-invite="input" maxlength="16"
+             autocomplete="off" spellcheck="false" autocapitalize="characters">
+      <p class="muted hide" data-invite="note">If you pay for this account
+      later, you get a free month on top, and so does the person who invited
+      you.</p>
+    </div>
     <button id="go">Get my token</button>
     <div class="bar hide" id="bar"><i></i></div>
     <p class="muted hide" id="progress"></p>
@@ -236,6 +244,7 @@ $('#go').addEventListener('click', async () => {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         nonce: ch.nonce, expires_at: ch.expires_at, signature: ch.signature,
+        invite: $('#inviteCode').value.trim(),
         solution, source: params.get('from') === 'surf' ? 'proxy' : 'web',
       }),
     });
@@ -254,5 +263,6 @@ $('#go').addEventListener('click', async () => {
   }
 });
 </script>
+<script src="/invite.js"></script>
 </body>
 </html>

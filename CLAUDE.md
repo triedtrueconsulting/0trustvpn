@@ -91,7 +91,8 @@ web/                              (site.css is the shared look, map.svg the rout
                                   Landing + status/download/help/audit/privacy/
                                   terms/security + trial.html (free-trial signup)
                                   + renew.html (top up an existing token)
-                                  + proxy.html / crypto-vpn.html (the two
+                                  + proxy.html / crypto-vpn.html /
+                                    multi-hop-vpn.html / linux-vpn.html (the
                                     search landing pages), llms.txt, robots.txt
 docs/                             README, LAUNCH, AUDIT, ABUSE, DR
 ```
@@ -889,8 +890,8 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   silently stopped measuring the page it was named after the moment a second
   one existed.
 
-- **The search landing pages are `/proxy` and `/crypto-vpn`, and the currency
-  gate covers them by a structural rule.** `/surf` is noindex and Disallow'd
+- **The search landing pages are `/proxy`, `/crypto-vpn`, `/multi-hop-vpn` and
+  `/linux-vpn`, and the currency gate covers them by a structural rule.** `/surf` is noindex and Disallow'd
   because it renders other people's pages under our origin, so `/proxy` is the
   indexable page ABOUT it and the nav points there — pointing the nav at
   `/surf` made every page carry a crawler dead end. A page naming a coin the
@@ -901,6 +902,27 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   not the goal and should not be** — this is a paid product, that SERP belongs
   to affiliate farms, and the bounce would cost more than the traffic is
   worth. The winnable queries are the ones the product genuinely answers.
+
+- **Search upkeep is automatic only where it can be honest.**
+  `scripts/indexnow.py` (daily, `0trust-indexnow.timer`, production on
+  0trustvpn.com only) tells IndexNow engines which public pages CHANGED. It
+  submits nothing unchanged and nothing before its key file is live. Google
+  takes no such notices: the operator adds the sitemap to Search Console once.
+  Do not automate page writing. Mass-produced pages are what Google's
+  scaled-content policy penalises, and every claim here has to be checked by
+  somebody. A new landing page needs a route in install.sh and nginx/, a row in
+  gen-sitemap.py and gen-seo.py, and a link from the home page footer.
+
+- **Invite codes give a free month to both sides, and forget who invited
+  whom** (operator decision, 2026-12-25). `api/referrals.py` is all of it. The
+  friend's month lands with their first payment and `record_refund` takes it
+  back; the inviter's lands 35 days later, from `sweep.py`, which then deletes
+  the link. All THREE settle paths (webhook, `poll_invoices.credit`,
+  `manual_settle`) must call `referrals.on_settled`. Never add a list of who
+  used a code. The code sits after the `#` in a link so it reaches no log.
+  Self-invites cannot be told apart from real ones; `ZTV_REFERRALS_ENABLED`
+  turns the scheme off. privacy.html, terms.html, audit.html, AUDIT.md and
+  `db-no-stale-invite-links` state the retention and move together.
 
 - **The CDN disclosure is rendered per deployment, not shipped as-is.**
   privacy.html §5a and llms.txt each carry two fenced versions

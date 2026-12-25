@@ -137,6 +137,8 @@ file for the governing law — resolves to a real jurisdiction.
 | Account token (hash) | YES | `accounts.token_hash` | Subscription + 30d, then deleted | Sole credential |
 | Subscription expiry | YES | `accounts.expires_at` | Subscription + 30d, then deleted | Required to enforce duration |
 | Account status | YES | `accounts.status` | Subscription + 30d, then deleted | active / expired / banned |
+| Whose invite code was used | Only if one is entered | `invite_links` | Until the reward is settled: 35 days after the first payment, 60 days after signup if never paid | Both accounts get a free month. The only place two accounts are connected. Verified by `db-no-stale-invite-links` |
+| Own invite code, months earned | Only if asked for | `invite_codes` | With the account | A count, never which accounts earned it |
 | Invoice id and USD amount | YES | `invoices` | Deleted with the account | Refunds, and the only revenue record |
 
 "Subscription + 30d" is `ZTV_ACCOUNT_RETAIN_DAYS`, set to the refund window
@@ -775,6 +777,7 @@ is fixed; a backup cannot contain data the schema doesn't store.
 | Zcash explorer (`api.blockchair.com/zcash` by default) | The same question for a transparent ZEC address | As above. Configurable (`NODE_RPC_ZEC`); Blockchair and Esplora shapes are both read, chosen from the URL. **Transparent addresses only** — shielded ones cannot be watched from a public key, and are not offered. |
 | Kraken public ticker | USD → coin conversion when an invoice is opened | Nothing but the pair name. No account, no key. Configurable (`ZTV_PRICE_API`). |
 | A Monero remote node (operator's choice) | Blocks for the view-only wallet to scan | That an IP is scanning the chain. It cannot see the wallet's keys, its balance, or which outputs are the operator's. Configured on `monero-wallet-rpc` itself (`--daemon-address`), not by the control plane. |
+| IndexNow (`api.indexnow.org`, shared by Bing, Yandex and others) | Told by the control plane when a public web page changes, so it is crawled sooner | The host name, a public key served at `/indexnow-key.txt`, and the public page URLs. No customer or visitor data: the service cannot read the database (`InaccessiblePaths`). Off with `/etc/0trust/indexnow.off`. |
 | Hosting provider | (operator's choice) | Network metadata visible at the IP layer; no application data. |
 | cdnjs.cloudflare.com | n/a | RESOLVED — the landing page now self-hosts vendored JS from `/vendor/`. See `scripts/vendor-third-party.sh`. |
 | Web analytics | **none** | There is no analytics provider, no tag manager and no pixel, on any page including `/surf`. This is not an omission to be filled in later; see below. |
@@ -879,6 +882,7 @@ document. If one fails, the claim above it is the one that needs answering.
 | `db-no-abandoned-signups` | No unpaid signups retained past 7 days |
 | `db-no-stale-trial-nonces` | No trial nonces retained past 24h |
 | `db-no-stale-expired-accounts` | Expired accounts purged after the refund window |
+| `db-no-stale-invite-links` | Invite links deleted once the reward is settled |
 
 **§4. WEB-TIER**
 

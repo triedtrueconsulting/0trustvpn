@@ -1522,6 +1522,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
     mkdir -p "$PREFIX/scripts"
     install -o 0trust -g 0trust -m 0755 \
         "$REPO_DIR/scripts/backup.sh" "$PREFIX/scripts/backup.sh"
+    install -m 0755 "$REPO_DIR/scripts/indexnow.py" "$PREFIX/scripts/indexnow.py"
 
     # Same reasoning, and it had the same hole: 0trust-canary-check.service
     # runs $PREFIX/canary/scripts/check.sh, and nothing put a canary script
@@ -1712,6 +1713,7 @@ log "Installing systemd units"
 if [[ $DRY_RUN -eq 0 ]]; then
     for unit in 0trust-api.service 0trust-sweep.service 0trust-sweep.timer \
                 0trust-poll.service 0trust-poll.timer \
+                0trust-indexnow.service 0trust-indexnow.timer \
                 0trust-proxy.service 0trust-backup.service 0trust-backup.timer; do
         install -m 0644 "$REPO_DIR/systemd/$unit" "/etc/systemd/system/$unit"
     done
@@ -1796,6 +1798,11 @@ if [[ $DRY_RUN -eq 0 ]]; then
     python3 "$REPO_DIR/scripts/render-cdn-disclosure.py" "$WEBROOT" "$CDN_VARIANT" \
         || die "could not render the CDN disclosure into $WEBROOT — the privacy
     policy would describe a deployment this is not. Nothing else was changed."
+    # The key IndexNow asks for. It is public by design: serving it is what
+    # proves this host is the one naming its own pages. Made once and kept,
+    # so a re-install does not orphan it.
+    [[ -s "$WEBROOT/indexnow-key.txt" ]] \
+        || gen > "$WEBROOT/indexnow-key.txt"
     chown -R www-data:www-data "$WEBROOT"
 fi
 ok "$WEBROOT (CDN disclosure: $CDN_VARIANT)"
@@ -1958,11 +1965,14 @@ render_common_locations() {
     # Renewing an existing account. Rate-limited with signup rather than the
     # general api zone: it opens an invoice, so it costs the same to abuse.
     location = /renew   { try_files /renew.html =404; }
+    location = /invite  { try_files /invite.html =404; }
     # Landing pages. /proxy is the indexable page ABOUT the reader; /surf is
     # the reader itself and stays noindex, because it renders other people's
     # pages under our origin.
     location = /proxy      { try_files /proxy.html =404; }
     location = /crypto-vpn { try_files /crypto-vpn.html =404; }
+    location = /multi-hop-vpn { try_files /multi-hop-vpn.html =404; }
+    location = /linux-vpn  { try_files /linux-vpn.html =404; }
     # Translated landing pages (scripts/gen-i18n.py).
     location = /es { try_files /es.html =404; }
     location = /de { try_files /de.html =404; }
@@ -2438,6 +2448,14 @@ if [[ $DRY_RUN -eq 0 ]]; then
     # operator switching to watch-only in the dashboard does not also have to
     # remember to start a timer.
     systemctl enable --now 0trust-poll.timer
+    # Only where the pages' own address is this box. A test rig has no public
+    # name, and every canonical URL in web/ says 0trustvpn.com, so another
+    # domain would be announcing pages it does not serve.
+    if [[ "$MODE" == "production" && "$DOMAIN" == "0trustvpn.com" ]]; then
+        systemctl enable --now 0trust-indexnow.timer
+        note "search engines are told when a public page changes (daily check)."
+        note "To stop that: touch $ETC/indexnow.off"
+    fi
     systemctl enable nginx >/dev/null 2>&1 || true
     systemctl reload-or-restart nginx
 
