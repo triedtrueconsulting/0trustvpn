@@ -183,6 +183,11 @@ func Probe(gateway string, mtu int, timeout time.Duration) Result {
 	small, sid := dnsQuery("a.root-servers.net", 0)
 	dst := net.JoinHostPort(gateway, "53")
 	okSmall, err := ask(dst, small, sid, timeout)
+	if err == nil && !okSmall {
+		// The node's resolver opens its own encrypted connection for the
+		// first lookup, which can outlast one timeout.
+		okSmall, err = ask(dst, small, sid, timeout)
+	}
 	if err != nil {
 		res.Verdict, res.Err = Unknown, err
 		res.Detail = "could not reach the resolver socket at all"
@@ -204,6 +209,10 @@ func Probe(gateway string, mtu int, timeout time.Duration) Result {
 	large, lid := dnsQuery("a.root-servers.net", payload)
 	res.WireSize = mtu + wireOverhead
 	okLarge, err := ask(dst, large, lid, timeout)
+	if err == nil && !okLarge {
+		// One lost packet is not a path that drops them all.
+		okLarge, err = ask(dst, large, lid, timeout)
+	}
 	if err != nil {
 		res.Verdict, res.Err = Unknown, err
 		return res

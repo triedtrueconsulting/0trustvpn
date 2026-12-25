@@ -1649,7 +1649,14 @@ HOP_PAIR_TTL_SECS = 24 * 3600  # rotate every 24h
 
 
 def _allocate_entry_port(conn, entry_node: str) -> int:
-    """Pick a free UDP port on this entry node. Linear scan."""
+    """
+    Pick a free UDP port on this entry node, at random.
+
+    Always handing out the lowest one meant a customer who changed exit got
+    back the number they had just released, while the entry node was still
+    forwarding it to the previous exit. The first packet pinned the new
+    connection to the old exit and it never came up.
+    """
     used = {
         row["entry_port"]
         for row in conn.execute(
@@ -1657,10 +1664,11 @@ def _allocate_entry_port(conn, entry_node: str) -> int:
             (entry_node,),
         )
     }
-    for p in range(MULTIHOP_PORT_MIN, MULTIHOP_PORT_MAX + 1):
-        if p not in used:
-            return p
-    raise HTTPException(503, "Entry node at capacity")
+    free = [p for p in range(MULTIHOP_PORT_MIN, MULTIHOP_PORT_MAX + 1)
+            if p not in used]
+    if not free:
+        raise HTTPException(503, "Entry node at capacity")
+    return secrets.choice(free)
 
 
 # Pick the node a customer's traffic will actually use.

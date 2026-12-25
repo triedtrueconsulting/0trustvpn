@@ -969,6 +969,13 @@ if [[ $REFRESH_NODE_FILES -eq 1 ]]; then
     install_node_files
 
     if [[ $DRY_RUN -eq 0 ]]; then
+        if ufw status 2>/dev/null | grep -q "^Status: active"; then
+            log "Letting customer traffic through the firewall"
+            # shellcheck source=scripts/node-runtime.sh
+            source "$REPO_DIR/scripts/node-runtime.sh"
+            ztv_ufw_open_forwarding
+            ufw reload >/dev/null || die "ufw would not reload — run: ufw reload"
+        fi
         log "Restarting enrolment and meshd"
         systemctl restart 0trust-node-enroll.service \
             || die "enrolment failed after the refresh — journalctl -u 0trust-node-enroll"
@@ -1300,7 +1307,9 @@ ENV
         if [[ "$NODE_ROLE" == "entry" || "$NODE_ROLE" == "both" ]]; then
             ufw allow 52000:59999/udp comment '0trust multi-hop' >/dev/null
         fi
+        ztv_ufw_open_forwarding
         ufw --force enable >/dev/null
+        ufw reload >/dev/null
     fi
     ok "ufw: 22, $WG_PORT/udp$([[ "$NODE_ROLE" != exit ]] && echo ', 52000-59999/udp')"
 
@@ -1916,8 +1925,17 @@ render_common_locations() {
         include /etc/nginx/snippets/0trust-proxy.conf;
     }
 
+    # Mesh nodes only. On their own bucket because a node's address is also the
+    # address every customer behind it appears from: sharing one meant enough
+    # connected customers could rate-limit their own node off the mesh.
+    location ~ ^/api/v1/(node/heartbeat|wg/peers|wg/forwards)$ {
+        limit_req zone=mesh burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+        include /etc/nginx/snippets/0trust-proxy.conf;
+    }
+
     location /api/v1/ {
-        limit_req zone=api burst=10 nodelay;
+        limit_req zone=api burst=100 nodelay;
         proxy_pass http://127.0.0.1:8080;
         include /etc/nginx/snippets/0trust-proxy.conf;
     }
@@ -2084,7 +2102,8 @@ LOCEOF
 render_zones() {
     cat <<'ZONEEOF'
 limit_req_zone $binary_remote_addr zone=signup:10m  rate=5r/m;
-limit_req_zone $binary_remote_addr zone=api:10m     rate=60r/m;
+limit_req_zone $binary_remote_addr zone=api:10m     rate=10r/s;
+limit_req_zone $binary_remote_addr zone=mesh:10m    rate=5r/s;
 limit_req_zone $binary_remote_addr zone=webhook:10m rate=120r/m;
 limit_req_zone $binary_remote_addr zone=surf:10m    rate=30r/m;
 limit_req_zone $binary_remote_addr zone=trial:10m   rate=3r/m;
@@ -2650,6 +2669,8 @@ if [[ $DO_FIREWALL -eq 1 && $DRY_RUN -eq 0 ]]; then
     # Multi-hop entry ports. Nothing on this host listens here — nftables
     # DNATs each one straight to the exit node the control plane picked.
     ufw allow 52000:59999/udp comment '0trust multi-hop' >/dev/null
+    ztv_ufw_open_forwarding
+    ufw reload >/dev/null
     ok "udp 51820-51822 and 52000-59999 opened"
 fi
 

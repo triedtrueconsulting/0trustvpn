@@ -6,7 +6,9 @@ package wg
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -16,22 +18,72 @@ func Up() error {
 	if IsUp() {
 		return nil
 	}
-	_, err := run("wg-quick", "up", ifname)
+	_, err := run("wg-quick", "up", quickName())
 	return err
 }
 
-// SyncConfig hot-swaps the peer list on an already-up interface using
-// `wg syncconf` — preserves the socket, IP, and active connections to peers
-// that didn't change. Used for hop-pair rotation.
-func SyncConfig(content string) error {
-	if !IsUp() {
-		return fmt.Errorf("interface %s is not up", ifname)
+// quickName is what wg-quick is told to act on. Linux looks the name up in
+// /etc/wireguard, which is where we write. On macOS the directory it searches
+// depends on where Homebrew lives, so name the file outright.
+func quickName() string {
+	if runtime.GOOS == "darwin" {
+		return configPath()
 	}
-	path, err := WriteConfig(content)
+	return ifname
+}
+
+// device is the interface name the kernel uses. macOS will not let anybody
+// name an interface: the tunnel is some utunN, and wg-quick records which in
+// a file. Asking `wg` about "0trust0" there finds nothing, so a tunnel that
+// was up looked down and `disconnect` left it running.
+func device() string {
+	if runtime.GOOS != "darwin" {
+		return ifname
+	}
+	return deviceFrom("/var/run/wireguard/" + ifname + ".name")
+}
+
+func deviceFrom(nameFile string) string {
+	b, err := os.ReadFile(nameFile)
+	if name := strings.TrimSpace(string(b)); err == nil && name != "" {
+		return name
+	}
+	return ifname
+}
+
+// replacePeers swaps the peers of the running interface in place, keeping its
+// addresses, routes and firewall rules, so nothing leaves outside the tunnel
+// while it happens. Linux only: see hotSwappable.
+func replacePeers(content string) error {
+	mark, err := run("wg", "show", device(), "fwmark")
 	if err != nil {
 		return err
 	}
-	_, err = run("wg", "syncconf", ifname, path)
+	text := syncText(content, strings.TrimSpace(mark))
+	// Clear the peers, then add the new ones. Rotating the entry node keeps
+	// the same exit key, and WireGuard would keep that peer's old handshake,
+	// so "a node answered" would be true before the new route carried a byte.
+	bare, _, _ := strings.Cut(text, "[Peer]")
+	if err := syncconf(bare); err != nil {
+		return err
+	}
+	return syncconf(text)
+}
+
+func syncconf(text string) error {
+	f, err := os.CreateTemp("", "0trust-sync-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.WriteString(text)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	_, err = run("wg", "syncconf", device(), f.Name())
 	return err
 }
 
@@ -40,7 +92,7 @@ func Down() error {
 	if !IsUp() {
 		return nil
 	}
-	_, err := run("wg-quick", "down", ifname)
+	_, err := run("wg-quick", "down", quickName())
 	return err
 }
 
@@ -50,8 +102,9 @@ func IsUp() bool {
 	if err != nil {
 		return false
 	}
+	dev := device()
 	for _, name := range strings.Fields(string(out)) {
-		if name == ifname {
+		if name == dev {
 			return true
 		}
 	}
@@ -60,7 +113,7 @@ func IsUp() bool {
 
 // Show returns the raw `wg show` output for the interface.
 func Show() (string, error) {
-	return run("wg", "show", ifname)
+	return run("wg", "show", device())
 }
 
 func run(name string, args ...string) (string, error) {
@@ -84,7 +137,7 @@ func run(name string, args ...string) (string, error) {
 // visible symptom is "my internet is broken", which is the worst way to find
 // out. A handshake is the only proof the tunnel actually works.
 func LatestHandshake() (time.Time, error) {
-	out, err := run("wg", "show", ifname, "latest-handshakes")
+	out, err := run("wg", "show", device(), "latest-handshakes")
 	if err != nil {
 		return time.Time{}, err
 	}

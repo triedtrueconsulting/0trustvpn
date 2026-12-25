@@ -286,10 +286,13 @@ type StateView struct {
 	// No omitempty on the counts: zero devices is a real, displayable answer,
 	// and omitting it made a brand-new account render "—" as though the load
 	// had failed.
-	DeviceCount  int    `json:"device_count"`
-	Plan         string `json:"plan,omitempty"` // trial | paid
-	MaxDevices   int    `json:"max_devices"`
-	TunnelUp     bool   `json:"tunnel_up"`
+	DeviceCount int    `json:"device_count"`
+	Plan        string `json:"plan,omitempty"` // trial | paid
+	MaxDevices  int    `json:"max_devices"`
+	TunnelUp    bool   `json:"tunnel_up"`
+	// TunnelUp is the interface; TunnelLive is a node that has answered it
+	// recently. Only the second one means traffic is getting through.
+	TunnelLive   bool   `json:"tunnel_live"`
 	Multihop     bool   `json:"multihop"`
 	EntryRegion  string `json:"entry_region,omitempty"`
 	ExitRegion   string `json:"exit_region,omitempty"`
@@ -357,6 +360,7 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 		LoggedIn:     st.Token != "",
 		APIBase:      st.APIBase,
 		TunnelUp:     wg.IsUp(),
+		TunnelLive:   wg.Live(),
 		Multihop:     st.ExitRegion != "",
 		SameHost:     st.SameHost,
 		EntryRegion:  st.EntryRegion,
@@ -450,6 +454,9 @@ func handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "POST only")
 		return
 	}
+	if st, err := config.Load(); err == nil {
+		transport.Stop(st)
+	}
 	if wg.IsUp() {
 		_ = wg.Down()
 	}
@@ -524,7 +531,13 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(resp.Peers) == 0 {
+		writeErr(w, 502, "the service returned no node to connect to")
+		return
+	}
+
 	st.InterfaceIP = resp.InterfaceIP
+	st.InterfaceIP6 = resp.InterfaceIP6
 	st.EntryRegion = body.Region
 	st.ExitRegion = body.ExitRegion
 	st.ExpiresAt = resp.ExpiresAt
@@ -546,21 +559,21 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6, resp.DNS, resp.Peers,
-		wg.OptionsFor(st.KillSwitch, tr.MTU)...)
-	if _, err := wg.WriteConfig(cfg); err != nil {
+	if _, err := wg.Apply(transport.Config(st, resp, tr)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := wg.Up(); err != nil {
-		writeErr(w, 500, err.Error())
+	// An interface that exists is not a tunnel that works. The command line
+	// has always waited for the node to answer before saying "connected".
+	hs, hsErr := wg.WaitForHandshake(wg.HandshakeTimeout)
+	if hsErr == nil && hs.IsZero() {
+		writeErr(w, 504, "The node did not answer, so nothing is getting through. "+
+			"Your traffic is blocked rather than exposed. Try another region, "+
+			"or disconnect to get back online.")
 		return
 	}
 
-	endpoint := ""
-	if len(resp.Peers) > 0 {
-		endpoint = resp.Peers[0].Endpoint
-	}
+	endpoint := resp.Peers[0].Endpoint
 	writeJSON(w, 200, map[string]any{
 		"ok":         true,
 		"multihop":   resp.Multihop,
@@ -631,20 +644,22 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st.ExpiresAt = resp.ExpiresAt
+	st.SameHost = resp.SameHost
+	tr := transport.Apply(st, resp)
 	if err := st.Save(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 
-	cfg := wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6, resp.DNS, resp.Peers,
-		wg.OptionsFor(st.KillSwitch)...)
+	cfg := transport.Config(st, resp, tr)
 	if wg.IsUp() {
-		if err := wg.SyncConfig(cfg); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		_, err = wg.Apply(cfg)
 	} else {
-		_, _ = wg.WriteConfig(cfg)
+		_, err = wg.WriteConfig(cfg)
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
 	}
 
 	writeJSON(w, 200, map[string]any{

@@ -411,7 +411,8 @@ swapon --show
 
 ### 5.4 The control channel, and what routing it over Tor does and does not do
 
-Every mesh node checks in with the control plane every ~30 seconds.
+Every mesh node checks in with the control plane every ~5 seconds, because
+that is how long a customer who has just connected waits to be let in.
 `ZTV_POLL_JITTER` varies that interval, which hides the **cadence** — nobody
 picks a metronome out of netflow. It does nothing about the **destination**.
 Each node opens a regular connection to the same control-plane address, so a
