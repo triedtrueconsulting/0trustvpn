@@ -54,6 +54,13 @@ var appJS []byte
 //go:embed assets/favicon.png
 var faviconPNG []byte
 
+// The chart the route is drawn on. Byte-identical to web/map.svg — the site
+// draws the same three cities — and test_site.py fails if they drift, because
+// the city coordinates in app.js are positions in this file's viewBox.
+//
+//go:embed assets/map.svg
+var mapSVG []byte
+
 // The brand faces, embedded rather than fetched.
 //
 // index.html linked fonts.googleapis.com, which is wrong twice over in a
@@ -109,6 +116,7 @@ func Serve(openBrowser bool) error {
 	// asks for /favicon.ico regardless of what the document declares.
 	mux.HandleFunc("/favicon.png", handleFavicon)
 	mux.HandleFunc("/favicon.ico", handleFavicon)
+	mux.HandleFunc("/map.svg", handleMap)
 	// Served straight out of the embedded FS; the paths in faces.css are
 	// /fonts/<file>, the same shape the website uses.
 	mux.Handle("/fonts/", http.StripPrefix("/fonts/",
@@ -255,6 +263,12 @@ func handleFavicon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "max-age=86400")
 	_, _ = w.Write(faviconPNG)
+}
+
+func handleMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "max-age=86400")
+	_, _ = w.Write(mapSVG)
 }
 
 func handleJS(w http.ResponseWriter, r *http.Request) {

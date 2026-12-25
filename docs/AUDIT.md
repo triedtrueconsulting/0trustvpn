@@ -62,9 +62,14 @@ This is a meaningful but not complete privacy property. Specifically:
    remain current)**:
    - Switzerland: constitutional right to telecom privacy (Art. 13);
      revised Federal Act on Data Protection (revFADP) effective Sept 2023;
-     no general data-retention mandate; surveillance limited by BÜPF.
-   - Iceland: no general data-retention regime for ISPs/hosts; strong
-     source-protection law (Act 38/2011); IMMI initiative baseline.
+     surveillance governed by BÜPF. Telecommunications providers must keep
+     connection metadata for six months, and the Federal Supreme Court
+     upheld that in 2018 (1C_598/2016, BGE 144 I 126). Whether and how far
+     BÜPF duties reach a VPN operator is a question for Swiss counsel.
+   - Iceland: strong source-protection law (Act 38/2011); IMMI initiative
+     baseline. The Electronic Communications Act (70/2022, Art. 89) is
+     reported to require telecoms providers to keep traffic data for six
+     months; whether it reaches a VPN operator needs Icelandic counsel.
    - Romania: Constitutional Court Decision 440/2014 struck down EU
      Data Retention Directive transposition; no general comms-data
      retention currently in force; long-established privacy-VPN

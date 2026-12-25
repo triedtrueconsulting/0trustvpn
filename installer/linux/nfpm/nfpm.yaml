@@ -34,8 +34,10 @@ contents:
 overrides:
   rpm:
     depends: [wireguard-tools]
-    # systemd-resolved ships resolvconf on Fedora and openSUSE. Recommended
-    # rather than required, because on RHEL 8 it is not a separate package.
+    # systemd-resolved ships resolvconf on Fedora. Recommended rather than
+    # required, because on RHEL 8 it is not a separate package. openSUSE's
+    # does not ship it, and one .rpm cannot name both, so download.html has
+    # openSUSE users install openresolv in the same command.
     recommends: [systemd-resolved, iptables]
   archlinux:
     # systemd-resolvconf provides "openresolv" too, so this never displaces it.
