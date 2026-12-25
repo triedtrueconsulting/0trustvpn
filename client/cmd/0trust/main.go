@@ -247,11 +247,6 @@ OBFUSCATION
   Not every node runs a relay. If the one you land on does not, connect
   says so and gives you a direct tunnel rather than pretending.
 
-ROTATION
-  Multi-hop pairs expire every 24h. Cron the rotate command to keep your
-  tunnel fresh automatically:
-    0 4 * * *  /usr/local/bin/0trust rotate
-
 CONNECT / DISCONNECT / ROTATE NEED ROOT
   sudo 0trust connect`)
 }
@@ -372,16 +367,6 @@ func cmdStatus() error {
 	if st.ExitRegion != "" {
 		mode = fmt.Sprintf("multi-hop  %s → %s", st.EntryRegion, st.ExitRegion)
 	}
-	rotateStr := "—"
-	if st.ExpiresAt > 0 {
-		remaining := time.Until(time.Unix(st.ExpiresAt, 0)).Round(time.Minute)
-		if remaining > 0 {
-			rotateStr = fmt.Sprintf("%s  (in %s)",
-				time.Unix(st.ExpiresAt, 0).Format("15:04"), remaining)
-		} else {
-			rotateStr = "due now — run: sudo 0trust rotate"
-		}
-	}
 
 	// Whether v6 is carried depends on the exit node, so it is a property of
 	// this connection rather than of the product. Say which one you have.
@@ -415,11 +400,10 @@ func cmdStatus() error {
   transport   : %s
   ipv6        : %s
   kill switch : %s
-  next rotate : %s
 `,
 		config.MaskToken(st.Token), s.Status, expiryStr, plural(s.DaysRemaining, "day"),
 		s.DeviceCount, devCap, tunnelState(), mode, transport.Describe(st),
-		ipv6Str, killStr, rotateStr)
+		ipv6Str, killStr)
 
 	// There is no email address on this account — by design — so a notice is
 	// the only way the service can tell a customer anything, including that
@@ -620,7 +604,6 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 	st.InterfaceIP6 = resp.InterfaceIP6
 	st.EntryRegion = region
 	st.ExitRegion = exitRegion
-	st.ExpiresAt = resp.ExpiresAt
 	if err := st.Save(); err != nil {
 		return err
 	}
@@ -664,10 +647,6 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 		}
 		for _, p := range resp.Peers {
 			fmt.Printf("              relay endpoint  %s\n", p.Endpoint)
-		}
-		if resp.ExpiresAt > 0 {
-			fmt.Printf("              rotates by      %s\n",
-				time.Unix(resp.ExpiresAt, 0).Format("2006-01-02 15:04 MST"))
 		}
 	} else {
 		fmt.Printf("→ exit node:\n")
@@ -788,8 +767,6 @@ func cmdRotate() error {
 		return fmt.Errorf("rotate failed: %w", err)
 	}
 
-	st.ExpiresAt = resp.ExpiresAt
-
 	// Rotating moves the ENTRY node, which is the node the relay dials. The
 	// old relay is pointed at a box that is no longer in this route, so it
 	// has to be replaced, not kept — a hot-swap that left it running would
@@ -830,8 +807,6 @@ func cmdRotate() error {
 		if len(resp.Peers) > 0 {
 			fmt.Printf("  endpoint:  %s\n", resp.Peers[0].Endpoint)
 		}
-		fmt.Printf("  expires:   %s\n",
-			time.Unix(resp.ExpiresAt, 0).Format("2006-01-02 15:04 MST"))
 	}
 	return nil
 }

@@ -258,15 +258,6 @@ def main():
     if n_invoices:
         log.info("garbage-collected %d stale invoices", n_invoices)
 
-    # ---- 3. Drop expired hop_pairs (releases entry ports back to the pool) ----
-    cur = conn.execute(
-        "DELETE FROM hop_pairs WHERE expires_at < ?",
-        (now,),
-    )
-    n_pairs = cur.rowcount
-    if n_pairs:
-        log.info("released %d expired hop_pairs", n_pairs)
-
     # ---- 4. Mark nodes that stopped heartbeating as inactive ----
     # Threshold: 5 minutes; meshd checks in every 30s, so that is ten missed
     # beats.
@@ -328,9 +319,8 @@ def main():
     # Customers won't be routed to them; keeping them around is just clutter.
     gc_threshold = now - 3600
     #
-    # Drop the hop_pairs pointing at those nodes FIRST. A pair has a 24h TTL
-    # but a node can die an hour into it, so a live pair routinely outlives
-    # the node it names. hop_pairs.entry_node/exit_node reference mesh_nodes,
+    # Drop the hop_pairs pointing at those nodes FIRST. A pair lasts
+    # as long as its device, so it routinely outlives the node it names. hop_pairs.entry_node/exit_node reference mesh_nodes,
     # and on any database created before those refs gained ON DELETE CASCADE
     # the node DELETE below raises FOREIGN KEY constraint failed — which
     # aborted the whole sweep, so account expiry and device release silently

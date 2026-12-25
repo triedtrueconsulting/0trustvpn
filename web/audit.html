@@ -223,11 +223,11 @@
 </div>
 
 <div class="box">
-  <h3>24-hour multi-hop rotation</h3>
+  <h3>Multi-hop pairs do not rotate by themselves</h3>
   <p>
-    A motivated adversary observing 24h of traffic on one entry
-    can still attempt correlation. If you want tighter rotation,
-    run <code>sudo 0trust rotate</code> manually or set the timer to 1h.
+    You get a fresh pair each time you connect, or when you run
+    <code>sudo 0trust rotate</code>. An adversary watching both the entry
+    and the exit can still attempt correlation by timing and volume.
   </p>
 </div>
 

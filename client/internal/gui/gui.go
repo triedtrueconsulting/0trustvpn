@@ -306,11 +306,10 @@ type StateView struct {
 	TunnelUp    bool   `json:"tunnel_up"`
 	// TunnelUp is the interface; TunnelLive is a node that has answered it
 	// recently. Only the second one means traffic is getting through.
-	TunnelLive   bool   `json:"tunnel_live"`
-	Multihop     bool   `json:"multihop"`
-	EntryRegion  string `json:"entry_region,omitempty"`
-	ExitRegion   string `json:"exit_region,omitempty"`
-	HopExpiresAt int64  `json:"hop_expires_at,omitempty"`
+	TunnelLive  bool   `json:"tunnel_live"`
+	Multihop    bool   `json:"multihop"`
+	EntryRegion string `json:"entry_region,omitempty"`
+	ExitRegion  string `json:"exit_region,omitempty"`
 	// Entry and exit are one machine. The routing is real; the privacy
 	// property multi-hop exists for is not, and the page must say so.
 	SameHost bool `json:"same_host"`
@@ -371,15 +370,14 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view := StateView{
-		LoggedIn:     st.Token != "",
-		APIBase:      st.APIBase,
-		TunnelUp:     wg.IsUp(),
-		TunnelLive:   wg.Live(),
-		Multihop:     st.ExitRegion != "",
-		SameHost:     st.SameHost,
-		EntryRegion:  st.EntryRegion,
-		ExitRegion:   st.ExitRegion,
-		HopExpiresAt: st.ExpiresAt,
+		LoggedIn:    st.Token != "",
+		APIBase:     st.APIBase,
+		TunnelUp:    wg.IsUp(),
+		TunnelLive:  wg.Live(),
+		Multihop:    st.ExitRegion != "",
+		SameHost:    st.SameHost,
+		EntryRegion: st.EntryRegion,
+		ExitRegion:  st.ExitRegion,
 
 		KillSwitch:          st.KillSwitch,
 		KillSwitchSupported: wg.KillSwitchSupported(),
@@ -552,7 +550,6 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	st.InterfaceIP6 = resp.InterfaceIP6
 	st.EntryRegion = body.Region
 	st.ExitRegion = body.ExitRegion
-	st.ExpiresAt = resp.ExpiresAt
 	// Every other client honours this; the window was the one surface that
 	// went on claiming the exit never sees your IP on a deployment where
 	// entry and exit are the same machine.
@@ -655,7 +652,6 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	st.ExpiresAt = resp.ExpiresAt
 	st.SameHost = resp.SameHost
 	tr := transport.Apply(st, resp)
 	if err := st.Save(); err != nil {
@@ -678,7 +674,6 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 		"ok":         true,
 		"entry_node": resp.EntryNode,
 		"exit_node":  resp.ExitNode,
-		"expires_at": resp.ExpiresAt,
 	})
 }
 
@@ -854,7 +849,7 @@ func handleRemoveDevice(w http.ResponseWriter, r *http.Request) {
 	if req.Pubkey == st.PublicKey {
 		_ = wg.Down()
 		st.PrivateKey, st.PublicKey, st.InterfaceIP = "", "", ""
-		st.EntryRegion, st.ExitRegion, st.ExpiresAt = "", "", 0
+		st.EntryRegion, st.ExitRegion = "", ""
 		if err := st.Save(); err != nil {
 			writeErr(w, 500, err.Error())
 			return

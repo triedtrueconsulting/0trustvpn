@@ -140,7 +140,7 @@
           "name": "How often does the multi-hop pair rotate?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "A pair is good for 24 hours and has to be rotated before then: sudo 0trust rotate , or the rotate button in the desktop app. The client does not schedule this for you, so if you stay connected for longer than a day, put the command in root’s crontab every twelve hours. If a pair has already lapsed, connect again."
+            "text": "Each time you connect, and whenever you ask: run sudo 0trust rotate or press Rotate now in the desktop app. Otherwise the pair stays the same for as long as you are connected."
           }
         },
         {
@@ -433,11 +433,9 @@
   <div class="q">
     <h3 id="how-often-does-the-multi-hop-pair-rotate">How often does the multi-hop pair rotate?</h3>
     <p>
-      A pair is good for 24 hours and has to be rotated before then:
-      <code>sudo 0trust rotate</code>, or the rotate button in the desktop
-      app. The client does not schedule this for you, so if you stay
-      connected for longer than a day, put the command in root&rsquo;s crontab
-      every twelve hours. If a pair has already lapsed, connect again.
+      Each time you connect, and whenever you ask: run
+      <code>sudo 0trust rotate</code> or press Rotate now in the desktop app.
+      Otherwise the pair stays the same for as long as you are connected.
     </p>
   </div>
 
