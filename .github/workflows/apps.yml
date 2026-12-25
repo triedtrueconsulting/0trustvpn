@@ -310,7 +310,7 @@ jobs:
           - { os: linux,   arch: amd64, runner: ubuntu-24.04 }
           - { os: linux,   arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 50
     defaults:
       run:
         shell: bash
@@ -365,11 +365,16 @@ jobs:
           python -m pip install -q -r "$RUNNER_TEMP/req.txt"
 
       - name: Connect, change region, disconnect
-        timeout-minutes: 8
+        timeout-minutes: 30
         env: { PYTHONUTF8: '1' }
         run: |
           sudo=(); [ "${{ matrix.os }}" = windows ] || sudo=(sudo env "PATH=$PATH" PYTHONUTF8=1)
-          "${sudo[@]}" "$(command -v python)" tests/desktop/connect.py "$CLIENT"
+          # Several rounds on a Mac while an occasional stall there is unexplained.
+          n=1; [ "${{ matrix.os }}" = darwin ] && n=6
+          for i in $(seq $n); do
+              echo "== round $i of $n"
+              "${sudo[@]}" "$(command -v python)" tests/desktop/connect.py "$CLIENT"
+          done
 
   linux:
     name: Linux install (${{ matrix.image }}, ${{ matrix.runner }})

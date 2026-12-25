@@ -25,6 +25,7 @@ CLIENT = os.path.abspath(sys.argv[1])
 WG = r"C:\Program Files\WireGuard\wg.exe" if WINDOWS else "wg"
 NODES = {"zur": 51901, "rey": 51902}
 failed = []
+STALL = 240
 
 
 def check(name, ok, detail=""):
@@ -55,6 +56,41 @@ def who_answers():
         return opener.open("http://10.64.0.1/", timeout=4).read().decode()
     except OSError:
         return ""
+
+
+def stalled():
+    """
+    Say where a hung run stopped, then give the machine its network back.
+
+    A stall with the tunnel up also cuts the CI runner off, so without this the
+    job runs into its time limit and its log is lost.
+    """
+    def run(*cmd):
+        try:
+            return subprocess.run(cmd, text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=30).stdout
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"{e}\n"
+
+    try:
+        print(f"\n FAIL  stalled for {STALL}s; what was running:", flush=True)
+        if WINDOWS:
+            print(run("tasklist"), flush=True)
+            run(r"C:\Program Files\WireGuard\wireguard.exe",
+                "/uninstalltunnelservice", "0trust0")
+            return
+        words = ("PPID", "0trust", "wg", "wireguard", "networksetup", "route")
+        for line in run("ps", "axww", "-o", "pid,ppid,etime,stat,command").splitlines():
+            if any(w in line for w in words):
+                print(line)
+        print(run("netstat", "-rn")[:4000], flush=True)
+        for name in ("0trust ", "wg-quick ", "networksetup ", "wireguard-go "):
+            run("pkill", "-f", name)
+        if sys.platform == "darwin":
+            for service in run("networksetup", "-listallnetworkservices").splitlines()[1:]:
+                run("networksetup", "-setdnsservers", service, "Empty")
+    finally:
+        os._exit(1)
 
 
 def interfaces():
@@ -91,6 +127,10 @@ ENV = {**os.environ, "HOME": tmp, "XDG_CONFIG_HOME": os.path.join(tmp, "config")
 peer_bin = os.path.join(tmp, "wgpeer.exe" if WINDOWS else "wgpeer")
 subprocess.run(["go", "build", "-o", peer_bin, "."], cwd=os.path.join(HERE, "wgpeer"),
                check=True, env={**os.environ, "CGO_ENABLED": "0"})
+
+watchdog = threading.Timer(STALL, stalled)
+watchdog.daemon = True
+watchdog.start()
 
 peers = []
 try:
