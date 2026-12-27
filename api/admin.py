@@ -43,6 +43,7 @@ from pydantic import BaseModel, Field
 
 import ops_alerts
 import payments
+import referrals
 import settings_store as st
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
@@ -1043,6 +1044,8 @@ def manual_settle(invoice_id: str, admin: dict = Depends(csrf_guard)):
         conn.execute(
             "UPDATE accounts SET status='active', expires_at=?, plan='paid' WHERE id=?",
             (new_expiry, acct["id"]))
+        if referrals.on_settled(conn, acct["id"], invoice_id, now):
+            new_expiry += referrals.REWARD_DAYS * 86400
         audit(conn, admin, "invoice.manual_settle", invoice_id,
               f"account:{acct['id']} months={inv['months']} -> {new_expiry}")
     return {"ok": True, "account_id": acct["id"], "expires_at": new_expiry}
@@ -1109,7 +1112,9 @@ def record_refund(invoice_id: str, req: RefundRequest,
         # the account": a customer refunding one month of a stack of three
         # keeps the other two, and settling this invoice added precisely
         # months * 30 days (manual_settle above, and the webhook path).
-        bought = inv["months"] * 30 * 86400
+        # An invited account also got a free month for this payment.
+        bought = (inv["months"] * 30 * 86400
+                  + referrals.on_refunded(conn, acct["id"], invoice_id))
         new_expiry = max(0, acct["expires_at"] - bought)
         status = acct["status"]
         if status == "active" and new_expiry <= now:

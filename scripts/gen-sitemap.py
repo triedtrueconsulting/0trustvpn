@@ -29,11 +29,14 @@ SITE = "https://0trustvpn.com"
 PAGES = [
     ("/",                 "index.html",           "1.0", "weekly"),
     ("/trial",            "trial.html",           "0.9", "weekly"),
-    # Two landing pages that answer a query people actually type. High
+    # Landing pages that each answer a query people actually type. High
     # priority because they are the entry points, not the destination.
     ("/proxy",            "proxy.html",           "0.9", "weekly"),
     ("/crypto-vpn",       "crypto-vpn.html",      "0.8", "monthly"),
+    ("/multi-hop-vpn",    "multi-hop-vpn.html",   "0.8", "monthly"),
+    ("/linux-vpn",        "linux-vpn.html",       "0.8", "monthly"),
     ("/renew",            "renew.html",           "0.6", "monthly"),
+    ("/invite",           "invite.html",          "0.5", "monthly"),
     ("/download",         "download.html",        "0.9", "weekly"),
     ("/help",             "help.html",            "0.8", "weekly"),
     ("/audit",            "audit.html",           "0.8", "monthly"),

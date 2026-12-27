@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multi-Hop VPN: What a Second Server Hides, and What It Costs</title>
+<meta name="description" content="What a multi-hop (double) VPN protects against, what it does not, when one server is enough, and how to route in through one country and out through another.">
+<link rel="canonical" href="https://0trustvpn.com/multi-hop-vpn">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="0trustvpn">
+<meta property="og:locale" content="en">
+<meta property="og:title" content="Multi-Hop VPN: What a Second Server Hides, and What It Costs">
+<meta property="og:description" content="What a multi-hop (double) VPN protects against, what it does not, when one server is enough, and how to route in through one country and out through another.">
+<meta property="og:url" content="https://0trustvpn.com/multi-hop-vpn">
+<meta property="og:image" content="https://0trustvpn.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="0trustvpn — encrypted mesh VPN">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Multi-Hop VPN: What a Second Server Hides, and What It Costs">
+<meta name="twitter:description" content="What a multi-hop (double) VPN protects against, what it does not, when one server is enough, and how to route in through one country and out through another.">
+<meta name="twitter:image" content="https://0trustvpn.com/og.png">
+<!-- SEO:JSONLD -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebPage",
+      "@id": "https://0trustvpn.com/multi-hop-vpn#webpage",
+      "url": "https://0trustvpn.com/multi-hop-vpn",
+      "name": "Multi-Hop VPN: What a Second Server Hides, and What It Costs",
+      "description": "What a multi-hop (double) VPN protects against, what it does not, when one server is enough, and how to route in through one country and out through another.",
+      "isPartOf": {
+        "@id": "https://0trustvpn.com/#website"
+      },
+      "publisher": {
+        "@id": "https://0trustvpn.com/#organization"
+      },
+      "inLanguage": "en",
+      "breadcrumb": {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "Home",
+            "item": "https://0trustvpn.com/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "Multi-Hop VPN: What a Second Server Hides, and What It Costs"
+          }
+        ]
+      }
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "https://0trustvpn.com/multi-hop-vpn#faq",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Is a multi-hop VPN worth it?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "For most people, no. If you want your internet provider or the cafe wifi kept out of your browsing, one hop does that. The second hop is worth its cost when you care about one particular server being monitored, or taken, while you are using it."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does multi-hop slow the connection down?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Every packet travels further, so pages take longer to start loading, and your speed is capped by the slower of the two servers. How much depends on where you are. Compare both on your own connection before you settle on one."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Is multi-hop the same as Tor?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No, and the difference matters. Tor uses three relays normally run by different people who do not know each other. Both of our servers are run by us. Multi-hop protects you from trouble at one server. It does not remove the need to trust the company running both, which is why we publish what we store and how to check it . If your safety depends on trusting no single operator, use Tor."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can multi-hop traffic still be traced?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "By somebody who can watch both servers at once, possibly. They can compare the timing and size of what goes into one with what comes out of the other. Two countries make that harder to arrange, not impossible. And no number of hops helps if you sign in to an account under your own name."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Why these three countries?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Switzerland, Iceland and Romania are outside the Five, Nine and Fourteen Eyes intelligence-sharing alliances. That is a fact about treaties, not a promise that no court there can act. What a court could obtain is limited by what the servers keep, and the audit page lists that."
+          }
+        }
+      ]
+    }
+  ]
+}
+</script>
+<!-- /SEO:JSONLD -->
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/favicon.svg">
+<link rel="stylesheet" href="/fonts/faces.css">
+<link rel="stylesheet" href="/site.css">
+<style>
+  .steps li { padding-left: 4px; }
+</style>
+</head>
+<body class="has-sitenav">
+
+<nav class="sitenav">
+  <a class="sitenav-skip" href="#content">Skip to content</a>
+  <a class="sitenav-brand" href="/"><span class="zero">0</span><span>trustvpn</span></a>
+  <span class="sitenav-crumb">/ multi-hop</span>
+  <div class="sitenav-links">
+    <a href="/#how">How it works</a>
+    <a href="/#jurisdictions">Jurisdictions</a>
+    <a href="/#pricing">Pricing</a>
+    <a href="/audit">Audit</a>
+    <a href="/download">Download</a>
+    <a href="/status">Status</a>
+    <a href="/help">Help</a>
+    <a href="/proxy">Free proxy</a>
+  </div>
+  <a class="sitenav-cta" href="/trial">Free trial</a>
+</nav>
+<main id="content" tabindex="-1">
+  <h1>Multi-hop VPN, explained</h1>
+  <p class="sub">A multi-hop VPN, sometimes sold as a double VPN, sends your
+  traffic in through one server and out through another. It solves one
+  specific problem. Here is that problem, what it costs to solve, and the
+  things it leaves alone.</p>
+
+  <div class="ok">
+    <strong>The short answer:</strong> with one server, that server sees both
+    your address and where you are going. With two, neither one sees both. Use
+    it if a single server being watched or seized is part of your worry. For
+    everything else one hop is faster and enough.
+  </div>
+
+  <h2>Who sees what</h2>
+  <table class="cmp">
+    <thead><tr><th>Observer</th><th>One hop</th><th>Two hops</th></tr></thead>
+    <tbody>
+      <tr><td>Your internet provider</td>
+        <td>That you use the VPN server</td><td>That you use the entry server, not the exit</td></tr>
+      <tr><td>The entry server</td>
+        <td>Your address and your destination</td><td>Your address and the exit, never your destination</td></tr>
+      <tr><td>The exit server</td>
+        <td>The same machine</td><td>Your destination and the entry, never your address</td></tr>
+      <tr><td>The site you visit</td>
+        <td>The VPN server&rsquo;s address</td><td>The exit server&rsquo;s address</td></tr>
+    </tbody>
+  </table>
+
+  <h2>How it works here</h2>
+  <p>Your device sets up its WireGuard tunnel with the exit server&rsquo;s key,
+  and sends the packets to the entry server. The entry passes them on without
+  being able to open them. Only the exit can. That is one layer of encryption
+  running the whole way, not two layers stacked, and it means the entry has
+  nothing to read even if somebody is standing at it.</p>
+  <p>You can pick any two of Zurich, Reykjavik and Bucharest. The two must be
+  different, because entering and leaving by the same machine would hide
+  nothing.</p>
+<pre>sudo 0trust connect zur --exit buc    # in through Zurich, out through Bucharest
+sudo 0trust rotate                    # move to a fresh pair of routes
+sudo 0trust connect zur               # back to a single hop</pre>
+  <p>The route is chosen when you connect and stays the same for as long as you
+  are connected. To change it, run <code>0trust rotate</code> or press Rotate
+  now in the desktop app.</p>
+
+  <h2>Common questions</h2>
+  <div class="q">
+    <h3>Is a multi-hop VPN worth it?</h3>
+    <p>For most people, no. If you want your internet provider or the cafe
+    wifi kept out of your browsing, one hop does that. The second hop is worth
+    its cost when you care about one particular server being monitored, or
+    taken, while you are using it.</p>
+  </div>
+  <div class="q">
+    <h3>Does multi-hop slow the connection down?</h3>
+    <p>Yes. Every packet travels further, so pages take longer to start
+    loading, and your speed is capped by the slower of the two servers. How
+    much depends on where you are. Compare both on your own connection before
+    you settle on one.</p>
+  </div>
+  <div class="q">
+    <h3>Is multi-hop the same as Tor?</h3>
+    <p>No, and the difference matters. Tor uses three relays normally run by
+    different people who do not know each other. Both of our servers are run
+    by us. Multi-hop protects you from trouble at one server. It does not
+    remove the need to trust the company running both, which is why we publish
+    <a href="/audit">what we store and how to check it</a>. If your safety
+    depends on trusting no single operator, use Tor.</p>
+  </div>
+  <div class="q">
+    <h3>Can multi-hop traffic still be traced?</h3>
+    <p>By somebody who can watch both servers at once, possibly. They can
+    compare the timing and size of what goes into one with what comes out of
+    the other. Two countries make that harder to arrange, not impossible. And
+    no number of hops helps if you sign in to an account under your own
+    name.</p>
+  </div>
+  <div class="q">
+    <h3>Why these three countries?</h3>
+    <p>Switzerland, Iceland and Romania are outside the Five, Nine and
+    Fourteen Eyes intelligence-sharing alliances. That is a fact about
+    treaties, not a promise that no court there can act. What a court could
+    obtain is limited by what the servers keep, and the
+    <a href="/audit">audit page</a> lists that.</p>
+  </div>
+
+  <div class="ok">
+    <strong>See whether you notice the difference.</strong>
+    <span data-trial="label-cap">One week</span> free, no card, no email.
+    <p>
+      <a href="/trial" class="cta">Get a free token</a>
+    </p>
+  </div>
+
+  <p class="muted">
+    <a href="/">0trustvpn</a> &middot; <a href="/linux-vpn">VPN for Linux</a> &middot;
+    <a href="/audit">No-logs audit</a> &middot; <a href="/help">Help</a> &middot;
+    <a href="/download">Download</a>
+  </p>
+</main>
+<script src="/trial-config.js"></script>
+</body>
+</html>

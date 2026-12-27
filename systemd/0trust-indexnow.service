@@ -1,0 +1,24 @@
+[Unit]
+Description=Tell search engines which public pages changed
+After=network-online.target
+Wants=network-online.target
+# The off switch. It survives a re-install, which `systemctl disable` would not.
+ConditionPathExists=!/etc/0trust/indexnow.off
+
+[Service]
+Type=oneshot
+# No standing account and no access to the control plane's data: it reads
+# public pages and keeps one small file of their hashes.
+DynamicUser=yes
+StateDirectory=0trust-indexnow
+InaccessiblePaths=-/var/lib/0trust -/etc/0trust
+ExecStart=/usr/bin/python3 /opt/0trust/scripts/indexnow.py \
+    --webroot /var/www/0trust --state /var/lib/0trust-indexnow/state.json
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictRealtime=true

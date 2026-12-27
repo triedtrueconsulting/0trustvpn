@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily check for changed public pages to tell search engines about
+
+[Timer]
+# Daily is enough: a run with nothing changed sends nothing at all.
+OnBootSec=30min
+OnCalendar=daily
+RandomizedDelaySec=4h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

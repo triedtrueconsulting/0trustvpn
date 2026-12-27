@@ -546,6 +546,10 @@ cd mobile/ios
 
 - [ ] **Final review of public-facing copy**: landing page, help, audit, security-policy. Especially the explicit no-logs claims — make sure every word is true and verifiable.
 - [ ] **Test failure modes**: kill the BTCPay box for an hour (test that customer disconnects are graceful). Kill a mesh node (test that the sweeper deactivates it). Re-test that paying customers can still connect during a BTCPay outage.
+- [ ] **Get into search results.** Nothing on the server can do this step for you:
+      1. Add `0trustvpn.com` to [Google Search Console](https://search.google.com/search-console) as a Domain property, proving it with the DNS record it gives you, and submit `https://0trustvpn.com/sitemap.xml`.
+      2. Do the same in [Bing Webmaster Tools](https://www.bing.com/webmasters), which can import the site from Search Console.
+      3. After that, Bing, Yandex and others are told about changed pages automatically. Check with `sudo systemctl start 0trust-indexnow.service; journalctl -u 0trust-indexnow -n 5`. Google re-reads the sitemap by itself.
 - [ ] **Announcements**, in order of escalation:
       1. Mastodon / Bluesky / Nostr — your existing personal accounts first
       2. r/PrivacyGuides, r/Monero, r/selfhosted — they have community standards, read them first

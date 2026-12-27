@@ -259,15 +259,20 @@ def graphs():
                      ("status.html", "/status"),
                      ("trial.html", "/trial"),
                      ("renew.html", "/renew"),
+                     ("invite.html", "/invite"),
                      ("proxy.html", "/proxy"),
-                     ("crypto-vpn.html", "/crypto-vpn")):
+                     ("crypto-vpn.html", "/crypto-vpn"),
+                     ("multi-hop-vpn.html", "/multi-hop-vpn"),
+                     ("linux-vpn.html", "/linux-vpn")):
         t, d = page_meta(fn)
         out[fn] = [webpage(path, t, d)]
 
-    # The two landing pages answer a specific question people type, and each
+    # The landing pages answer a specific question people type, and each
     # carries its own Q&A. A FAQPage block is how an answer engine gets those
     # answers from us rather than from a review site that guessed.
-    for fn, path in (("proxy.html", "/proxy"), ("crypto-vpn.html", "/crypto-vpn")):
+    for fn, path in (("proxy.html", "/proxy"), ("crypto-vpn.html", "/crypto-vpn"),
+                     ("multi-hop-vpn.html", "/multi-hop-vpn"),
+                     ("linux-vpn.html", "/linux-vpn")):
         entries = faq_entries(fn)
         if entries:
             out[fn].append({

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Invite a Friend — a Free Month Each</title>
+<meta name="description" content="Share your 0trustvpn invite link. When a friend pays for their first month you both get a free one, and we delete the record of who invited whom.">
+<link rel="canonical" href="https://0trustvpn.com/invite">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="0trustvpn">
+<meta property="og:locale" content="en">
+<meta property="og:title" content="Invite a Friend — a Free Month Each">
+<meta property="og:description" content="Share your 0trustvpn invite link. When a friend pays for their first month you both get a free one, and we delete the record of who invited whom.">
+<meta property="og:url" content="https://0trustvpn.com/invite">
+<meta property="og:image" content="https://0trustvpn.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="0trustvpn — encrypted mesh VPN">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Invite a Friend — a Free Month Each">
+<meta name="twitter:description" content="Share your 0trustvpn invite link. When a friend pays for their first month you both get a free one, and we delete the record of who invited whom.">
+<meta name="twitter:image" content="https://0trustvpn.com/og.png">
+
+<!-- SEO:JSONLD -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebPage",
+      "@id": "https://0trustvpn.com/invite#webpage",
+      "url": "https://0trustvpn.com/invite",
+      "name": "Invite a Friend — a Free Month Each",
+      "description": "Share your 0trustvpn invite link. When a friend pays for their first month you both get a free one, and we delete the record of who invited whom.",
+      "isPartOf": {
+        "@id": "https://0trustvpn.com/#website"
+      },
+      "publisher": {
+        "@id": "https://0trustvpn.com/#organization"
+      },
+      "inLanguage": "en",
+      "breadcrumb": {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "Home",
+            "item": "https://0trustvpn.com/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "Invite a Friend — a Free Month Each"
+          }
+        ]
+      }
+    }
+  ]
+}
+</script>
+<!-- /SEO:JSONLD -->
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/favicon.svg">
+<link rel="stylesheet" href="/fonts/faces.css">
+<link rel="stylesheet" href="/site.css">
+<style>
+  #tok { text-transform: uppercase; }
+  #tok::placeholder { text-transform: none; }
+  .card > button { margin-top: 16px; }
+  .link { background: var(--bg); border: 1px solid var(--line-strong); border-radius: 10px;
+          padding: 12px 16px; font: 400 14px/24px var(--mono); word-break: break-all; }
+</style>
+</head>
+<body class="has-sitenav">
+
+<nav class="sitenav">
+  <a class="sitenav-skip" href="#content">Skip to content</a>
+  <a class="sitenav-brand" href="/"><span class="zero">0</span><span>trustvpn</span></a>
+  <span class="sitenav-crumb">/ invite</span>
+  <div class="sitenav-links">
+    <a href="/#how">How it works</a>
+    <a href="/#jurisdictions">Jurisdictions</a>
+    <a href="/#pricing">Pricing</a>
+    <a href="/audit">Audit</a>
+    <a href="/download">Download</a>
+    <a href="/status">Status</a>
+    <a href="/help">Help</a>
+    <a href="/proxy">Free proxy</a>
+  </div>
+  <a class="sitenav-cta" href="/trial">Free trial</a>
+</nav>
+
+<main id="content" tabindex="-1">
+  <h1>Invite a friend</h1>
+  <p class="sub">When somebody signs up with your link and pays, you both get a
+  free month. You need to have paid for at least one month yourself.</p>
+
+  <div class="card" id="cardToken">
+    <label for="tok">Account token</label>
+    <input id="tok" type="text" placeholder="XXXX-XXXX-XXXX-XXXX" maxlength="19"
+           autocomplete="off" spellcheck="false" autocapitalize="characters">
+    <p class="muted">Your token never goes in the link. The link carries a
+    separate code that cannot be used to sign in.</p>
+    <button id="get">Get my invite link</button>
+    <p class="err hide" id="err" role="alert"></p>
+  </div>
+
+  <div class="card hide" id="cardLink">
+    <p>Your invite link</p>
+    <div class="link" id="link"></div>
+    <button id="copy">Copy the link</button>
+    <p class="muted" id="tally"></p>
+  </div>
+
+  <h2>How it works</h2>
+  <ul>
+    <li><strong>Your friend&rsquo;s month</strong> is added as soon as their
+      first payment confirms. The code also works with the
+      <a href="/trial">free trial</a>, and counts when they pay.</li>
+    <li><strong>Your month</strong> is added about five weeks after that, once
+      the 30-day refund window has closed. If they ask for a refund, neither of
+      you keeps the free month.</li>
+    <li>There is no limit on how many people you can invite.</li>
+  </ul>
+
+  <h2>What we keep</h2>
+  <p>To pay both sides we have to remember which account used whose code. We
+  delete that record when your month is added, or after 60 days if they never
+  pay. After that we keep only your code and the number of months it earned,
+  not who earned them. The <a href="/privacy">privacy policy</a> says the
+  same.</p>
+  <p>An invite links your account to somebody else&rsquo;s for a few weeks. If
+  that matters to you, do not use one.</p>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  function fail(msg) { $('err').textContent = msg; $('err').classList.remove('hide'); }
+
+  $('tok').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('get').click(); });
+
+  $('get').addEventListener('click', async () => {
+    $('err').classList.add('hide');
+    const bare = $('tok').value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (bare.length !== 16) return fail('That is not a 16-character account token.');
+    $('get').disabled = true;
+    try {
+      const res = await fetch('/api/v1/account/invite', {
+        method: 'POST',
+        headers: { 'X-Account-Token': bare.replace(/(.{4})(?=.)/g, '$1-') },
+      });
+      const out = await res.json();
+      if (res.status === 401) throw new Error('No account with that token.');
+      if (!res.ok) throw new Error(out.detail || 'Could not get your link. Try again in a moment.');
+      $('link').textContent = location.origin + '/#invite=' + out.code;
+      $('tally').textContent = `Free months earned so far: ${out.months_earned}. `
+        + `Paid invitations waiting for the refund window: ${out.pending}.`;
+      $('cardLink').classList.remove('hide');
+    } catch (e) {
+      fail(e.message);
+    } finally { $('get').disabled = false; }
+  });
+
+  $('copy').addEventListener('click', () => {
+    navigator.clipboard.writeText($('link').textContent).then(() => {
+      $('copy').textContent = 'Copied';
+      setTimeout(() => { $('copy').textContent = 'Copy the link'; }, 1800);
+    });
+  });
+})();
+</script>
+</body>
+</html>
