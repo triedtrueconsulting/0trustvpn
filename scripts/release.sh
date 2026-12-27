@@ -7,10 +7,13 @@
 # What it produces in releases/<version>/:
 #   0trust-<version>-linux-amd64        Per-platform binaries
 #   0trust-<version>-linux-arm64
+#   0trust-<version>-linux-armv6        32-bit Raspberry Pi
 #   0trust-<version>-darwin-amd64
 #   0trust-<version>-darwin-arm64
 #   0trust-<version>-windows-amd64.exe
 #   0trust_<version>_amd64.deb          Packages, when they have been built
+#   0trust-<version>-1.x86_64.rpm
+#   0trust-<version>-1-x86_64.pkg.tar.zst
 #   0trust-<version>-x86_64.AppImage
 #   0trust-<version>-x64.msi            (built on Windows; staged, see below)
 #   0trust-<version>.apk                (built in Android Studio; staged)
@@ -141,6 +144,11 @@ if command -v dpkg-deb >/dev/null 2>&1; then
 else
     log "  dpkg-deb not present — skipping the .deb build"
 fi
+# Same reasoning as the AppImage below: nfpm comes off the Go module proxy, so
+# do not die here — the cross-check insists on the files being staged instead.
+log "  building .rpm and Arch packages"
+VERSION="$VERSION" ./installer/linux/nfpm/build.sh >/dev/null 2>&1 \
+    || log "  .rpm / Arch packages unavailable here — stage them instead"
 # The AppImage needs appimagetool, which the build script fetches from GitHub.
 # Attempt it, but do not die: an unreachable network is not a reason to fail a
 # release, and the cross-check below will insist the artifact be staged instead.
@@ -157,7 +165,8 @@ if [[ -x installer/linux/appimage/build.sh ]]; then
     done
 fi
 
-for f in installer/linux/deb/out/*.deb installer/linux/appimage/out/*.AppImage; do
+for f in installer/linux/deb/out/*.deb installer/linux/nfpm/out/* \
+         installer/linux/appimage/out/*.AppImage; do
     [[ -e "$f" ]] || continue
     cp "$f" "$RELEASE_DIR/" && log "  $(basename "$f")"
 done

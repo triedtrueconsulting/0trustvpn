@@ -102,7 +102,7 @@ try:
         # it rather than reading whatever the served fallback said.
         headline = ("Free VPN trial. "
                     + api_main.duration_label(api_main.TRIAL_DAYS_DEFAULT).capitalize()
-                    + ", no card.")
+                    + ", no card")
         try:
             page.wait_for_function("t => document.querySelector('h1').innerText === t",
                                    arg=headline, timeout=8000)

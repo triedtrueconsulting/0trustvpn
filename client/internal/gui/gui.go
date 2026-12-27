@@ -54,6 +54,13 @@ var appJS []byte
 //go:embed assets/favicon.png
 var faviconPNG []byte
 
+// The chart the route is drawn on. Byte-identical to web/map.svg — the site
+// draws the same three cities — and test_site.py fails if they drift, because
+// the city coordinates in app.js are positions in this file's viewBox.
+//
+//go:embed assets/map.svg
+var mapSVG []byte
+
 // The brand faces, embedded rather than fetched.
 //
 // index.html linked fonts.googleapis.com, which is wrong twice over in a
@@ -109,6 +116,7 @@ func Serve(openBrowser bool) error {
 	// asks for /favicon.ico regardless of what the document declares.
 	mux.HandleFunc("/favicon.png", handleFavicon)
 	mux.HandleFunc("/favicon.ico", handleFavicon)
+	mux.HandleFunc("/map.svg", handleMap)
 	// Served straight out of the embedded FS; the paths in faces.css are
 	// /fonts/<file>, the same shape the website uses.
 	mux.Handle("/fonts/", http.StripPrefix("/fonts/",
@@ -257,6 +265,12 @@ func handleFavicon(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(faviconPNG)
 }
 
+func handleMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "max-age=86400")
+	_, _ = w.Write(mapSVG)
+}
+
 func handleJS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	_, _ = w.Write(appJS)
@@ -286,14 +300,16 @@ type StateView struct {
 	// No omitempty on the counts: zero devices is a real, displayable answer,
 	// and omitting it made a brand-new account render "—" as though the load
 	// had failed.
-	DeviceCount  int    `json:"device_count"`
-	Plan         string `json:"plan,omitempty"` // trial | paid
-	MaxDevices   int    `json:"max_devices"`
-	TunnelUp     bool   `json:"tunnel_up"`
-	Multihop     bool   `json:"multihop"`
-	EntryRegion  string `json:"entry_region,omitempty"`
-	ExitRegion   string `json:"exit_region,omitempty"`
-	HopExpiresAt int64  `json:"hop_expires_at,omitempty"`
+	DeviceCount int    `json:"device_count"`
+	Plan        string `json:"plan,omitempty"` // trial | paid
+	MaxDevices  int    `json:"max_devices"`
+	TunnelUp    bool   `json:"tunnel_up"`
+	// TunnelUp is the interface; TunnelLive is a node that has answered it
+	// recently. Only the second one means traffic is getting through.
+	TunnelLive  bool   `json:"tunnel_live"`
+	Multihop    bool   `json:"multihop"`
+	EntryRegion string `json:"entry_region,omitempty"`
+	ExitRegion  string `json:"exit_region,omitempty"`
 	// Entry and exit are one machine. The routing is real; the privacy
 	// property multi-hop exists for is not, and the page must say so.
 	SameHost bool `json:"same_host"`
@@ -354,14 +370,14 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view := StateView{
-		LoggedIn:     st.Token != "",
-		APIBase:      st.APIBase,
-		TunnelUp:     wg.IsUp(),
-		Multihop:     st.ExitRegion != "",
-		SameHost:     st.SameHost,
-		EntryRegion:  st.EntryRegion,
-		ExitRegion:   st.ExitRegion,
-		HopExpiresAt: st.ExpiresAt,
+		LoggedIn:    st.Token != "",
+		APIBase:     st.APIBase,
+		TunnelUp:    wg.IsUp(),
+		TunnelLive:  wg.Live(),
+		Multihop:    st.ExitRegion != "",
+		SameHost:    st.SameHost,
+		EntryRegion: st.EntryRegion,
+		ExitRegion:  st.ExitRegion,
 
 		KillSwitch:          st.KillSwitch,
 		KillSwitchSupported: wg.KillSwitchSupported(),
@@ -450,9 +466,10 @@ func handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "POST only")
 		return
 	}
-	if wg.IsUp() {
-		_ = wg.Down()
+	if st, err := config.Load(); err == nil {
+		transport.Stop(st)
 	}
+	_ = wg.Down()
 	if err := config.Clear(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -524,10 +541,15 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(resp.Peers) == 0 {
+		writeErr(w, 502, "the service returned no node to connect to")
+		return
+	}
+
 	st.InterfaceIP = resp.InterfaceIP
+	st.InterfaceIP6 = resp.InterfaceIP6
 	st.EntryRegion = body.Region
 	st.ExitRegion = body.ExitRegion
-	st.ExpiresAt = resp.ExpiresAt
 	// Every other client honours this; the window was the one surface that
 	// went on claiming the exit never sees your IP on a deployment where
 	// entry and exit are the same machine.
@@ -546,21 +568,21 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6, resp.DNS, resp.Peers,
-		wg.OptionsFor(st.KillSwitch, tr.MTU)...)
-	if _, err := wg.WriteConfig(cfg); err != nil {
+	if _, err := wg.Apply(transport.Config(st, resp, tr)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := wg.Up(); err != nil {
-		writeErr(w, 500, err.Error())
+	// An interface that exists is not a tunnel that works. The command line
+	// has always waited for the node to answer before saying "connected".
+	hs, hsErr := wg.WaitForHandshake(wg.HandshakeTimeout)
+	if hsErr == nil && hs.IsZero() {
+		writeErr(w, 504, "The node did not answer, so nothing is getting through. "+
+			"Your traffic is blocked rather than exposed. Try another region, "+
+			"or disconnect to get back online.")
 		return
 	}
 
-	endpoint := ""
-	if len(resp.Peers) > 0 {
-		endpoint = resp.Peers[0].Endpoint
-	}
+	endpoint := resp.Peers[0].Endpoint
 	writeJSON(w, 200, map[string]any{
 		"ok":         true,
 		"multihop":   resp.Multihop,
@@ -630,28 +652,28 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	st.ExpiresAt = resp.ExpiresAt
+	st.SameHost = resp.SameHost
+	tr := transport.Apply(st, resp)
 	if err := st.Save(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 
-	cfg := wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6, resp.DNS, resp.Peers,
-		wg.OptionsFor(st.KillSwitch)...)
+	cfg := transport.Config(st, resp, tr)
 	if wg.IsUp() {
-		if err := wg.SyncConfig(cfg); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		_, err = wg.Apply(cfg)
 	} else {
-		_, _ = wg.WriteConfig(cfg)
+		_, err = wg.WriteConfig(cfg)
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
 	}
 
 	writeJSON(w, 200, map[string]any{
 		"ok":         true,
 		"entry_node": resp.EntryNode,
 		"exit_node":  resp.ExitNode,
-		"expires_at": resp.ExpiresAt,
 	})
 }
 
@@ -825,11 +847,9 @@ func handleRemoveDevice(w http.ResponseWriter, r *http.Request) {
 	// no longer resolves it, so keeping it would make the next connect look
 	// like a stranger's key. Drop it and tear the tunnel down.
 	if req.Pubkey == st.PublicKey {
-		if wg.IsUp() {
-			_ = wg.Down()
-		}
+		_ = wg.Down()
 		st.PrivateKey, st.PublicKey, st.InterfaceIP = "", "", ""
-		st.EntryRegion, st.ExitRegion, st.ExpiresAt = "", "", 0
+		st.EntryRegion, st.ExitRegion = "", ""
 		if err := st.Save(); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -912,7 +932,7 @@ func handleTrial(w http.ResponseWriter, r *http.Request) {
 	}
 
 	base := strings.TrimRight(st.APIBase, "/")
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: api.Transport}
 
 	resp, err := client.Get(base + "/api/v1/trial/challenge")
 	if err != nil {
@@ -1134,7 +1154,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	base := strings.TrimRight(st.APIBase, "/")
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: api.Transport}
 	resp, err := client.Get(base + "/api/v1/config")
 	if err != nil {
 		writeErr(w, 502, "could not reach the server: "+err.Error())

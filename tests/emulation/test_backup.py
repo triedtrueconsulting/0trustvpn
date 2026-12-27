@@ -187,6 +187,16 @@ try:
     newest = dbs[-1]
     archive = os.path.join(BACKUP_DIR, "daily", newest)
 
+    print("\n[4b] the hourly timer keeps its own set")
+    r = run(["./scripts/backup.sh", "--auto"])
+    hourly = os.listdir(os.path.join(BACKUP_DIR, "hourly"))
+    check("a second run on the same day is an hourly backup",
+          r.returncode == 0 and any(f.endswith(".db.age") for f in hourly), hourly)
+    check("and does not push a daily one out",
+          sorted(os.listdir(os.path.join(BACKUP_DIR, "daily"))) == sorted(dailies))
+    unit = open(os.path.join(H.REPO, "systemd", "0trust-backup.service")).read()
+    check("which is how the timer calls it", "backup.sh --auto" in unit)
+
     print("\n[5] the restore from DR.md, step for step")
     H.shutdown()                       # "systemctl stop 0trust-api"
     restored = os.path.join(TMP, "restored.db")

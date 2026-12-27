@@ -60,7 +60,8 @@ mobile/ios/                       SwiftUI app + WireGuardKit packet-tunnel
                                   the names Theme.swift asks for in step.
 installer/windows/                WiX v4 MSI (0trust.wxs), build.ps1,
                                   resources/make-icon.py -> the committed .ico
-installer/linux/deb/              build.sh → .deb (amd64+arm64), TESTED working
+installer/linux/deb/              build.sh → .deb (amd64+arm64+armhf), TESTED working
+installer/linux/nfpm/             build.sh → .rpm (x86_64+aarch64) + Arch package
 installer/linux/appimage/         build.sh → AppImage (auto-fetches appimagetool)
 btcpay/                           BTCPay Server deploy + integration (lite path)
 canary/                           Warrant canary (PGP-signed weekly statements)
@@ -83,7 +84,11 @@ proxy/                            Visitor web proxy (/surf):
                                   guards.py (the security argument),
                                   rewrite.py, server.py
 tests/emulation/                  Full-stack suite: boots the product, drives it
-web/                              Landing + status/download/help/audit/privacy/
+tests/desktop/                    Real tunnels with the real client on macOS,
+                                  Windows and Linux runners (apps.yml only)
+web/                              (site.css is the shared look, map.svg the route
+                                  chart, img/ real app screenshots)
+                                  Landing + status/download/help/audit/privacy/
                                   terms/security + trial.html (free-trial signup)
                                   + renew.html (top up an existing token)
                                   + proxy.html / crypto-vpn.html (the two
@@ -254,7 +259,11 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
 - **One address per invoice.** The index comes from the `address_index`
   counter inside `db(write=True)`; two signups sharing an address makes two
   payments of the same amount impossible to attribute. A plain address in
-  `WALLET_BTC` is accepted but reused, and the dashboard says so.
+  a wallet slot is refused. It used to be accepted and reused, and since an
+  invoice settles when its address has received enough, every subscription
+  after the first sale was free. `_fresh_address_index()` also skips an
+  address that already holds money, because restoring a backup winds the
+  counter back.
 - **Free trial: one week, no identity.** A browser grinds a proof-of-work
   stamp, redeems it for an ordinary anonymous token, and the account expires in
   `ZTV_TRIAL_DAYS` days (default 7) with a lower device cap. Paying converts the
@@ -271,11 +280,10 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   Overstating it would be claim-vs-reality drift on our most visible page.
 - **iOS:** the branded app was built on explicit go-ahead (2026-09-04). The
   source under `mobile/ios/` is complete — SwiftUI app plus a WireGuardKit
-  packet-tunnel extension, `project.yml` generates the Xcode project — but
-  **nothing has ever compiled it**: there is no Swift toolchain in the build
-  environment and SwiftUI/NetworkExtension have no Linux SDK. Treat the first
-  `xcodegen generate && xcodebuild` on a Mac as the real gate and expect to fix
-  compile errors there. `mobile/ios/build.sh` is the release path (archive,
+  packet-tunnel extension, `project.yml` generates the Xcode project. **It
+  compiles, unsigned, for a device** (`apps.yml`, on a GitHub Mac, first green
+  2026-12-25) and **nothing has ever run it**. WireGuardKit comes from
+  `fetch-wireguard.sh`, which pins a commit and patches what Xcode refuses. `mobile/ios/build.sh` is the release path (archive,
   export, and a `--check` mode that runs the Mac-independent parts anywhere);
   it carries the same "nobody has run this" warning for the same reason.
   Shipping it still needs the Apple Developer Program, the
@@ -303,8 +311,18 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   tunnel, and the app sits at "connecting" with nothing naming the cause.
 - **Design system:** warm-dark palette
   `--bg #0c0c0a  --ink #f4ede0  --amber #d4a574  --terra #c44536  --moss #7d8f5a  --line #2a2820`.
-  Fonts: Instrument Serif (headings), JetBrains Mono (technical/labels),
-  IBM Plex Sans (body). Dark-only product.
+  Fonts: Instrument Serif (headings), JetBrains Mono (things compared
+  character by character: tokens, addresses, commands — not labels),
+  IBM Plex Sans (everything else). Weights 400 and 500. Dark-only product.
+  One look across the website (`web/site.css`), the desktop window
+  (`gui/assets/app.css`) and Android (`Theme.kt`, faces bundled in `res/font`):
+  quiet neutral surfaces, one accent, and one rich element, the ROUTE CHART.
+  A dashed line is a route only selected; solid amber is a tunnel that is up —
+  never draw a solid line for a tunnel that is not. "You" sits in the Atlantic
+  because no client knows where the customer is. `web/map.svg` and
+  `gui/assets/map.svg` are one file twice (test_site.py compares them);
+  `RouteChart.kt` carries the same geometry. `web/img/` holds screenshots of
+  the shipped interfaces: retake them when the interfaces change.
 
 ## Architecture invariants (things that must stay true)
 
@@ -329,6 +347,10 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   per-customer prefix, which would be a tracking identifier.
 - **Multi-hop requires entry ≠ exit.** Enforced by `_validate_regions()` in
   the API, shared by both register and rotate endpoints.
+- **A multi-hop pair lasts as long as its device.** It lapsed after 24 hours
+  and nothing shipped renewed it. Renewal in the client is no answer: a laptop
+  asleep past the deadline wakes with a dead tunnel holding the default route,
+  so the renewal request cannot get out either.
 - **A node joins the mesh by registering itself, never by hand-written SQL.**
   `install.sh --mode node` on a fresh Ubuntu 24.04 VPS does the whole thing:
   RAM-only hardening, a keypair generated in tmpfs, `POST /api/v1/node/provision`
@@ -785,7 +807,7 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   requires them identical, and runs six hostile bodies through it.
 
 - **Behind a CDN, `$remote_addr` is the edge and four things read it.** The
-  six `limit_req` zones, `X-Real-IP` (which feeds `admin._login_attempts` and
+  seven `limit_req` zones, `X-Real-IP` (which feeds `admin._login_attempts` and
   the admin audit log), and the `$remote_addr_anon` log map. Without the
   realip config every visitor behind one Cloudflare edge shares a rate-limit
   bucket, eight failed logins from anywhere lock the operator out, and the
@@ -805,6 +827,37 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   no disclosure, and disclosing one that is not there) and
   `cdn-realip-not-wildcard` refuses a forgeable trust list. docs/DEPLOY.md
   carries the DNS records, the cache rules and the proxy-the-API decision.
+
+- **ufw drops forwarded packets, so every node opens forwarding in ufw too.**
+  An accept in our own nftables table does not help: every table on the hook
+  votes and one drop wins. `ztv_ufw_open_forwarding` edits ufw's
+  before.rules; without it a node handshakes, answers DNS, looks healthy and
+  carries nothing.
+
+- **The obfuscation relay's packets must not enter the tunnel they carry.** On
+  Linux the relay sets `wg.RelayMark` and the config sets the same FwMark; on
+  macOS and Windows the node's address is left out of AllowedIPs. Only
+  `transport.Config` writes a client config, and only `wg.Apply` puts one in
+  force: `wg-quick up` does nothing when the interface already exists.
+
+- **`Down()` also cleans up after a tunnel that died on its own.**
+  `wg-quick down` refuses to run without the interface, which left the kill
+  switch blocking a customer who had been told "not connected".
+
+- **The client opens a new connection for every API request** (`api.Transport`).
+  A kept-alive one stays on the route it was opened on and hangs once the
+  tunnel changes.
+
+- **meshd polls every 5s and heartbeats every 30s.** A new device waits for
+  the poll, so it has to stay well under the client's 30s handshake wait.
+  Polling has its own nginx zone (`mesh`).
+
+- **A refresh keeps a node's key, a reboot does not.** `node-enroll.sh` keeps a
+  key it finds on tmpfs, and the control plane keeps the node's customers when
+  the key is unchanged.
+
+- **Backups are hourly and nothing older than five weeks is kept**, on the box
+  or off it. privacy.html §8 and AUDIT.md §8 promise that.
 
 - **Every box patches itself, and nothing reboots itself.**
   `install_auto_updates` configures unattended-upgrades on the control plane

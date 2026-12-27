@@ -11,9 +11,15 @@
 #      can copy a half-written WAL)
 #   2. age-encrypt to the operator's backup recipient key
 #   3. Push to an off-host destination
-#   4. Local rotation: keep 7 daily + 4 weekly + 12 monthly
+#   4. Local rotation: keep 24 hourly + 7 daily + 4 weekly.
+#      Nothing older, here or off-site: the privacy policy says a deleted
+#      account is gone from the backups within five weeks
 #
-# Run from cron daily.  Tested with sqlite3 3.40+ and age 1.0+.
+# 0trust-backup.timer runs this every hour with --auto: the first run of a day
+# is that day's daily backup, the rest are hourly. Nightly alone meant a dead
+# server took up to a day of paying customers with it, and an anonymous
+# account cannot be looked up and put back by hand. With no argument it always
+# writes a daily one.  Tested with sqlite3 3.40+ and age 1.0+.
 # ============================================================================
 set -euo pipefail
 
@@ -43,12 +49,17 @@ command -v age >/dev/null     || die "age not installed (apt-get install age)"
 [[ -f "$DB_PATH" ]]           || die "db missing: $DB_PATH"
 [[ -f "$AGE_RECIPIENT_FILE" ]] || die "age recipients file missing: $AGE_RECIPIENT_FILE"
 
-mkdir -p "$BACKUP_DIR"/{daily,weekly,monthly}
+mkdir -p "$BACKUP_DIR"/{hourly,daily,weekly}
 
 # ----- Snapshot + encrypt -----
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 snapshot="$BACKUP_DIR/.snap-$ts.db"
-final="$BACKUP_DIR/daily/0trust-${ts}.db.age"
+slot=daily
+if [[ "${1:-}" == "--auto" ]] \
+   && compgen -G "$BACKUP_DIR/daily/0trust-${ts:0:8}T*.db.age" >/dev/null; then
+    slot=hourly
+fi
+final="$BACKUP_DIR/$slot/0trust-${ts}.db.age"
 
 # The snapshot is a full, unencrypted copy of every account, device and
 # invoice. If anything below fails — a bad recipients file, a full disk, age
@@ -73,7 +84,7 @@ ok "$final ($(du -h "$final" | cut -f1))"
 # Never copied in the clear: age reads it and writes only the ciphertext, so
 # the secrets exist unencrypted only where they already did.
 if [[ -f "$ENV_PATH" ]]; then
-    env_final="$BACKUP_DIR/daily/0trust-env-${ts}.env.age"
+    env_final="$BACKUP_DIR/$slot/0trust-env-${ts}.env.age"
     age -R "$AGE_RECIPIENT_FILE" -o "$env_final" "$ENV_PATH"
     chmod 600 "$env_final"
     ok "$env_final"
@@ -87,9 +98,8 @@ else
     log "  file lives elsewhere."
 fi
 
-# ----- Promote to weekly / monthly -----
+# ----- Promote to weekly -----
 dow=$(date -u +%u)            # 1=Mon ... 7=Sun
-dom=$(date -u +%d)
 # Both artifacts move together. A weekly database without the weekly
 # environment beside it restores into the same broken state.
 promote() {   # promote <dir>
@@ -98,8 +108,7 @@ promote() {   # promote <dir>
         && cp "$env_final" "$BACKUP_DIR/$1/$(basename "$env_final")"
     log "Promoted to $1"
 }
-if [[ "$dow" == "7" ]]; then promote weekly; fi
-if [[ "$dom" == "01" ]]; then promote monthly; fi
+if [[ "$slot" == daily && "$dow" == "7" ]]; then promote weekly; fi
 
 # ----- Rotation -----
 # Rotate each ARTIFACT TYPE separately, not the directory as a whole.
@@ -126,7 +135,7 @@ keep_newest() {
         log "  pruned $old"
     done
 }
-for spec in "daily 7" "weekly 4" "monthly 12"; do
+for spec in "hourly 24" "daily 7" "weekly 4" "monthly 0"; do   # monthly: kept by older versions
     set -- $spec
     keep_newest "$BACKUP_DIR/$1" "0trust-2*.db.age"    "$2"
     keep_newest "$BACKUP_DIR/$1" "0trust-env-*.env.age" "$2"
@@ -139,6 +148,9 @@ if [[ -n "$OFFSITE_RCLONE_REMOTE" ]]; then
         rclone copy "$final" "$OFFSITE_RCLONE_REMOTE/" --quiet
         [[ -n "${env_final:-}" && -f "$env_final" ]] \
             && rclone copy "$env_final" "$OFFSITE_RCLONE_REMOTE/" --quiet
+        rclone delete "$OFFSITE_RCLONE_REMOTE/" --max-depth 1 --min-age 35d \
+               --include '0trust-*.age' --quiet \
+            || log "  could not remove old off-site backups"
         ok "off-site push done"
     else
         log "  rclone not installed; install + configure for off-site push"

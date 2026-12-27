@@ -278,8 +278,7 @@ def banner(target: str, views: int) -> str:
 <div id="ztv-banner" style="all:initial;display:block;position:sticky;top:0;
  z-index:2147483647;background:#0c0c0a;color:#f4ede0;
  font:14px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;
- border-bottom:1px solid #2a2820;box-shadow:0 1px 0 rgba(212,165,116,.18),
- 0 6px 24px -12px rgba(0,0,0,.9)">
+ border-bottom:1px solid #2a2820">
   <div class="ztv-row">
     <span class="ztv-mark">0trust</span>
     <span class="ztv-pitch">{pitch}</span>
@@ -293,7 +292,7 @@ def banner(target: str, views: int) -> str:
     #ztv-banner .ztv-row{{display:flex;align-items:center;gap:14px;
       flex-wrap:wrap;max-width:1180px;margin:0 auto;padding:10px 18px}}
     #ztv-banner .ztv-mark{{font:600 14px/1 ui-monospace,SFMono-Regular,
-      Menlo,monospace;letter-spacing:.04em;color:#d4a574;flex:none;
+      Menlo,monospace;color:#d4a574;flex:none;
       padding-right:14px;border-right:1px solid #2a2820}}
     #ztv-banner .ztv-pitch{{flex:1 1 22rem;min-width:0;color:#cfc7b8}}
     #ztv-banner .ztv-pitch strong{{color:#f4ede0;font-weight:600}}
@@ -302,17 +301,17 @@ def banner(target: str, views: int) -> str:
       border-radius:4px;padding:1px 6px}}
     #ztv-banner .ztv-form{{flex:0 1 15rem;margin:0}}
     #ztv-banner input{{width:100%;background:#161511;color:#f4ede0;
-      border:1px solid #2a2820;border-radius:6px;padding:6px 10px;
+      border:1px solid #3a372d;border-radius:10px;padding:8px 12px;
       font:13px ui-monospace,SFMono-Regular,Menlo,monospace;outline:none;
       transition:border-color .15s,box-shadow .15s}}
-    #ztv-banner input::placeholder{{color:#6f6858}}
+    #ztv-banner input::placeholder{{color:#8c8477}}
     #ztv-banner input:focus{{border-color:#d4a574;
       box-shadow:0 0 0 3px rgba(212,165,116,.16)}}
     #ztv-banner .ztv-cta{{flex:none;color:#0c0c0a;background:#d4a574;
-      padding:7px 14px;border-radius:6px;text-decoration:none;
-      font-weight:600;font-size:13px;white-space:nowrap;
-      transition:background .15s,transform .15s}}
-    #ztv-banner .ztv-cta:hover{{background:#e0b689;transform:translateY(-1px)}}
+      padding:8px 16px;border-radius:10px;text-decoration:none;
+      font-weight:500;font-size:14px;line-height:20px;white-space:nowrap;
+      transition:background-color .15s}}
+    #ztv-banner .ztv-cta:hover{{background:#e0b689}}
     @media (max-width:720px){{
       #ztv-banner .ztv-row{{gap:10px;padding:9px 14px}}
       #ztv-banner .ztv-form{{order:3;flex:1 1 100%}}
@@ -341,62 +340,51 @@ FONTS = '<link rel="stylesheet" href="/fonts/faces.css">'
 CSS = """
  *{box-sizing:border-box}
  body{background:#0c0c0a;color:#f4ede0;margin:0;
-   font:400 16px/1.65 'IBM Plex Sans',ui-sans-serif,system-ui,sans-serif;
+   font:400 16px/26px 'IBM Plex Sans',ui-sans-serif,system-ui,sans-serif;
    -webkit-font-smoothing:antialiased}
- /* A single soft light source behind the hero, so the page has depth without
-    anything moving or loading. */
- body::before{content:'';position:fixed;inset:0;pointer-events:none;
-   background:radial-gradient(60rem 32rem at 50% -14rem,
-     rgba(212,165,116,.10),transparent 70%)}
- .wrap{position:relative;max-width:46rem;margin:0 auto;padding:5rem 1.25rem 4rem}
- .mark{font:600 13px/1 'JetBrains Mono',ui-monospace,monospace;
-   letter-spacing:.12em;text-transform:uppercase;color:#d4a574;
-   display:block;margin-bottom:1.75rem}
- h1{font:400 clamp(2.1rem,5.5vw,3rem)/1.12 'Instrument Serif',Georgia,serif;
-   margin:0 0 .85rem;letter-spacing:-.01em}
- .lede{color:#a99f8d;font-size:1.05rem;margin:0 0 2.25rem;max-width:34rem}
+ .wrap{max-width:768px;margin:0 auto;padding:80px 24px 64px}
+ .mark{font:700 18px/24px 'JetBrains Mono',ui-monospace,monospace;
+   color:#d4a574;display:block;margin-bottom:40px}
+ h1{font:400 56px/60px 'Instrument Serif',Georgia,serif;
+   margin:0 0 16px;letter-spacing:-.01em;text-wrap:balance}
+ .lede{color:#a8a094;font-size:18px;line-height:28px;margin:0 0 40px;max-width:60ch}
  /* One control, not two boxes: the button sits inside the field. */
- .field{display:flex;align-items:center;gap:.5rem;background:#141310;
-   border:1px solid #2a2820;border-radius:10px;padding:.45rem .45rem .45rem .9rem;
-   transition:border-color .15s,box-shadow .15s}
- .field:focus-within{border-color:#d4a574;
-   box-shadow:0 0 0 4px rgba(212,165,116,.14)}
+ .field{display:flex;align-items:center;gap:8px;background:#131310;
+   border:1px solid #3a372d;border-radius:14px;padding:6px 6px 6px 16px;
+   transition:border-color .15s}
+ .field:focus-within{border-color:#d4a574}
  .field input{flex:1;min-width:0;background:none;border:0;outline:none;
-   color:#f4ede0;font:15px/1.4 'JetBrains Mono',ui-monospace,monospace;
-   padding:.55rem 0}
- .field input::placeholder{color:#6f6858}
- .field button{flex:none;background:#d4a574;color:#0c0c0a;border:0;
-   border-radius:7px;cursor:pointer;padding:.6rem 1.35rem;
-   font:600 15px/1 'IBM Plex Sans',system-ui,sans-serif;
-   transition:background .15s,transform .15s}
- .field button:hover{background:#e0b689;transform:translateY(-1px)}
- .facts{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;
-   background:#2a2820;border:1px solid #2a2820;border-radius:10px;
-   overflow:hidden;margin:1.5rem 0 2.5rem}
- .facts div{background:#0f0e0c;padding:.95rem 1rem}
- .facts dt{font:500 11px/1 'JetBrains Mono',ui-monospace,monospace;
-   letter-spacing:.1em;text-transform:uppercase;color:#7d8f5a;margin-bottom:.4rem}
- .facts dd{margin:0;font-size:.9rem;color:#cfc7b8}
- /* The honest part. Given its own frame in the warning colour, because
-    burying it would be the one thing this page must not do. */
- .limits{border:1px solid #2a2820;border-left:2px solid #c44536;
-   border-radius:8px;background:#100e0c;padding:1.15rem 1.25rem;margin:0 0 2rem}
- .limits h2{font:600 12px/1 'JetBrains Mono',ui-monospace,monospace;
-   letter-spacing:.1em;text-transform:uppercase;color:#c44536;margin:0 0 .6rem}
- .limits p{margin:0;color:#a99f8d;font-size:.94rem}
- .limits strong{color:#f4ede0}
- .cta{display:inline-block;margin-top:1.1rem;background:none;color:#d4a574;
-   border:1px solid #d4a574;border-radius:7px;padding:.6rem 1.15rem;
-   text-decoration:none;font-weight:600;font-size:.94rem;
-   transition:background .15s,color .15s}
- .cta:hover{background:#d4a574;color:#0c0c0a}
+   color:#f4ede0;font:400 16px/24px 'JetBrains Mono',ui-monospace,monospace;
+   padding:8px 0}
+ .field input::placeholder{color:#8c8477}
+ .field button,.cta{background:#d4a574;color:#0c0c0a;border:0;min-height:44px;
+   border-radius:10px;cursor:pointer;padding:10px 20px;text-decoration:none;
+   font:500 15px/24px 'IBM Plex Sans',system-ui,sans-serif;
+   transition:background-color .15s}
+ .field button{flex:none;border-radius:8px}
+ .field button:hover,.cta:hover{background:#e0b689}
+ .cta{display:inline-block;margin-top:16px}
+ a:focus-visible,button:focus-visible{outline:none;
+   box-shadow:0 0 0 3px rgba(212,165,116,.45)}
+ .facts{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;
+   border-top:1px solid #2a2820;padding-top:20px;margin:40px 0}
+ .facts dt{font-weight:500;margin-bottom:4px}
+ .facts dd{margin:0;font-size:15px;line-height:24px;color:#a8a094}
+ /* The honest part. Given its own frame, with the edge in the warning
+    colour, because burying it would be the one thing this page must not do. */
+ .limits{border:1px solid rgba(196,69,54,.55);border-radius:16px;
+   background:#131310;padding:24px;margin:0 0 32px}
+ .limits h2{font:500 18px/28px 'IBM Plex Sans',system-ui,sans-serif;margin:0 0 8px}
+ .limits p{margin:0;color:#a8a094}
+ .limits strong{color:#f4ede0;font-weight:500}
  a{color:#d4a574}
- code{font-family:'JetBrains Mono',ui-monospace,monospace;color:#d4a574}
- .note{color:#8a8172;font-size:.9rem}
+ code{font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.9em}
+ .note{color:#a8a094;font-size:14px;line-height:22px}
  h1+.note{margin-top:0}
  @media (max-width:620px){
-   .wrap{padding:3.25rem 1.1rem 3rem}
-   .facts{grid-template-columns:1fr}
+   .wrap{padding:40px 16px 48px}
+   h1{font-size:40px;line-height:44px}
+   .facts{grid-template-columns:1fr;gap:16px}
    .field{flex-wrap:wrap}
    .field button{width:100%}
  }

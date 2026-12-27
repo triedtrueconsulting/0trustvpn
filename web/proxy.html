@@ -110,77 +110,16 @@
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/favicon.svg">
-<link rel="stylesheet" href="/site.css">
 
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/favicon.svg">
+<link rel="stylesheet" href="/fonts/faces.css">
 <link rel="stylesheet" href="/site.css">
 <style>
-  :root{--bg:#0c0c0a;--ink:#f4ede0;--amber:#d4a574;--terra:#c44536;--moss:#7d8f5a;--line:#2a2820}
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--ink);
-    font:16px/1.65 "IBM Plex Sans",ui-sans-serif,system-ui,sans-serif}
-  main{max-width:40rem;margin:0 auto;padding:4rem 1.25rem 6rem}
-  h1{font:400 2.4rem/1.15 "Instrument Serif",Georgia,serif;margin:0 0 .5rem}
-  .sub{color:#a89f8d;margin:0 0 2.5rem}
-  code,.mono{font-family:"JetBrains Mono",ui-monospace,monospace}
-  .card{border:1px solid var(--line);border-radius:10px;padding:1.5rem;background:#111008}
-  button{font:600 1rem/1 inherit;background:var(--amber);color:#0c0c0a;border:0;
-    border-radius:6px;padding:.85rem 1.4rem;cursor:pointer}
-  button[disabled]{opacity:.5;cursor:progress}
-  .token{font:700 1.4rem/1.5 "JetBrains Mono",ui-monospace,monospace;color:var(--amber);
-    letter-spacing:.06em;word-break:break-all;margin:.5rem 0 1rem}
-  .warn{border-left:3px solid var(--terra);padding:.6rem 0 .6rem 1rem;margin:1.5rem 0;
-    color:#d8c9b4}
-  .ok{border-left:3px solid var(--moss);padding:.6rem 0 .6rem 1rem;margin:1.5rem 0}
-  ul{padding-left:1.1rem}
-  li{margin:.35rem 0}
-  .muted{color:#8a8172;font-size:.92rem}
-  a{color:var(--amber)}
-  .bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden;margin:1rem 0 0}
-  .bar>i{display:block;height:100%;background:var(--amber);width:0;transition:width .2s}
-  .hide{display:none}
-
-/* Keyboard focus. :focus-visible so a mouse click does not leave a ring
-   behind, but anyone navigating by keyboard can always see where they are. */
-a:focus-visible, button:focus-visible, input:focus-visible {
-  outline: none; border-radius: 2px;
-  box-shadow: 0 0 0 3px rgba(212,165,116,0.3);
-}
-
-/* Surfaces. A flat fill a shade off the page background reads as nothing at
-   all on a dark layout; a top highlight and a real shadow give it an edge
-   without lightening the palette. Matches the client and the dashboard. */
-.card {
-  background-image: linear-gradient(180deg, rgba(244,237,224,0.035) 0%, transparent 40%);
-  box-shadow: 0 4px 16px rgba(0,0,0,0.4), 0 1px 2px rgba(0,0,0,0.55);
-}
-</style>
-<style>
-  .lbl{display:block;font:500 .72rem/1.3 "JetBrains Mono",ui-monospace,monospace;
-    text-transform:uppercase;letter-spacing:.08em;color:#6f6858;margin:0 0 .6rem}
-  .surf-form{display:flex;gap:.6rem;flex-wrap:wrap}
-  .surf-form input{flex:1 1 16rem;min-width:0;padding:.8rem .9rem;background:#0c0c0a;
-    color:var(--ink);border:1px solid var(--line);border-radius:6px;
-    font:1rem/1.4 "JetBrains Mono",ui-monospace,monospace}
-  .surf-form input:focus{outline:none;border-color:var(--amber)}
-  .surf-form button{flex:0 0 auto;margin-top:0}
-  h2{font:400 1.6rem/1.2 "Instrument Serif",Georgia,serif;margin:2.75rem 0 .75rem}
-  h3{font:600 1rem/1.4 inherit;margin:0 0 .4rem}
-  .q{border-top:1px solid var(--line);padding:1.1rem 0}
-  .q p{margin:0;color:#a89f8d}
-  table.cmp{width:100%;border-collapse:collapse;font-size:.95rem;margin:.5rem 0 0}
-  table.cmp th{text-align:left;font:600 .72rem/1.3 "JetBrains Mono",ui-monospace,monospace;
-    text-transform:uppercase;letter-spacing:.07em;color:#6f6858;
-    padding:.5rem .6rem;border-bottom:1px solid var(--line)}
-  table.cmp td{padding:.55rem .6rem;border-bottom:1px solid var(--line)}
-  table.cmp td.y{color:var(--moss);font-weight:600}
-  table.cmp td.n{color:var(--terra)}
-  .cta{display:inline-block;background:var(--amber);color:#0c0c0a;
-    font-weight:600;padding:.8rem 1.3rem;border-radius:6px;text-decoration:none}
-  .cta:hover{background:#e0b689}
-  .table-wrap{overflow-x:auto}
+  .surf-form { display: flex; gap: 12px; flex-wrap: wrap; }
+  .surf-form input { flex: 1 1 256px; min-width: 0; width: auto; }
+  .surf-form button { flex: 0 0 auto; min-height: 48px; }
 </style>
 </head>
 <body class="has-sitenav">
@@ -199,7 +138,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
     <a href="/help">Help</a>
     <a href="/proxy" aria-current="page">Free proxy</a>
   </div>
-  <a class="sitenav-cta" href="/trial" aria-current="page">Free trial</a>
+  <a class="sitenav-cta" href="/trial">Free trial</a>
 </nav>
 <main id="content" tabindex="-1">
   <h1>Free web proxy</h1>
@@ -212,9 +151,9 @@ a:focus-visible, button:focus-visible, input:focus-visible {
     <form action="/surf" method="get" class="surf-form">
       <input id="u" name="url" type="text" inputmode="url" autocomplete="off"
              spellcheck="false" placeholder="example.com/article" required>
-      <button type="submit">Read it &rarr;</button>
+      <button type="submit">Read it</button>
     </form>
-    <p class="muted" style="margin:.9rem 0 0">Free, and free of the usual
+    <p class="muted">Free, and free of the usual
     catch: no sign-up wall, no e-mail, no advert injected into the page, and
     no log of the address you asked for.</p>
   </div>
@@ -270,8 +209,8 @@ a:focus-visible, button:focus-visible, input:focus-visible {
     <strong>If you need the second column, the VPN is free to try for
     <span data-trial="label">one week</span>.</strong> No credit card, no email
     address, no form &mdash; the same anonymous token a paying customer gets.
-    <p style="margin:1rem 0 0">
-      <a href="/trial" class="cta">Start the free trial &rarr;</a>
+    <p>
+      <a href="/trial" class="cta">Start the free trial</a>
     </p>
   </div>
 
@@ -320,7 +259,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
     with no card.</p>
   </div>
 
-  <p class="muted" style="margin-top:2.5rem">
+  <p class="muted">
     <a href="/">0trustvpn</a> &middot; <a href="/trial">Free trial</a> &middot;
     <a href="/crypto-vpn">Pay in crypto</a> &middot;
     <a href="/audit">No-logs audit</a> &middot; <a href="/help">Help</a>

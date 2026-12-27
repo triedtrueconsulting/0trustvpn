@@ -12,10 +12,12 @@ package transport
 import (
 	"fmt"
 	"net/netip"
+	"runtime"
 
 	"github.com/0trust/cli/internal/api"
 	"github.com/0trust/cli/internal/config"
 	"github.com/0trust/cli/internal/obfs"
+	"github.com/0trust/cli/internal/wg"
 )
 
 // Result is what Apply decided.
@@ -27,6 +29,8 @@ type Result struct {
 	// false whenever the customer asked and could not have it, which is a
 	// normal outcome and must be reported as such.
 	Active bool
+	// Server is the node address the relay talks to, when Active.
+	Server netip.Addr
 	// Notes are lines to show the user. They exist because every "we could
 	// not do what you asked" path here has to be visible: silently
 	// connecting directly when someone turned on DPI protection would leave
@@ -74,6 +78,13 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 			ob.Target))
 		return res
 	}
+	server, err := netip.ParseAddrPort(ob.Endpoint)
+	if err != nil || !server.Addr().Is4() {
+		res.Notes = append(res.Notes, fmt.Sprintf(
+			"the node published an unusable relay address (%q) — connecting directly",
+			ob.Endpoint))
+		return res
+	}
 	port, err := obfs.FreeLoopbackPort()
 	if err != nil {
 		res.Notes = append(res.Notes, fmt.Sprintf(
@@ -97,6 +108,7 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 	st.RelayLocal, st.RelayServer = local, ob.Endpoint
 
 	res.Active = true
+	res.Server = server.Addr()
 	res.MTU = ob.MTU
 	if res.MTU <= 0 {
 		res.MTU = resp.MTU
@@ -105,7 +117,40 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 		fmt.Sprintf("obfuscation ON — %s via %s", ob.Method, ob.Endpoint),
 		"the handshake is sealed, so DPI cannot identify this as WireGuard",
 		"it does not hide that you are talking to this address, or how much")
+	if runtime.GOOS == "windows" {
+		// WireGuard for Windows only blocks other traffic when the tunnel
+		// claims every address, and a relayed tunnel cannot.
+		res.Notes = append(res.Notes,
+			"while this is on, Windows does not block traffic if the tunnel drops")
+	}
 	return res
+}
+
+// Config renders the WireGuard config for a connection Apply has decided on.
+//
+// Here for the same reason Apply is: connect, rotate and both GUI handlers
+// write this file, and each had forgotten something different — the window
+// ignored a pinned MTU, and its rotate dropped the relay as well.
+func Config(st *config.State, resp *api.RegisterResp, tr Result) string {
+	opts := wg.OptionsFor(st.KillSwitch, EffectiveMTU(tr.MTU, st.MTUOverride))
+	if tr.Active {
+		opts = append(opts, wg.WithRelay(tr.Server))
+	}
+	return wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6,
+		resp.DNS, resp.Peers, opts...)
+}
+
+// EffectiveMTU picks the MTU the interface gets.
+//
+// The control plane publishes one per transport and a client must not invent
+// its own (bug class #11, and getting it wrong is invisible until full-size
+// packets vanish). The override exists for the one case the control plane
+// cannot know about: the customer's current network cannot carry that size.
+func EffectiveMTU(published, override int) int {
+	if override > 0 {
+		return override
+	}
+	return published
 }
 
 // Stop ends the recorded relay and clears the state that named it. Safe when

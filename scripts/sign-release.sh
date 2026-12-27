@@ -52,6 +52,7 @@ gpg --list-secret-keys "$KEY" >/dev/null 2>&1 \
     || die "the secret half of $KEY is not on this machine — run this where it is"
 if [[ -n "$KS" ]]; then
     [[ -f "$KS" && -n "$ALIAS" ]] || die "--apk-keystore needs an existing file and --apk-alias"
+    KS="$(realpath "$KS")"   # the rest runs from another directory
     command -v apksigner >/dev/null && command -v zipalign >/dev/null \
         || die "apksigner and zipalign are needed (Android SDK build-tools on PATH)"
 fi

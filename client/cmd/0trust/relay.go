@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	"github.com/0trust/cli/internal/obfs"
+	"github.com/0trust/cli/internal/wg"
 )
 
 // cmdRelay runs the client half of the obfuscated transport in the
@@ -49,6 +50,7 @@ func cmdRelay(args []string) error {
 		return err
 	}
 	r.LocalPort = int(lp.Port())
+	r.Mark = wg.RelayMark
 	if err := r.Start(); err != nil {
 		return err
 	}

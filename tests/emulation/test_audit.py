@@ -220,15 +220,13 @@ r = subprocess.run([WAL, "zpubTYPO"], capture_output=True, text=True,
                    timeout=120, cwd=H.REPO)
 check("it refuses a key that does not parse", r.returncode != 0, r.stdout[-200:])
 
-# A bare address is a real configuration — payments.WatchOnlyProvider reuses
-# it — so it must not read as a broken key, or preflight blocks a launch that
-# is merely using the worse option.
+# A bare address used to be accepted and reused. An invoice settles when its
+# address has received enough, so after the first sale every later invoice
+# settled on that same money.
 r = subprocess.run([WAL, "--no-pin", SPEC_FIRST], capture_output=True,
                    text=True, timeout=120, cwd=H.REPO)
-check("it accepts a bare address as the reuse configuration",
-      r.returncode == 0 and SPEC_FIRST in r.stdout, r.stdout[-200:] + r.stderr[-200:])
-check("and says it is reused for every customer", "reused" in r.stdout,
-      "two customers owing the same amount become impossible to tell apart")
+check("it refuses a bare address", r.returncode == 1 and "REFUSED" in r.stderr,
+      r.stdout[-200:] + r.stderr[-200:])
 
 print("\n[6b] the wallet pin catches the paste this project fears most")
 # The whole point: the key never enters the repository, but its identity does,

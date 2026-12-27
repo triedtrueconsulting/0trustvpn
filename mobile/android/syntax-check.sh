@@ -70,6 +70,8 @@ for a in kotlin-compiler kotlin-stdlib kotlin-reflect kotlin-script-runtime \
     fetch org/jetbrains/kotlin "$a" "$KOTLIN_VERSION"
 done
 fetch org/jetbrains/intellij/deps trove4j 1.0.20200330
+# Parsing works without this one; generating code does not.
+fetch org/jetbrains annotations 13.0
 # The compiler's own IntelliJ core needs these on the classpath to start.
 fetch org/jetbrains/kotlinx kotlinx-coroutines-core-jvm "$COROUTINES_VERSION"
 fetch org/jetbrains/kotlinx kotlinx-coroutines-core "$COROUTINES_VERSION"
@@ -81,6 +83,15 @@ trap 'rm -f "$LOG"' EXIT
 echo "[2/2] parsing $(ls "$SRC"/*.kt | wc -l) files"
 java -cp "$CACHE/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
      -d "$(mktemp -d)" -nowarn "$SRC"/*.kt >"$LOG" 2>&1 || true
+
+# A compiler that crashed read nothing, so it found no errors either.
+if grep -qE '^(exception: |Exception in thread|Error: )' "$LOG"; then
+    echo "FAIL: the Kotlin compiler crashed, so nothing was checked:"
+    grep -m3 -E '^(exception: |Exception in thread|Error: )' "$LOG"
+    echo "Kotlin $KOTLIN_VERSION needs Java 17 or 21. This is:"
+    java -version 2>&1
+    exit 1
+fi
 
 # Anything the parser itself rejected. Resolution failures (and the inference
 # errors they cascade into) are expected without the Android SDK.

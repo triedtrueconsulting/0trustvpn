@@ -217,7 +217,9 @@ try:
         page.click("#toggle-btn")
         if IS_ROOT:
             page.wait_for_function(
-                "() => document.getElementById('status-text').textContent.trim() !== 'Disconnected'",
+                # "Connecting" is on the way, not an outcome.
+                "() => !['Disconnected', 'Connecting'].includes("
+                "document.getElementById('status-text').textContent.trim())",
                 timeout=45000)
             st = page.inner_text("#status-text").strip()
             check("status leaves Disconnected", st != "Disconnected", st)
@@ -239,6 +241,56 @@ try:
                   page.inner_text("#status-text"))
             print("      (not root: the tunnel path is exercised when this "
                   "module runs as root)")
+
+        print("\n[3a] the route is drawn on the chart, and only claims what is up")
+        # The line is solid when a tunnel is up and dashed while it is only a
+        # selection. Drawing the first for the second would be a picture of a
+        # connection that does not exist.
+        live = "live" in (page.get_attribute("#route-line", "class") or "")
+        check("the line is solid only with a tunnel up", live == CONNECTED,
+              f"live={live} connected={CONNECTED}")
+        if not CONNECTED:
+            before = page.get_attribute("#route-line", "d")
+            page.select_option("#exit-select", "rey")
+            check("picking an exit redraws the route",
+                  page.get_attribute("#route-line", "d") != before)
+            page.wait_for_timeout(3500)
+            check("and the 3s poll does not undo the choice",
+                  page.input_value("#exit-select") == "rey")
+            page.select_option("#exit-select", "")
+        # An interface that exists is not a tunnel that works. The state is
+        # painted by hand here because the difference is one the stubs cannot
+        # produce: up, with no node answering.
+        def paint(**kw):
+            return page.evaluate("""(kw) => {
+              const real = state;
+              state = {...real, entry_region: 'zur', exit_region: '', ...kw};
+              routeTouched = false; render();
+              const out = {
+                text: document.getElementById('status-text').textContent,
+                sub: document.getElementById('status-sub').textContent,
+                line: document.getElementById('route-line').classList.contains('live'),
+                button: document.getElementById('toggle-btn').textContent};
+              document.getElementById('entry-select').value = 'rey';
+              document.getElementById('entry-select').dispatchEvent(new Event('change'));
+              out.offers = !document.getElementById('switch-row').classList.contains('hidden');
+              state = real; routeTouched = false; render();
+              return out;
+            }""", kw)
+        dead = paint(tunnel_up=True, tunnel_live=False)
+        check("a tunnel no node answers is never called connected",
+              "onnected" not in dead["text"] and not dead["line"]
+              and "blocked" in dead["sub"], dead)
+        check("and can still be taken down", dead["button"] == "Disconnect", dead)
+        good = paint(tunnel_up=True, tunnel_live=True)
+        check("one that answers is", good["text"] == "Connected" and good["line"], good)
+        check("choosing another route while up offers to switch", good["offers"], good)
+        down = paint(tunnel_up=False, tunnel_live=False)
+        check("with no tunnel there is nothing to switch from",
+              not down["offers"] and down["text"] == "Disconnected", down)
+        check("every live region is marked",
+              page.locator("#route-marks .mark").count() == 4,
+              page.locator("#route-marks .mark").count())
 
         print("\n[3b] the kill switch is reachable without the CLI")
         # A safety control that only exists as a command-line flag is one most
@@ -428,7 +480,6 @@ try:
         check("device names are not uppercased by CSS", "sidecar" in listed2,
               f"rendered as {[l for l in listed2.splitlines() if 'idecar' in l.lower()]}")
 
-        page.on("dialog", lambda d: d.accept())
         rows = page.query_selector_all("#devices-list .device-row")
         target = None
         for row in rows:
@@ -438,6 +489,17 @@ try:
         check("found the sidecar row", target is not None)
         if target:
             target.query_selector("button").click()
+            page.wait_for_selector("#confirm-modal:not(.hidden)", timeout=5000)
+            check("removal is confirmed in our own dialog, naming the device",
+                  "sidecar" in page.inner_text("#confirm-title"),
+                  page.inner_text("#confirm-title"))
+            check("with the safe answer focused",
+                  page.evaluate("() => document.activeElement.id") == "confirm-cancel")
+            page.keyboard.press("Escape")
+            check("escape cancels it", not page.is_visible("#confirm-modal")
+                  and "sidecar" in page.inner_text("#devices-list"))
+            target.query_selector("button").click()
+            page.click("#confirm-ok")
             page.wait_for_function(
                 "() => !document.getElementById('devices-list').textContent.toLowerCase().includes('sidecar')",
                 timeout=20000)
@@ -474,6 +536,7 @@ try:
             check("found this device's row", this_row is not None)
         if this_row:
             this_row.query_selector("button").click()
+            page.click("#confirm-ok")
             page.wait_for_function(
                 "() => document.getElementById('devices-list').textContent.includes('No devices')",
                 timeout=25000)

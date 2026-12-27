@@ -65,69 +65,32 @@
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/favicon.svg">
+<link rel="stylesheet" href="/fonts/faces.css">
 <link rel="stylesheet" href="/site.css">
 <style>
-  :root{--bg:#0c0c0a;--ink:#f4ede0;--amber:#d4a574;--terra:#c44536;--moss:#7d8f5a;--line:#2a2820}
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--ink);
-    font:16px/1.65 "IBM Plex Sans",ui-sans-serif,system-ui,sans-serif}
-  main{max-width:40rem;margin:0 auto;padding:4rem 1.25rem 6rem}
-  h1{font:400 2.4rem/1.15 "Instrument Serif",Georgia,serif;margin:0 0 .5rem}
-  .sub{color:#a89f8d;margin:0 0 2.5rem}
-  code,.mono{font-family:"JetBrains Mono",ui-monospace,monospace}
-  .card{border:1px solid var(--line);border-radius:10px;padding:1.5rem;background:#111008;
-    background-image:linear-gradient(180deg,rgba(244,237,224,0.035) 0%,transparent 40%);
-    box-shadow:0 4px 16px rgba(0,0,0,0.4),0 1px 2px rgba(0,0,0,0.55);
-    margin-bottom:1.25rem}
-  label{display:block;font:500 .72rem/1.3 "JetBrains Mono",ui-monospace,monospace;
-    text-transform:uppercase;letter-spacing:.08em;color:#6f6858;margin:0 0 .5rem}
-  input{width:100%;padding:.8rem .9rem;background:#0c0c0a;color:var(--ink);
-    border:1px solid var(--line);border-radius:6px;
-    font:1.05rem/1.4 "JetBrains Mono",ui-monospace,monospace;letter-spacing:.08em;
-    text-transform:uppercase}
-  input:focus{outline:none;border-color:var(--amber)}
-  button{font:600 1rem/1 inherit;background:var(--amber);color:#0c0c0a;border:0;
-    border-radius:6px;padding:.85rem 1.4rem;cursor:pointer;margin-top:1rem}
-  button[disabled]{opacity:.5;cursor:progress}
-  .terms{display:flex;gap:.75rem;flex-wrap:wrap;margin:.5rem 0 0}
-  .term{flex:1 1 8rem;text-align:center;border:1px solid var(--line);border-radius:8px;
-    padding:1rem .75rem;cursor:pointer;background:#0c0c0a;color:var(--ink);
-    font:inherit;margin:0}
-  .term:hover{border-color:#4a3a24}
-  .term.sel{border-color:var(--amber);background:rgba(212,165,116,.08)}
-  .term b{display:block;font:700 1.5rem/1.1 "JetBrains Mono",ui-monospace,monospace;
-    color:var(--amber)}
-  .term span{display:block;font-size:.82rem;color:#8a8172;margin-top:.3rem}
-  .kv{display:flex;justify-content:space-between;gap:1rem;padding:.45rem 0;
-    border-bottom:1px solid var(--line);font-size:.95rem}
-  .kv:last-child{border-bottom:0}
-  .kv b{font-weight:500;color:#8a8172}
-  .amount{font:700 1.6rem/1.2 "JetBrains Mono",ui-monospace,monospace;color:var(--amber);
-    text-align:center;margin:.5rem 0 .25rem}
-  .fiat{text-align:center;color:#8a8172;font-size:.9rem;margin-bottom:1rem}
-  .qr{display:flex;justify-content:center;margin:0 0 1rem}
-  .qr canvas,.qr img{background:#fff;padding:10px;border-radius:6px}
-  .addr{background:#0c0c0a;border:1px solid var(--line);border-radius:6px;
-    padding:.75rem .9rem;font-family:"JetBrains Mono",ui-monospace,monospace;
-    font-size:.9rem;word-break:break-all}
-  .coins{display:flex;gap:.5rem;flex-wrap:wrap;margin:0 0 1rem}
-  .coin{flex:1 1 4rem;padding:.6rem;border:1px solid var(--line);border-radius:6px;
-    background:#0c0c0a;color:var(--ink);cursor:pointer;
-    font:600 .8rem/1 "JetBrains Mono",ui-monospace,monospace;margin:0}
-  .coin.sel{background:var(--amber);color:#0c0c0a;border-color:var(--amber)}
-  .warn{border-left:3px solid var(--terra);padding:.6rem 0 .6rem 1rem;margin:1.5rem 0;
-    color:#d8c9b4}
-  .ok{border-left:3px solid var(--moss);padding:.6rem 0 .6rem 1rem;margin:1.5rem 0}
-  .muted{color:#8a8172;font-size:.92rem}
-  .err{color:var(--terra);font-size:.92rem;margin:.75rem 0 0}
-  .status{text-align:center;font:.8rem/1.6 "JetBrains Mono",ui-monospace,monospace;
-    letter-spacing:.06em;text-transform:uppercase;color:#8a8172;margin-top:1rem}
-  a{color:var(--amber)}
-  .hide{display:none}
-  a:focus-visible, button:focus-visible, input:focus-visible {
-    outline: none; border-radius: 2px;
-    box-shadow: 0 0 0 3px rgba(212,165,116,0.3);
-  }
+  #tok { text-transform: uppercase; }
+  #tok::placeholder { text-transform: none; }
+  .card > button { margin-top: 16px; }
+  .kv { display: flex; justify-content: space-between; gap: 16px; padding: 12px 0;
+        border-bottom: 1px solid var(--line); font-size: 15px; line-height: 24px; }
+  .kv b { font-weight: 400; color: var(--ink-dim); }
+  .terms { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 12px 0 0; }
+  main .card .term { display: block; padding: 16px 12px; background: var(--bg);
+                     border-color: var(--line-strong); color: var(--ink); }
+  main .card .term:hover { background: var(--raised); }
+  main .card .term.sel { border-color: var(--amber); box-shadow: inset 0 0 0 1px var(--amber); }
+  .term b { display: block; font: 400 32px/36px var(--serif); }
+  .term span { display: block; font-size: 14px; line-height: 20px; color: var(--ink-dim); margin-top: 4px; }
+  .coins { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 24px; }
+  main .card .coin { flex: 1 1 64px; background: var(--bg); border-color: var(--line-strong); color: var(--ink-dim); }
+  main .card .coin.sel { border-color: var(--amber); color: var(--ink); }
+  .amount { font: 500 24px/32px var(--mono); text-align: center; }
+  .fiat { text-align: center; color: var(--ink-dim); font-size: 14px; line-height: 20px; margin-bottom: 20px; }
+  .qr { display: flex; justify-content: center; margin: 0 0 24px; }
+  .qr canvas, .qr img { background: #fff; padding: 12px; border-radius: 12px; }
+  .addr { background: var(--bg); border: 1px solid var(--line-strong); border-radius: 10px;
+          padding: 12px 16px; font: 400 14px/24px var(--mono); word-break: break-all; }
+  .status { text-align: center; font-size: 14px; line-height: 20px; color: var(--ink-dim); margin-top: 16px; }
 </style>
 </head>
 <body class="has-sitenav">
@@ -160,7 +123,7 @@
     <label for="tok">Account token</label>
     <input id="tok" type="text" placeholder="XXXX-XXXX-XXXX-XXXX" maxlength="19"
            autocomplete="off" spellcheck="false" autocapitalize="characters">
-    <p class="muted" style="margin:.75rem 0 0">This is the whole credential.
+    <p class="muted">This is the whole credential.
     We do not store it here, it never goes in a link, and it is sent to the
     control plane in a header rather than a URL so it cannot land in a log.</p>
     <button id="lookup">Check this account</button>
@@ -173,7 +136,7 @@
     <div class="kv"><b>Status</b><span id="acStatus">—</span></div>
     <div class="kv"><b>Expires</b><span class="mono" id="acExp">—</span></div>
     <div class="kv"><b>Devices</b><span id="acDev">—</span></div>
-    <p class="muted" style="margin:1.25rem 0 .25rem">How long do you want to add?</p>
+    <p class="muted">How long do you want to add?</p>
     <div class="terms" id="terms"></div>
     <button id="buy" disabled>Get a payment address</button>
     <p class="err hide" id="buyErr"></p>
@@ -181,7 +144,7 @@
 
   <!-- STEP 3 — pay -->
   <div class="card hide" id="cardPay">
-    <p class="muted" style="margin:0 0 1rem">Send the exact amount to the
+    <p class="muted">Send the exact amount to the
     address below. The days are added once the payment confirms — the line
     underneath says how many confirmations this coin needs.</p>
     <div class="coins" id="coins"></div>
@@ -191,7 +154,7 @@
     <label for="payAddr">Payment address</label>
     <div class="addr" id="payAddr">—</div>
     <div class="status" id="payStatus">waiting for payment</div>
-    <p class="muted" style="margin-top:1.25rem">This page updates itself when
+    <p class="muted">This page updates itself when
     the payment is seen. Closing it does not cancel the invoice — the days are
     added on their own, and you already have your token.</p>
   </div>
@@ -199,7 +162,7 @@
   <p class="muted">Prefer the command line? <code>0trust topup</code> does the
   same thing, and the desktop app has an <em>Extend subscription</em> panel.
   Lost your token? There is no recovery — that is the trade for us keeping
-  nothing that identifies you. <a href="/#pricing">Start a new account →</a></p>
+  nothing that identifies you. <a href="/#pricing">Start a new account</a></p>
 </main>
 
 <!-- QR encoder. Self-hosted from /vendor/ — never loaded from a third-party
@@ -384,12 +347,12 @@
         const el = $('payStatus');
         if (s.status === 'Settled' || s.status === 'Complete' || s.paid) {
           clearInterval(poll); poll = null;
-          el.innerHTML = '<span style="color:var(--moss)">paid — '
+          el.innerHTML = '<span style="color:var(--moss-text)">paid — '
             + esc(months) + ' month' + (months === 1 ? '' : 's')
             + ' added to your subscription</span>';
         } else if (s.status === 'Expired' || s.status === 'Invalid') {
           clearInterval(poll); poll = null;
-          el.innerHTML = '<span style="color:var(--terra)">invoice expired — '
+          el.innerHTML = '<span style="color:var(--terra-text)">invoice expired — '
             + 'start again, nothing was charged</span>';
         } else if (s.underpaid) {
           // Real coin at an address we control, just not enough. Naming the

@@ -1,10 +1,12 @@
 package obfs
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 )
@@ -34,6 +36,10 @@ type Relay struct {
 	// process exists — there is no moment at which connect could ask a
 	// not-yet-started process which port it ended up with.
 	LocalPort int
+
+	// Mark, when set, is put on packets to the node so the tunnel does not
+	// capture them. See wg.RelayMark.
+	Mark int
 
 	psk    []byte
 	server *net.UDPAddr
@@ -79,6 +85,13 @@ func (r *Relay) Start() error {
 	if err != nil {
 		down.Close()
 		return fmt.Errorf("obfs: bind upstream: %w", err)
+	}
+	if r.Mark != 0 {
+		if err := setMark(up, r.Mark); err != nil {
+			down.Close()
+			up.Close()
+			return fmt.Errorf("obfs: mark upstream socket: %w", err)
+		}
 	}
 	r.down, r.up = down, up
 	r.Local = down.LocalAddr().(*net.UDPAddr).AddrPort()
@@ -176,6 +189,7 @@ func (r *Relay) Close() error {
 // the first thing it would earn is an abuse report naming us. Only the
 // node's own loopback WireGuard ports are reachable through it.
 type Server struct {
+	self     netip.Addr // this host's outbound address, for multi-hop
 	psk      []byte
 	allowed  map[netip.AddrPort]bool
 	idle     time.Duration
@@ -235,6 +249,20 @@ func NewServer(pskB64 string, allowed []netip.AddrPort, idle time.Duration) (*Se
 		flows: map[string]*flow{}}, nil
 }
 
+// The multi-hop entry range, MULTIHOP_PORT_MIN..MAX in api/main.py.
+const entryPortMin, entryPortMax = 52000, 59999
+
+// outboundAddr is the address this host uses towards the internet. Connecting
+// a UDP socket picks the route and sends nothing.
+func outboundAddr() netip.Addr {
+	c, err := net.Dial("udp4", "192.0.2.1:9")
+	if err != nil {
+		return netip.Addr{}
+	}
+	defer c.Close()
+	return c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
+}
+
 // ListenAndServe binds addr and serves until the socket is closed.
 func (s *Server) ListenAndServe(addr string) error {
 	ua, err := net.ResolveUDPAddr("udp", addr)
@@ -246,6 +274,7 @@ func (s *Server) ListenAndServe(addr string) error {
 		return fmt.Errorf("obfs: listen: %w", err)
 	}
 	s.conn = conn
+	s.self = outboundAddr()
 	go s.reap()
 
 	buf := make([]byte, bufSize)
@@ -293,7 +322,18 @@ func (s *Server) forward(from *net.UDPAddr, dst netip.AddrPort, payload []byte) 
 	f.seen = time.Now()
 	s.mu.Unlock()
 
-	if _, err := f.sock.WriteToUDP(payload, net.UDPAddrFromAddrPort(dst)); err != nil {
+	if dst.Port() >= entryPortMin && dst.Port() <= entryPortMax {
+		// Multi-hop. The next hop is another machine, and the kernel will
+		// not take replies from outside for a loopback address, so these go
+		// to this host's own address for meshd's rules to redirect.
+		if s.self.IsValid() {
+			dst = netip.AddrPortFrom(s.self, dst.Port())
+		}
+	}
+	// Refused means the pair has not reached this node yet, or has expired.
+	// The client retries, and a stranger must not be able to fill the log.
+	if _, err := f.sock.WriteToUDP(payload, net.UDPAddrFromAddrPort(dst)); err != nil &&
+		!errors.Is(err, os.ErrPermission) {
 		log.Printf("obfs: forward: %v", err)
 	}
 }

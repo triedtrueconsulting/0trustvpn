@@ -151,6 +151,15 @@ struct MainView: View {
             await state.refreshPublic()
             await state.refreshAll()
         }
+        // The handshake lands after iOS says "connected", and WireGuard renews
+        // it every couple of minutes. Asked once, the app would sit on "no
+        // handshake yet" over a working tunnel, or keep vouching for a dead one.
+        .task(id: state.tunnelStatus) {
+            while state.tunnelStatus == .connected && !Task.isCancelled {
+                await state.refreshHandshake()
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
     }
 }
 
@@ -258,8 +267,7 @@ private struct RoutingCard: View {
             .tint(.ztInk)
 
             Text(state.isMultihop
-                 ? "Multi-hop: entry decrypts nothing; exit never sees your IP. "
-                   + "The pair rotates every 24h."
+                 ? "Multi-hop: entry decrypts nothing; exit never sees your IP."
                  : "Single-hop: one node terminates your tunnel and routes to "
                    + "the internet.")
                 .font(.ztBody).foregroundColor(.ztInkDim)

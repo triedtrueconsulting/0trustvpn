@@ -134,7 +134,7 @@ This was a real outage mode: an exit node came back doing no masquerading,
 customer traffic entered the tunnel and died silently, and the node went on
 heartbeating the whole time over its own outbound HTTPS.
 
-**meshd** polls the control plane every 30s, rewrites the node's WireGuard
+**meshd** polls the control plane every ~5s, rewrites the node's WireGuard
 peer set with `wg syncconf`, installs a `/32` route per peer (`proto static`,
 so it never deletes the kernel's own), and replaces its own nftables DNAT
 table. Each node must have its own table name or co-located nodes erase each

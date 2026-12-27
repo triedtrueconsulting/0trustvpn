@@ -300,7 +300,7 @@ def launch_chromium(pw, **kw):
     """
     import glob as _glob
     attempts = []
-    for cand in sorted(_glob.glob("/opt/pw-browsers/chromium-*/chrome-linux/chrome")):
+    for cand in sorted(_glob.glob("/opt/pw-browsers/chromium-*/chrome-linux*/chrome")):
         try:
             return pw.chromium.launch(executable_path=cand, **kw)
         except Exception as e:

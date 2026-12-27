@@ -67,50 +67,6 @@
 <link rel="apple-touch-icon" href="/favicon.svg">
 <link rel="stylesheet" href="/fonts/faces.css">
 <link rel="stylesheet" href="/site.css">
-<style>
-:root{--bg:#0c0c0a;--bg-elev:#14140f;--ink:#f4ede0;--ink-dim:#a8a094;--ink-faint:#6b6359;--line:#2a2820;--amber:#d4a574;--terra:#c44536;--moss:#7d8f5a}
-*{box-sizing:border-box;margin:0;padding:0}
-html,body{background:var(--bg);color:var(--ink);font-family:'IBM Plex Sans',system-ui,sans-serif;font-weight:300;line-height:1.65;font-size:15px;-webkit-font-smoothing:antialiased}
-body{background-image:linear-gradient(rgba(244,237,224,.025) 1px,transparent 1px),linear-gradient(90deg,rgba(244,237,224,.025) 1px,transparent 1px);background-size:64px 64px;min-height:100vh}
-.wrap{max-width:760px;margin:0 auto;padding:48px 24px 80px}
-h1{font-family:'Instrument Serif',serif;font-weight:400;font-size:52px;line-height:1.05;letter-spacing:-.02em;margin:32px 0 8px}
-.updated{color:var(--ink-faint);font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.08em;text-transform:uppercase;margin-bottom:32px}
-.lede{color:var(--ink-dim);font-size:17px;margin-bottom:32px;max-width:62ch}
-h2{font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;color:var(--ink-faint);letter-spacing:.15em;text-transform:uppercase;margin:44px 0 14px}
-h3{font-family:'Instrument Serif',serif;font-weight:400;font-size:24px;line-height:1.2;color:var(--ink);margin:24px 0 8px}
-p{color:var(--ink-dim);margin:14px 0;max-width:70ch}
-p strong{color:var(--ink)}
-ul{margin:12px 0 16px 24px}
-li{color:var(--ink-dim);margin:8px 0}
-code{font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--amber);background:rgba(212,165,116,.08);padding:1px 6px;border-radius:2px}
-pre{background:var(--bg-elev);border:1px solid var(--line);border-radius:2px;padding:14px 18px;font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--ink);overflow-x:auto;margin:12px 0;line-height:1.55}
-pre .comment{color:var(--ink-faint)}
-a{color:var(--amber);text-decoration:none}
-a:hover{text-decoration:underline}
-.box{background:var(--bg-elev);border:1px solid var(--line);border-radius:3px;padding:20px 24px;margin:16px 0}
-.box.collect{border-left:2px solid var(--amber)}
-.box.nocollect{border-left:2px solid var(--moss)}
-table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}
-th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-family:'JetBrains Mono',monospace;font-weight:600;font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-faint)}
-td{color:var(--ink-dim)}td:first-child{color:var(--ink)}
-.footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);color:var(--ink-faint);font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.08em;text-transform:uppercase;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
-
-/* Keyboard focus. :focus-visible so a mouse click does not leave a ring
-   behind, but anyone navigating by keyboard can always see where they are. */
-a:focus-visible, button:focus-visible, input:focus-visible {
-  outline: none; border-radius: 2px;
-  box-shadow: 0 0 0 3px rgba(212,165,116,0.3);
-}
-
-/* Surfaces. A flat fill a shade off the page background reads as nothing at
-   all on a dark layout; a top highlight and a real shadow give it an edge
-   without lightening the palette. Matches the client and the dashboard. */
-.box {
-  background-image: linear-gradient(180deg, rgba(244,237,224,0.035) 0%, transparent 40%);
-  box-shadow: 0 4px 16px rgba(0,0,0,0.4), 0 1px 2px rgba(0,0,0,0.55);
-}
-</style>
 </head>
 <body class="has-sitenav">
 
@@ -133,7 +89,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 
 <div class="wrap" id="content" tabindex="-1">
 
-<h1>Privacy policy.</h1>
+<h1>Privacy policy</h1>
 <div class="updated">Effective 2026-05 · Version 1.0</div>
 <p class="lede">
   This is the legally binding version of the claims in our
@@ -451,6 +407,11 @@ status</code> shows which of the two you have.</p>
   because there is no identity attached to it to close.
 </p>
 <p>
+  The account database is backed up every hour, encrypted to a key that is
+  not on the server. Backups are kept for up to five weeks, so a deleted
+  account disappears from the last of them within five weeks of its deletion.
+</p>
+<p>
   <strong>If you hold your token, we can act on a request; if you do not, we
   cannot.</strong> This paragraph used to say flatly that we could not
   perform a per-user export or deletion on request, and that was not right.
@@ -516,7 +477,7 @@ $ 0trust notices         <span class="comment"># anything we have sent you</span
   Stopping paying deletes the account: it expires, and the sweeper erases the
   row and everything hanging off it 30 days later (section 8). If you want it
   gone sooner, email us from anywhere with your account token and we will
-  delete it that day. The token is the proof &mdash; we have nothing else to
+  delete it that day; encrypted backups age out as section 8 describes. The token is the proof &mdash; we have nothing else to
   check you against.
 </p>
 <p>

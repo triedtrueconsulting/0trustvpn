@@ -45,6 +45,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -61,6 +62,8 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 
 import ops_alerts
+
+log = logging.getLogger("0trust.api")
 
 # ============================================================================
 # CONFIG
@@ -376,9 +379,12 @@ CREATE INDEX IF NOT EXISTS idx_trial_grants_time ON trial_grants(redeemed_at);
 -- on the entry DNATs that port to the exit's WG listener. The client's
 -- WG handshake uses the EXIT's pubkey, so the entry cannot decrypt.
 --
--- expires_at: pairs rotate every ~24h to cap traffic-correlation windows.
--- The sweeper deletes expired rows; clients call /wg/rotate to get a fresh
--- pair before the deadline.
+-- A pair lasts as long as its device, like device_nodes. It used to lapse
+-- after 24h and nothing renewed it: a customer who stayed connected lost all
+-- traffic the next time their network changed, and could not reconnect,
+-- because the dead tunnel also carried the request for a new pair.
+-- /wg/rotate still hands out a fresh one. expires_at is unused; databases
+-- made before this have it as NOT NULL.
 CREATE TABLE IF NOT EXISTS hop_pairs (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   device_id       INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -390,14 +396,13 @@ CREATE TABLE IF NOT EXISTS hop_pairs (
   exit_node       TEXT NOT NULL REFERENCES mesh_nodes(id) ON DELETE CASCADE,
   entry_port      INTEGER NOT NULL,
   created_at      INTEGER NOT NULL,
-  expires_at      INTEGER NOT NULL,
+  expires_at      INTEGER NOT NULL DEFAULT 0,
   rotation_count  INTEGER NOT NULL DEFAULT 0,
   UNIQUE (entry_node, entry_port)
 );
 CREATE INDEX IF NOT EXISTS idx_hop_pairs_device  ON hop_pairs(device_id);
 CREATE INDEX IF NOT EXISTS idx_hop_pairs_entry   ON hop_pairs(entry_node);
 CREATE INDEX IF NOT EXISTS idx_hop_pairs_exit    ON hop_pairs(exit_node);
-CREATE INDEX IF NOT EXISTS idx_hop_pairs_expires ON hop_pairs(expires_at);
 """
 
 
@@ -537,7 +542,9 @@ def allocate_mesh_ip(conn) -> str:
     network = ipaddress.ip_network(MESH_NETWORK)
     used = {row["mesh_ip"] for row in conn.execute("SELECT mesh_ip FROM devices")}
     used.add(str(network.network_address))  # reserve .0
-    used.add(str(network.network_address + 1))  # reserve .1 (gateway)
+    # .1 is every node's gateway. A one-box test install also puts .2 and .3
+    # on itself, and its first two customers were given those addresses.
+    used.update(str(network.network_address + n) for n in (1, 2, 3))
     for host in network.hosts():
         candidate = str(host)
         if candidate not in used:
@@ -576,6 +583,30 @@ def _next_address_index(chain: str = "btc") -> int:
     return idx
 
 
+def _fresh_address_index(coin: str) -> int:
+    """
+    The next index whose address has never received anything.
+
+    The counter is in the database, so restoring a backup winds it back, and
+    the addresses handed out since are handed out again. Some of those have
+    been paid: the next customer's invoice would settle on somebody else's
+    money. If the explorer does not answer, take the index as it is, since an
+    explorer outage must not stop sales.
+    """
+    watch = provider()
+    for _ in range(50):
+        index = _next_address_index(coin.lower())
+        try:
+            if not any(watch.address_received(
+                    watch.address_for(index, coin), coin, min_conf=1)):
+                break
+        except PaymentError as e:
+            log.warning("could not check whether a %s address is unused: %s",
+                        coin, e)
+            break
+    return index
+
+
 def create_invoice(account_id: int, months: int, amount_usd: float,
                    coin: str = "") -> dict:
     """
@@ -601,7 +632,7 @@ def create_invoice(account_id: int, months: int, amount_usd: float,
             # One counter per coin: sharing one would skip indices in each
             # wallet and leave gaps an operator restoring from seed has to
             # scan past.
-            kwargs["index"] = _next_address_index(coin.lower())
+            kwargs["index"] = _fresh_address_index(coin)
     try:
         return provider().create_invoice(
             amount_usd=amount_usd,
@@ -613,7 +644,10 @@ def create_invoice(account_id: int, months: int, amount_usd: float,
     except HTTPException:
         raise
     except PaymentError as e:
-        # Don't leak provider internals to clients
+        # Don't leak provider internals to clients, but do tell the operator:
+        # every one of these is a sale that did not happen.
+        log.error("could not create an invoice (%s): %s",
+                  payments.provider_name(), e)
         raise HTTPException(502, "Payment processor unavailable") from e
 
 
@@ -739,7 +773,6 @@ class WGRegisterResponse(BaseModel):
     multihop: bool = False
     entry_node: str | None = None
     exit_node: str | None = None
-    expires_at: int | None = None   # epoch secs; multi-hop only
     # True when entry and exit turn out to be the same machine — a one-box
     # test deployment. The route is real; the privacy property is not.
     same_host: bool = False
@@ -1280,8 +1313,13 @@ def account_status(account: dict = Depends(require_account)):
                  AND n.id NOT IN (SELECT notice_id FROM notice_reads
                                   WHERE account_id = ?)""",
             (account["id"], now, account["id"])).fetchone()[0]
+    # The sweep writes "expired" once an hour; the clock decides it sooner.
+    # Until it ran, a customer already cut off was told "active".
+    status = account["status"]
+    if status == "active" and expires and expires <= now:
+        status = "expired"
     return AccountStatusResponse(
-        status=account["status"],
+        status=status,
         expires_at=expires or None,
         # Round UP, not down. Floor division showed "0 days remaining" beside
         # status "active" for the whole final day of a subscription, and showed
@@ -1645,11 +1683,17 @@ MESH_NETWORK6 = os.environ.get("ZTV_MESH_NETWORK6", "fd0e:5f7a:c21b::/48")
 
 MULTIHOP_PORT_MIN = 52000
 MULTIHOP_PORT_MAX = 59999
-HOP_PAIR_TTL_SECS = 24 * 3600  # rotate every 24h
 
 
 def _allocate_entry_port(conn, entry_node: str) -> int:
-    """Pick a free UDP port on this entry node. Linear scan."""
+    """
+    Pick a free UDP port on this entry node, at random.
+
+    Always handing out the lowest one meant a customer who changed exit got
+    back the number they had just released, while the entry node was still
+    forwarding it to the previous exit. The first packet pinned the new
+    connection to the old exit and it never came up.
+    """
     used = {
         row["entry_port"]
         for row in conn.execute(
@@ -1657,10 +1701,11 @@ def _allocate_entry_port(conn, entry_node: str) -> int:
             (entry_node,),
         )
     }
-    for p in range(MULTIHOP_PORT_MIN, MULTIHOP_PORT_MAX + 1):
-        if p not in used:
-            return p
-    raise HTTPException(503, "Entry node at capacity")
+    free = [p for p in range(MULTIHOP_PORT_MIN, MULTIHOP_PORT_MAX + 1)
+            if p not in used]
+    if not free:
+        raise HTTPException(503, "Entry node at capacity")
+    return secrets.choice(free)
 
 
 # Pick the node a customer's traffic will actually use.
@@ -1769,10 +1814,10 @@ def _allocate_hop_pair(
         """INSERT INTO hop_pairs
              (device_id, entry_node, exit_node, entry_port,
               created_at, expires_at, rotation_count)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, 0, ?)""",
         (
             device_id, entry["id"], exit_["id"], port,
-            now, now + HOP_PAIR_TTL_SECS, prior_rotation + 1,
+            now, prior_rotation + 1,
         ),
     )
     return {
@@ -1780,7 +1825,6 @@ def _allocate_hop_pair(
         "entry": entry,
         "exit": exit_,
         "port": port,
-        "expires_at": now + HOP_PAIR_TTL_SECS,
     }
 
 
@@ -1854,7 +1898,6 @@ def _multihop_response(mesh_ip: str, pair: dict,
         multihop=True,
         entry_node=entry["id"],
         exit_node=exit_["id"],
-        expires_at=pair["expires_at"],
         same_host=same_host,
         mtu=WG_MTU,
         # The entry node's relay, on the entry port this device was given —
@@ -2158,7 +2201,6 @@ def wg_rotate(
     brief tunnel flap as the client reloads its wg config).
 
     Use cases:
-      - Cron-driven daily rotation from the client
       - Manual rotation if you suspect a node is compromised
       - Re-routing through a different entry/exit region
 
@@ -2412,11 +2454,14 @@ def node_provision(req: NodeProvisionRequest, request: Request):
             # Its old peers pointed at a key that no longer exists. Clearing
             # the assignments makes the next /wg/register place those devices
             # somewhere live instead of onto a node that cannot answer them.
-            conn.execute("DELETE FROM device_nodes WHERE node_id = ?", (node_id,))
-            conn.execute(
-                "DELETE FROM hop_pairs WHERE entry_node = ? OR exit_node = ?",
-                (node_id, node_id),
-            )
+            # Not when the key is the one it had: that is a software refresh,
+            # and clearing would cut off every customer who is connected.
+            if (prior["pubkey"], prior["endpoint"]) != (req.pubkey, endpoint):
+                conn.execute("DELETE FROM device_nodes WHERE node_id = ?", (node_id,))
+                conn.execute(
+                    "DELETE FROM hop_pairs WHERE entry_node = ? OR exit_node = ?",
+                    (node_id, node_id),
+                )
         else:
             node_id = _next_node_id(conn, req.region)
             conn.execute(
@@ -2611,11 +2656,10 @@ def list_forwards(node_id: str, caller: Optional[str] = Depends(require_node)):
                JOIN accounts a       ON a.id          = d.account_id
                JOIN mesh_nodes mn    ON mn.id         = hp.exit_node
                WHERE hp.entry_node = ?
-                 AND hp.expires_at > ?
                  AND a.status      = 'active'
                  AND a.expires_at  > ?
                  AND mn.active     = 1""",
-            (node_id, int(time.time()), int(time.time())),
+            (node_id, int(time.time())),
         ).fetchall()
     return {
         "forwards": [

@@ -161,9 +161,8 @@ try:
         st, s = H.call("GET", "/api/v1/account/status", headers={"X-Account-Token": tok})
         check("the ban took effect in the control plane", st == 403, f"{st} {s}")
         page.click("#acct-detail button:has-text('Unban')")
-        page.wait_for_function(
-            "() => document.querySelector('#acct-detail').innerText.includes('Ban')",
-            timeout=15000)
+        # The exact button: the table's "Banned" heading is there throughout.
+        page.wait_for_selector("#acct-detail button:text-is('Ban')", timeout=15000)
         st, s = H.call("GET", "/api/v1/account/status", headers={"X-Account-Token": tok})
         check("unbanning restores access", st == 200, f"{st} {s}")
 
@@ -383,9 +382,8 @@ try:
         page.wait_for_selector("#settings-groups label:has(.dim)", timeout=15000)
         # The rule is `gap: .5ch`. An earlier version of this comment blamed a
         # 0px reading on webfont metrics not existing yet, and waited on
-        # document.fonts. That was wrong: this page loads no webfonts at all —
-        # document.fonts is empty and its status reads 'loaded' from the first
-        # frame, so that wait was vacuous and the check kept failing.
+        # document.fonts. That was wrong: the page loaded no webfonts then, so
+        # that wait was vacuous and the check kept failing.
         #
         # What reads as 0 is a probe that measured nothing. getBoundingClientRect
         # returns a zero box for anything not being rendered, and two zero

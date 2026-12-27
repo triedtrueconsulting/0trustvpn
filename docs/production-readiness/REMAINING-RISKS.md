@@ -26,29 +26,19 @@ by confirming provenance and moving funds if required.
 **Do not treat a history rewrite as the remedy.** The repository has been
 pushed; the blobs are already distributed.
 
-## R2 — No part of the WireGuard data path has ever carried a real packet
-**Severity: HIGH · Status: OPEN · Owner: operator · Blocking: yes**
+## R2 — The tunnel is proven in a lab, not yet on rented servers
+**Severity: MEDIUM · Status: OPEN · Owner: operator · Blocking: yes**
 
-No WireGuard kernel module exists in any environment that has run this
-code, so no handshake has ever completed, no tunnel has ever carried
-traffic, and MTU, DNS leak, IP leak and kill-switch behaviour are all
-unverified. See WIREGUARD-TEST-RESULTS.md §1 and §5.
+On 2026-12-25 the whole stack ran as separate machines on a private network,
+installed by `install.sh`, with real WireGuard tunnels. See
+WIREGUARD-TEST-RESULTS.md §0 for what was checked and what it found.
 
-What *has* been verified against a real kernel is substantial and should
-not be discounted: the nftables rulesets meshd and the node runtime
-generate are loaded by the real `nft` and have real packets pushed through
-them, including the multi-hop privacy property that the exit must not see
-the client, NAT66, and peer isolation. 107 assertions across three
-namespace modules.
+Not covered there, and to be tried on the first real servers: WireGuard in
+the kernel (the lab used the official userspace build), IPv6, a real Let's
+Encrypt certificate, the real Quad9, and long distances.
 
-But "the firewall rules are right" and "the tunnel works" are different
-claims, and only the first is established.
-
-**Mitigation:** the product already refuses to overclaim here — `0trust
-connect` waits for a handshake rather than trusting `wg-quick`'s exit code,
-and `install.sh` probes `ip link show` rather than trusting
-`systemctl enable --now`. Those gates have to be exercised on real
-hardware before launch.
+A node that reboots makes a new key, so its customers have to connect again
+by hand. Nothing in the client does it for them yet.
 
 ## R3 — Neither mobile app has ever been built or run
 **Severity: HIGH · Status: OPEN · Owner: operator · Blocking: for those platforms**

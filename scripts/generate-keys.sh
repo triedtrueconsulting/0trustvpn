@@ -95,6 +95,14 @@ gen_pgp() {   # gen_pgp <slot> <comment>
     fi
     local fpr
     fpr="$(gpg --list-keys --with-colons "$uid" | awk -F: '/^fpr/{print $10; exit}')"
+    # People encrypt to the support key, and a signing key cannot be encrypted
+    # to. An existing one made before this gets the missing half added, with
+    # the same fingerprint.
+    if [[ "$slot" == support ]] \
+       && ! gpg --list-keys --with-colons "$fpr" | grep -q '^sub:.*:e:'; then
+        log "adding the encryption half of the support key"
+        gpg --quick-add-key "$fpr" cv25519 encr 3y
+    fi
     printf '%s' "$fpr" > "$OUT/$slot.fpr"
     gpg --armor --export "$fpr" > "$OUT/$slot.pub.asc"
     ok "$slot  $fpr"

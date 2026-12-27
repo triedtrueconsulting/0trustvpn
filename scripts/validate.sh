@@ -121,26 +121,39 @@ check go-fmt "client is gofmt clean" -- bash -c '
     out=$(cd client && gofmt -l .)
     [ -z "$out" ] || { echo "needs gofmt:"; echo "$out"; exit 1; }'
 
-check go-crosscompile "all six release targets build" -- bash -c '
+check go-crosscompile "all seven release targets build" -- bash -c '
     cd client
-    for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 \
+    for p in linux/amd64 linux/arm64 linux/armv6 darwin/amd64 darwin/arm64 \
              windows/amd64 windows/arm64; do
         os=${p%/*}; arch=${p#*/}; ext=""
         [ "$os" = "windows" ] && ext=".exe"
-        CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+        goarch=$arch; [ "$arch" = "armv6" ] && goarch=arm
+        CGO_ENABLED=0 GOOS=$os GOARCH=$goarch GOARM=6 go build -trimpath \
             -ldflags "-s -w" -o "dist/0trust-$os-$arch$ext" ./cmd/0trust || exit 1
     done'
 
-check deb-package ".deb builds for amd64 + arm64" -- bash -c '
+check deb-package ".deb builds for amd64 + arm64 + armhf" -- bash -c '
     command -v dpkg-deb >/dev/null || exit 77
     # Self-contained: go-crosscompile normally leaves these behind, but a
     # filtered run (./scripts/validate.sh deb) starts from an empty dist/.
     if [ ! -f client/dist/0trust-linux-amd64 ] \
-    || [ ! -f client/dist/0trust-linux-arm64 ]; then
+    || [ ! -f client/dist/0trust-linux-arm64 ] \
+    || [ ! -f client/dist/0trust-linux-armv6 ]; then
         make -C client linux >/dev/null || exit 1
     fi
     ./installer/linux/deb/build.sh >/dev/null || exit 1
-    [ "$(ls installer/linux/deb/out/*.deb 2>/dev/null | wc -l)" -eq 2 ]'
+    [ "$(ls installer/linux/deb/out/*.deb 2>/dev/null | wc -l)" -eq 3 ]'
+
+check rpm-arch-packages ".rpm and Arch packages build" -- bash -c '
+    # nfpm comes from the Go module proxy; no network is not a failure here.
+    ( cd /tmp && go run "$(sed -n "s/^NFPM=//p" "$OLDPWD/installer/linux/nfpm/build.sh")" \
+        --version >/dev/null 2>&1 ) || exit 77
+    if [ ! -f client/dist/0trust-linux-amd64 ] \
+    || [ ! -f client/dist/0trust-linux-arm64 ]; then
+        make -C client linux >/dev/null || exit 1
+    fi
+    ./installer/linux/nfpm/build.sh >/dev/null || exit 1
+    [ "$(ls installer/linux/nfpm/out/ | wc -l)" -eq 3 ]'
 
 # ----------------------------------------------------------------------------
 # Control plane

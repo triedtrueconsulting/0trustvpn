@@ -65,107 +65,16 @@
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/favicon.svg">
-<link rel="stylesheet" href="/fonts/faces.css">
 
+<link rel="stylesheet" href="/fonts/faces.css">
 <link rel="stylesheet" href="/site.css">
 <style>
-:root {
-  --bg: #0c0c0a; --bg-elev: #14140f; --ink: #f4ede0; --ink-dim: #a8a094;
-  --ink-faint: #6b6359; --line: #2a2820; --amber: #d4a574;
-  --terra: #c44536; --moss: #7d8f5a;
-}
-* { box-sizing: border-box; margin: 0; padding: 0; }
-html, body {
-  background: var(--bg); color: var(--ink);
-  font-family: 'IBM Plex Sans', system-ui, sans-serif;
-  font-weight: 300; line-height: 1.65; font-size: 15px;
-  -webkit-font-smoothing: antialiased;
-}
-body {
-  background-image:
-    linear-gradient(rgba(244,237,224,0.025) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(244,237,224,0.025) 1px, transparent 1px);
-  background-size: 64px 64px; min-height: 100vh;
-}
-.wrap { max-width: 780px; margin: 0 auto; padding: 48px 24px 80px; }
-h1 {
-  font-family:'Instrument Serif',serif; font-weight:400; font-size:56px;
-  line-height:1.05; letter-spacing:-0.02em; margin: 32px 0 12px;
-}
-.lede { color: var(--ink-dim); font-size: 17px; margin-bottom: 32px; max-width: 60ch; }
-h2 {
-  font-family:'JetBrains Mono',monospace; font-size:12px; font-weight:600;
-  color:var(--ink-faint); letter-spacing:0.15em; text-transform:uppercase;
-  margin: 48px 0 16px;
-}
-.box {
-  background: var(--bg-elev); border: 1px solid var(--line);
-  border-radius: 3px; padding: 20px 24px; margin-bottom: 16px;
-}
-.box h3 {
-  font-family:'Instrument Serif',serif; font-weight:400;
-  font-size:22px; line-height:1.25; color:var(--ink); margin-bottom: 8px;
-}
-.box p { color: var(--ink-dim); margin: 10px 0; }
-.box strong { color: var(--ink); }
-
-.tag {
-  display:inline-block; font-family:'JetBrains Mono',monospace;
-  font-size:10px; letter-spacing:0.1em; text-transform:uppercase;
-  padding: 2px 8px; border-radius: 2px; margin-right: 8px;
-}
-.tag.stored    { background: rgba(212,165,116,0.15); color: var(--amber); border: 1px solid rgba(212,165,116,0.3); }
-.tag.notstored { background: rgba(125,143,90,0.15); color: var(--moss); border: 1px solid rgba(125,143,90,0.3); }
-
-table {
-  width: 100%; border-collapse: collapse;
-  font-size: 13px; margin: 12px 0;
-}
-th, td {
-  text-align: left; padding: 10px 12px;
-  border-bottom: 1px solid var(--line);
-  vertical-align: top;
-}
-th {
-  font-family:'JetBrains Mono',monospace; font-weight:600;
-  font-size:10px; letter-spacing:0.1em; text-transform:uppercase;
-  color: var(--ink-faint);
-}
-td { color: var(--ink-dim); }
-td:first-child { color: var(--ink); width: 28%; }
-td code { font-family:'JetBrains Mono',monospace; color: var(--amber); font-size: 12px; }
-
-a { color: var(--amber); text-decoration: none; }
-a:hover { text-decoration: underline; }
-
-.deep-link {
-  background: var(--bg-elev); border-left: 2px solid var(--amber);
-  padding: 16px 20px; margin: 24px 0; border-radius: 2px; font-size: 14px;
-}
-.deep-link strong { color: var(--ink); }
-
-.footer {
-  margin-top: 64px; padding-top: 24px;
-  border-top: 1px solid var(--line); color: var(--ink-faint);
-  font-family:'JetBrains Mono',monospace; font-size: 11px;
-  letter-spacing:0.08em; text-transform:uppercase;
-  display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-}
-
-/* Keyboard focus. :focus-visible so a mouse click does not leave a ring
-   behind, but anyone navigating by keyboard can always see where they are. */
-a:focus-visible, button:focus-visible, input:focus-visible {
-  outline: none; border-radius: 2px;
-  box-shadow: 0 0 0 3px rgba(212,165,116,0.3);
-}
-
-/* Surfaces. A flat fill a shade off the page background reads as nothing at
-   all on a dark layout; a top highlight and a real shadow give it an edge
-   without lightening the palette. Matches the client and the dashboard. */
-.box {
-  background-image: linear-gradient(180deg, rgba(244,237,224,0.035) 0%, transparent 40%);
-  box-shadow: 0 4px 16px rgba(0,0,0,0.4), 0 1px 2px rgba(0,0,0,0.55);
-}
+  /* Stored or not stored, said in words first and in colour second. */
+  .tag { display: block; font-size: 14px; line-height: 20px; font-weight: 400; margin-bottom: 4px; }
+  .tag.stored { color: var(--amber); }
+  .tag.notstored { color: var(--moss-text); }
+  .box h3 { margin-top: 0; }
+  td:first-child { width: 28%; }
 </style>
 </head>
 <body class="has-sitenav">
@@ -189,7 +98,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 
 <div class="wrap" id="content" tabindex="-1">
 
-<h1>What we collect, and what we don't.</h1>
+<h1>What we collect, and what we don't</h1>
 <p class="lede">
   A "no-logs VPN" claim is meaningless without specifics. Here are ours.
   The full machine-checkable audit pack and verification matrix is
@@ -202,12 +111,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 <div class="box">
   <h3>Three countries, all outside any Eyes alliance</h3>
   <p>
-    <span class="tag notstored">switzerland</span>
-    <span class="tag notstored">iceland</span>
-    <span class="tag notstored">romania</span>
-  </p>
-  <p>
-    Zurich, Reykjavik, Bucharest. Each box is a RAM-only ephemeral
+    Zurich in Switzerland, Reykjavik in Iceland, Bucharest in Romania. Each box is a RAM-only ephemeral
     instance — disk is tmpfs, swap is disabled, WireGuard keys
     regenerate on every reboot. A seized machine reveals the base OS
     and nothing operational.
@@ -226,7 +130,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 <div class="box">
   <h3>What we store</h3>
   <p>
-    <span class="tag stored">stored</span>
+    <span class="tag stored">Stored</span>
     SHA-256 hashes of account tokens, device WireGuard pubkeys, your
     chosen mesh region(s), invoice amounts, and 2 days of nginx access
     logs anonymized to the /24 (or /48 for IPv6).
@@ -237,7 +141,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 <div class="box">
   <h3>What we don't store</h3>
   <p>
-    <span class="tag notstored">not stored</span>
+    <span class="tag notstored">Not stored</span>
     Your IP address. Your User-Agent. The destinations you visit. The
     bytes you transfer. The times you connect. The duration of your
     sessions. Your real name, email, or phone (we never ask). Your
@@ -248,7 +152,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 <div class="box">
   <h3>What we cannot store, by design</h3>
   <p>
-    <span class="tag notstored">cannot</span>
+    <span class="tag notstored">Cannot be stored</span>
     Your private WireGuard key (generated on your device, never
     transmitted). Your traffic content on multi-hop routes that crosses
     an entry node (it's end-to-end encrypted to the exit). Your seed
@@ -259,7 +163,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 
 <h2 id="at-each-stage">At each stage</h2>
 
-<h2 style="font-size:11px;margin-top:24px" id="signup">Signup</h2>
+<h3 id="signup">Signup</h3>
 <table>
 <thead><tr><th>Field</th><th>Stored?</th><th>Why</th></tr></thead>
 <tbody>
@@ -272,7 +176,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 <tr><td>Subscription expiry</td><td>YES</td> <td>Required to enforce duration</td></tr>
 </tbody></table>
 
-<h2 style="font-size:11px;margin-top:32px" id="payment">Payment</h2>
+<h3 id="payment">Payment</h3>
 <table>
 <thead><tr><th>Field</th><th>Stored?</th><th>Why</th></tr></thead>
 <tbody>
@@ -282,7 +186,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 <tr><td>Amount (USD)</td>       <td>YES</td> <td>Same</td></tr>
 </tbody></table>
 
-<h2 style="font-size:11px;margin-top:32px" id="connect">Connect</h2>
+<h3 id="connect">Connect</h3>
 <table>
 <thead><tr><th>Field</th><th>Stored?</th><th>Why</th></tr></thead>
 <tbody>
@@ -318,11 +222,11 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 </div>
 
 <div class="box">
-  <h3>24-hour multi-hop rotation</h3>
+  <h3>Multi-hop pairs do not rotate by themselves</h3>
   <p>
-    A motivated adversary observing 24h of traffic on one entry
-    can still attempt correlation. If you want tighter rotation,
-    run <code>sudo 0trust rotate</code> manually or set the timer to 1h.
+    You get a fresh pair each time you connect, or when you run
+    <code>sudo 0trust rotate</code>. An adversary watching both the entry
+    and the exit can still attempt correlation by timing and volume.
   </p>
 </div>
 

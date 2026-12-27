@@ -16,10 +16,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -33,8 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -209,47 +211,45 @@ fun LoginScreen(ui: UiState, onLogin: (String) -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
-            .padding(horizontal = 28.dp)
+            .padding(horizontal = 20.dp)
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Spacer(Modifier.height(48.dp))
-
+        Spacer(Modifier.height(12.dp))
         Brand()
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(32.dp))
 
+        Text("Sign in with your token", style = MaterialTheme.typography.displayLarge)
         Text(
-            "Welcome.",
-            style = MaterialTheme.typography.displayLarge,
-            color = ZT_Ink,
-        )
-        Text(
-            "Paste your account token to begin. It's a single 16-character " +
-            "string — no email, no password, no recovery flow. Keep it safe.",
+            "It is a single 16-character string: no email, no password and no " +
+            "recovery flow. Keep it safe.",
             color = ZT_InkDim,
-            fontSize = 15.sp,
         )
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(8.dp))
 
         OutlinedTextField(
             value = token,
             onValueChange = { token = it },
             label = { Text("Account token") },
+            placeholder = { Text("XXXX-XXXX-XXXX-XXXX", fontFamily = ZT_Mono) },
+            textStyle = LocalTextStyle.current.copy(fontFamily = ZT_Mono),
             singleLine = true,
+            shape = ControlShape,
+            colors = fieldColors(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             modifier = Modifier.fillMaxWidth(),
         )
 
         if (ui.error != null) {
-            Text(ui.error, color = ZT_Terra, fontSize = 13.sp)
+            Text(ui.error, color = ZT_TerraText, style = MaterialTheme.typography.bodySmall)
         }
 
         Button(
             onClick = { focus.clearFocus(); onLogin(token) },
             enabled = !ui.loading && token.isNotBlank(),
-            modifier = Modifier.fillMaxWidth().height(56.dp),
-            shape = RoundedCornerShape(2.dp),
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            shape = ControlShape,
         ) {
             if (ui.loading) {
                 CircularProgressIndicator(
@@ -258,7 +258,7 @@ fun LoginScreen(ui: UiState, onLogin: (String) -> Unit) {
                     modifier = Modifier.size(20.dp),
                 )
             } else {
-                Text("Connect", letterSpacing = 1.4.sp)
+                Text("Sign in")
             }
         }
 
@@ -271,10 +271,11 @@ fun LoginScreen(ui: UiState, onLogin: (String) -> Unit) {
         // a number typed into app copy is one an APK release cannot correct.
         Text(
             "No token yet? Start a free trial at 0trustvpn.com/trial — no " +
-            "email, no card, no name. Or pay with Bitcoin at 0trustvpn.com " +
-            "and your token arrives on the first confirmation.",
+            "email, no card, no name. Or pay with Bitcoin at 0trustvpn.com: " +
+            "you get the token straight away, and it activates once the " +
+            "payment confirms.",
             color = ZT_InkFnt,
-            fontSize = 12.sp,
+            style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(48.dp))
     }
@@ -305,21 +306,21 @@ fun MainScreen(
     Column(
         Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp)
+            .padding(horizontal = 16.dp)
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Spacer(Modifier.height(36.dp))
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth().height(64.dp).padding(start = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Brand()
             Spacer(Modifier.weight(1f))
             IconButton(onClick = { settingsOpen = true }) {
                 Icon(Icons.Outlined.Settings, "Settings", tint = ZT_InkDim)
             }
         }
-
-        Spacer(Modifier.height(12.dp))
 
         // Errors used to be shown on the login screen only, so anything that
         // went wrong after sign-in — a failed register, a device removal that
@@ -337,8 +338,8 @@ fun MainScreen(
             ui = ui,
             onSelectEntry = onSelectEntry,
             onSelectExit = onSelectExit,
-            onSetObfuscate = onSetObfuscate,
         )
+        ProtectionCard(ui = ui, onSetObfuscate = onSetObfuscate)
         AccountCard(ui = ui)
         DevicesCard(
             ui = ui,
@@ -346,15 +347,14 @@ fun MainScreen(
             onRemove = onRemoveDevice,
         )
 
-        Spacer(Modifier.height(20.dp))
         Text(
-            "Switzerland · Iceland · Romania — three jurisdictions outside any Eyes alliance",
+            "Switzerland, Iceland and Romania: three jurisdictions outside any " +
+            "Eyes alliance",
             color = ZT_InkFnt,
-            fontSize = 11.sp,
-            letterSpacing = 1.2.sp,
-            modifier = Modifier.fillMaxWidth(),
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 12.dp),
         )
-        Spacer(Modifier.height(36.dp))
+        Spacer(Modifier.height(12.dp))
     }
 
     if (settingsOpen) {
@@ -371,57 +371,155 @@ fun MainScreen(
 //  CARDS
 // ----------------------------------------------------------------------------
 
+private val CardShape = RoundedCornerShape(16.dp)
+private val ControlShape = RoundedCornerShape(10.dp)
+
+/** The one surface: a step up from the background and a hairline. */
+@Composable
+private fun Panel(
+    spacing: Int = 12,
+    padding: PaddingValues = PaddingValues(20.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Surface(
+        color = ZT_BgElev,
+        shape = CardShape,
+        border = BorderStroke(1.dp, ZT_Line),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            Modifier.padding(padding),
+            verticalArrangement = Arrangement.spacedBy(spacing.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun PanelTitle(text: String) {
+    Text(text, style = MaterialTheme.typography.titleMedium, color = ZT_Ink)
+}
+
+@Composable
+private fun Hint(text: String, color: Color = ZT_InkFnt) {
+    Text(text, style = MaterialTheme.typography.bodySmall, color = color)
+}
+
+/**
+ * A labelled switch. The whole row is the control, so TalkBack reads the name
+ * with the state and the target is as wide as the card.
+ */
+@Composable
+private fun SwitchRow(
+    title: String,
+    hint: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit,
+    hintColor: Color = ZT_InkFnt,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, color = ZT_Ink)
+            Hint(hint, hintColor)
+        }
+        Spacer(Modifier.width(16.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = ZT_Bg,
+                checkedTrackColor = ZT_Amber,
+                checkedBorderColor = ZT_Amber,
+                uncheckedThumbColor = ZT_InkDim,
+                uncheckedTrackColor = ZT_Raised,
+                uncheckedBorderColor = ZT_InkFnt,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun fieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = ZT_Bg,
+    unfocusedContainerColor = ZT_Bg,
+    focusedBorderColor = ZT_Amber,
+    unfocusedBorderColor = ZT_Line,
+    unfocusedLabelColor = ZT_InkDim,
+    unfocusedPlaceholderColor = ZT_InkFnt,
+    focusedPlaceholderColor = ZT_InkFnt,
+)
+
 @Composable
 private fun ConnectionCard(ui: UiState, onConnect: () -> Unit, onDisconnect: () -> Unit) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(4.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, ZT_Line, RoundedCornerShape(4.dp)),
-    ) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val (dotColor, label) = when (ui.tunnel) {
-                    ConnState.Connected     -> ZT_Moss to "Connected"
-                    ConnState.Connecting    -> ZT_Amber to "Connecting…"
-                    ConnState.Disconnecting -> ZT_Amber to "Disconnecting…"
-                    ConnState.Failed        -> ZT_Terra to "Failed"
-                    ConnState.Disconnected  -> ZT_InkFnt to "Disconnected"
+    Panel(spacing = 0, padding = PaddingValues(0.dp)) {
+        Column(
+            Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val (dotColor, label) = when (ui.tunnel) {
+                        ConnState.Connected     -> ZT_MossText to "Connected"
+                        ConnState.Connecting    -> ZT_Amber to "Connecting"
+                        ConnState.Disconnecting -> ZT_Amber to "Disconnecting"
+                        ConnState.Failed        -> ZT_TerraText to "Not connected"
+                        ConnState.Disconnected  -> ZT_InkFnt to "Disconnected"
+                    }
+                    Box(
+                        Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Text(label, style = MaterialTheme.typography.headlineMedium, color = ZT_Ink)
                 }
-                Box(
-                    Modifier
-                        .size(14.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(dotColor),
-                )
-                Spacer(Modifier.width(12.dp))
-                Text(label, fontSize = 22.sp, fontFamily = FontFamily.Serif, color = ZT_Ink)
-            }
-
-            if (ui.statusLine.isNotBlank()) {
-                Text(ui.statusLine, color = ZT_InkDim, fontSize = 13.sp)
+                if (ui.statusLine.isNotBlank()) {
+                    Hint(
+                        ui.statusLine,
+                        if (ui.tunnel == ConnState.Failed) ZT_TerraText else ZT_InkDim,
+                    )
+                }
             }
 
             val isOn = ui.tunnel == ConnState.Connected
             val isBusy = ui.tunnel == ConnState.Connecting || ui.tunnel == ConnState.Disconnecting
 
+            // Disconnecting is an ordinary thing to do, so it is quiet rather
+            // than red; amber stays on the one action the screen is for.
             Button(
                 onClick = { if (isOn) onDisconnect() else onConnect() },
                 enabled = !isBusy,
-                modifier = Modifier.fillMaxWidth().height(56.dp),
-                shape = RoundedCornerShape(2.dp),
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+                shape = ControlShape,
+                border = if (isOn) BorderStroke(1.dp, ZT_Line) else null,
                 colors = if (isOn)
-                    ButtonDefaults.buttonColors(containerColor = ZT_Terra, contentColor = ZT_Ink)
-                else ButtonDefaults.buttonColors(),
+                    ButtonDefaults.buttonColors(containerColor = ZT_Raised, contentColor = ZT_Ink)
+                else ButtonDefaults.buttonColors(
+                    disabledContainerColor = ZT_Raised, disabledContentColor = ZT_InkDim),
             ) {
                 Text(
-                    if (isOn) "Disconnect" else "Connect",
-                    letterSpacing = 1.4.sp,
+                    when {
+                        isBusy -> "Working…"
+                        isOn -> "Disconnect"
+                        ui.tunnel == ConnState.Failed -> "Try again"
+                        else -> "Connect"
+                    },
                 )
             }
         }
+
+        HorizontalDivider(color = ZT_Line)
+        RouteChart(
+            entry = ui.entryRegion,
+            exit = ui.exitRegion,
+            live = ui.tunnel == ConnState.Connected,
+        )
     }
 }
 
@@ -431,129 +529,85 @@ private fun RoutingCard(
     ui: UiState,
     onSelectEntry: (String) -> Unit,
     onSelectExit: (String?) -> Unit,
-    onSetObfuscate: (Boolean) -> Unit,
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(4.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, ZT_Line, RoundedCornerShape(4.dp)),
-    ) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    Panel(spacing = 16) {
+        PanelTitle("Route")
 
-            Text(
-                "ROUTING",
-                style = MaterialTheme.typography.labelSmall,
-                color = ZT_InkFnt,
-                letterSpacing = 2.sp,
-            )
+        RegionDropdown(
+            label = "Entry",
+            value = ui.entryRegion,
+            regions = ui.regions,
+            onSelect = onSelectEntry,
+        )
 
+        val multihop = ui.exitRegion != null
+        SwitchRow(
+            title = "Multi-hop",
+            hint = if (multihop) "Traffic enters one country and exits another"
+                   else "Off: your tunnel ends at the entry node",
+            checked = multihop,
+            onChange = { on ->
+                if (on) {
+                    // Default exit = first region that isn't the entry
+                    val firstDifferent = ui.regions.firstOrNull { it.code != ui.entryRegion }
+                    onSelectExit(firstDifferent?.code ?: ui.entryRegion)
+                } else {
+                    onSelectExit(null)
+                }
+            },
+        )
+
+        if (multihop) {
             RegionDropdown(
-                label = "Entry node",
-                value = ui.entryRegion,
-                regions = ui.regions,
-                onSelect = onSelectEntry,
+                label = "Exit",
+                value = ui.exitRegion ?: "",
+                regions = ui.regions.filter { it.code != ui.entryRegion },
+                onSelect = onSelectExit,
             )
-
-            val multihop = ui.exitRegion != null
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(
-                    checked = multihop,
-                    onCheckedChange = { on ->
-                        if (on) {
-                            // Default exit = first region that isn't the entry
-                            val firstDifferent = ui.regions.firstOrNull { it.code != ui.entryRegion }
-                            onSelectExit(firstDifferent?.code ?: ui.entryRegion)
-                        } else {
-                            onSelectExit(null)
-                        }
-                    },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = ZT_Amber,
-                        checkedTrackColor = ZT_BgElev,
-                        checkedBorderColor = ZT_Amber,
-                    ),
-                )
-                Spacer(Modifier.width(12.dp))
-                Column {
-                    Text("Multi-hop", color = ZT_Ink, fontSize = 15.sp)
-                    Text(
-                        if (multihop) "Traffic enters one country, exits another"
-                        else "Single-hop — your tunnel terminates at the entry node",
-                        color = ZT_InkFnt,
-                        fontSize = 12.sp,
-                    )
-                }
-            }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(
-                    checked = ui.obfuscate,
-                    onCheckedChange = onSetObfuscate,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = ZT_Amber,
-                        checkedTrackColor = ZT_BgElev,
-                        checkedBorderColor = ZT_Amber,
-                    ),
-                )
-                Spacer(Modifier.width(12.dp))
-                Column {
-                    Text("DPI protection", color = ZT_Ink, fontSize = 15.sp)
-                    // The switch shows the SETTING; this line shows what is
-                    // actually happening. They disagree whenever the node
-                    // this tunnel landed on runs no relay, and showing only
-                    // the switch would let a tick mark imply the traffic is
-                    // unrecognizable when it is plain WireGuard.
-                    Text(
-                        when {
-                            ui.obfuscationActive ->
-                                "On — packets are sealed, so this does not look " +
-                                "like WireGuard. Slower."
-                            ui.obfuscate && ui.tunnel == ConnState.Connected ->
-                                "Requested, but this node runs no relay — connected " +
-                                "directly and identifiable as WireGuard."
-                            ui.obfuscate ->
-                                "Applies on the next connect, if the node you land " +
-                                "on offers it."
-                            else ->
-                                "Off — full speed. Your network can tell this is a VPN."
-                        },
-                        color = if (ui.obfuscate && !ui.obfuscationActive &&
-                                    ui.tunnel == ConnState.Connected) ZT_Terra else ZT_InkFnt,
-                        fontSize = 12.sp,
-                    )
-                }
-            }
-
-            // A single-VPS test deployment answers to all three region codes
-            // from one machine. The route is real and worth testing; the
-            // privacy property is not there, and saying "enters one country,
-            // exits another" over the top of it would be a plain lie.
-            if (multihop && ui.sameHostRoute) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, ZT_Terra, RoundedCornerShape(3.dp))
-                        .padding(12.dp),
-                ) {
-                    Text(
-                        "Entry and exit resolved to the SAME host — this control " +
-                        "plane is a test deployment. Routing works; nothing is hidden.",
-                        color = ZT_Ink, fontSize = 12.sp,
-                    )
-                }
-            }
-
-            if (multihop) {
-                RegionDropdown(
-                    label = "Exit node",
-                    value = ui.exitRegion ?: "",
-                    regions = ui.regions.filter { it.code != ui.entryRegion },
-                    onSelect = onSelectExit,
-                )
-            }
         }
+
+        // A single-VPS test deployment answers to all three region codes
+        // from one machine. The route is real and worth testing; the
+        // privacy property is not there, and saying "enters one country,
+        // exits another" over the top of it would be a plain lie.
+        if (multihop && ui.sameHostRoute) {
+            Hint(
+                "Entry and exit resolved to the SAME host — this control " +
+                "plane is a test deployment. Routing works; nothing is hidden.",
+                ZT_TerraText,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProtectionCard(ui: UiState, onSetObfuscate: (Boolean) -> Unit) {
+    Panel(spacing = 16) {
+        PanelTitle("Protection")
+        // The switch shows the SETTING; this line shows what is actually
+        // happening. They disagree whenever the node this tunnel landed on
+        // runs no relay, and showing only the switch would let a tick mark
+        // imply the traffic is unrecognizable when it is plain WireGuard.
+        SwitchRow(
+            title = "DPI protection",
+            hint = when {
+                ui.obfuscationActive ->
+                    "On — packets are sealed, so this does not look " +
+                    "like WireGuard. Slower."
+                ui.obfuscate && ui.tunnel == ConnState.Connected ->
+                    "Requested, but this node runs no relay — connected " +
+                    "directly and identifiable as WireGuard."
+                ui.obfuscate ->
+                    "Applies on the next connect, if the node you land " +
+                    "on offers it."
+                else ->
+                    "Off — full speed. Your network can tell this is a VPN."
+            },
+            checked = ui.obfuscate,
+            onChange = onSetObfuscate,
+            hintColor = if (ui.obfuscate && !ui.obfuscationActive &&
+                            ui.tunnel == ConnState.Connected) ZT_TerraText else ZT_InkFnt,
+        )
     }
 }
 
@@ -574,11 +628,13 @@ private fun RegionDropdown(
         modifier = Modifier.fillMaxWidth(),
     ) {
         OutlinedTextField(
-            value = "${value.uppercase()}  ${current?.name ?: "—"}",
+            value = current?.name ?: value.uppercase(),
             onValueChange = {},
             readOnly = true,
             label = { Text(label) },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+            shape = ControlShape,
+            colors = fieldColors(),
             modifier = Modifier
                 .fillMaxWidth()
                 .menuAnchor(),
@@ -589,7 +645,7 @@ private fun RegionDropdown(
         ) {
             regions.forEach { r ->
                 DropdownMenuItem(
-                    text = { Text("${r.code.uppercase()}  ${r.name}") },
+                    text = { Text(r.name) },
                     onClick = { onSelect(r.code); expanded = false },
                 )
             }
@@ -600,49 +656,40 @@ private fun RegionDropdown(
 @Composable
 private fun AccountCard(ui: UiState) {
     val acct = ui.account ?: return
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(4.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, ZT_Line, RoundedCornerShape(4.dp)),
-    ) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("ACCOUNT", style = MaterialTheme.typography.labelSmall, color = ZT_InkFnt)
-            kv("Token", acct.token.take(4) + "-****-****-" + acct.token.takeLast(4))
-            kv("Subscription", acct.mode)
-            kv("Expires in", "${acct.daysRemaining} " +
-                if (acct.daysRemaining == 1) "day" else "days")
-            // The cap is per-plan: a trial account gets fewer devices than a
-            // paid one. Printing a constant "8" told trial customers a number
-            // the API would then refuse to honour.
-            kv("Devices", if (acct.maxDevices > 0)
-                              "${acct.deviceCount} / ${acct.maxDevices}"
-                          else "${acct.deviceCount}")
+    Panel {
+        PanelTitle("Account")
+        kv("Token", acct.token.take(4) + "-****-****-" + acct.token.takeLast(4))
+        kv("Subscription", acct.mode.replaceFirstChar { it.uppercase() })
+        kv("Expires in", "${acct.daysRemaining} " +
+            if (acct.daysRemaining == 1) "day" else "days")
+        // The cap is per-plan: a trial account gets fewer devices than a
+        // paid one. Printing a constant "8" told trial customers a number
+        // the API would then refuse to honour.
+        kv("Devices", if (acct.maxDevices > 0)
+                          "${acct.deviceCount} / ${acct.maxDevices}"
+                      else "${acct.deviceCount}")
 
-            // Where to renew. The desktop client can open an invoice itself
-            // (`0trust topup`); this app deliberately does not, because a
-            // purchase flow for a subscription inside a store app is a
-            // decision with App Store and Play billing consequences that
-            // belong to the operator, not to this code. What it must not do
-            // is show a countdown to zero and leave the customer to work out
-            // what to do about it — the service's own expiry notice names
-            // this address, so the app says the same thing.
-            Text(
-                "Renew at 0trustvpn.com with this same token — paid time " +
-                "stacks on whatever is left, and nothing needs reinstalling.",
-                color = ZT_InkDim, fontSize = 12.sp,
-            )
-        }
+        // Where to renew. The desktop client can open an invoice itself
+        // (`0trust topup`); this app deliberately does not, because a
+        // purchase flow for a subscription inside a store app is a
+        // decision with App Store and Play billing consequences that
+        // belong to the operator, not to this code. What it must not do
+        // is show a countdown to zero and leave the customer to work out
+        // what to do about it — the service's own expiry notice names
+        // this address, so the app says the same thing.
+        Hint(
+            "Renew at 0trustvpn.com with this same token — paid time " +
+            "stacks on whatever is left, and nothing needs reinstalling.",
+        )
     }
 }
 
 @Composable
 private fun kv(k: String, v: String) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(k, color = ZT_InkDim, fontSize = 13.sp)
+        Text(k, color = ZT_InkDim)
         Spacer(Modifier.weight(1f))
-        Text(v, color = ZT_Ink, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+        Text(v, color = ZT_Ink, fontFamily = ZT_Mono, fontSize = 13.sp)
     }
 }
 
@@ -667,70 +714,62 @@ private fun DevicesCard(
 ) {
     var confirming by remember { mutableStateOf<Device?>(null) }
 
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(4.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, ZT_Line, RoundedCornerShape(4.dp)),
-    ) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("DEVICES", style = MaterialTheme.typography.labelSmall, color = ZT_InkFnt)
-                Spacer(Modifier.weight(1f))
-                if (ui.devicesLoading) {
-                    CircularProgressIndicator(
-                        color = ZT_InkFnt, strokeWidth = 2.dp,
-                        modifier = Modifier.size(16.dp),
-                    )
-                } else {
-                    TextButton(onClick = onRefresh, contentPadding = PaddingValues(0.dp)) {
-                        Text("Refresh", color = ZT_Amber, fontSize = 12.sp)
-                    }
+    Panel {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            PanelTitle("Devices")
+            Spacer(Modifier.weight(1f))
+            if (ui.devicesLoading) {
+                CircularProgressIndicator(
+                    color = ZT_InkFnt, strokeWidth = 2.dp,
+                    modifier = Modifier.size(16.dp),
+                )
+            } else {
+                TextButton(onClick = onRefresh, contentPadding = PaddingValues(0.dp)) {
+                    Text("Refresh", color = ZT_Amber, fontSize = 13.sp)
                 }
             }
+        }
 
-            if (ui.devices.isEmpty() && !ui.devicesLoading) {
-                Text(
-                    "No devices registered yet. Connecting from this phone registers it.",
-                    color = ZT_InkFnt, fontSize = 12.sp,
-                )
-            }
+        if (ui.devices.isEmpty() && !ui.devicesLoading) {
+            Text(
+                "No devices registered yet. Connecting from this phone registers it.",
+                color = ZT_InkFnt, fontSize = 12.sp,
+            )
+        }
 
-            ui.devices.forEach { d ->
-                val isThis = d.pubkey == ui.thisDevicePubkey
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            if (isThis) "${d.name}  (this phone)" else d.name.ifBlank { "unnamed" },
-                            color = ZT_Ink, fontSize = 14.sp,
-                        )
-                        Text(
-                            buildString {
-                                append(d.meshIp)
-                                if (d.multihop && d.entryNode != null && d.exitNode != null) {
-                                    append("  ·  ${d.entryNode} → ${d.exitNode}")
-                                }
-                            },
-                            color = ZT_InkFnt, fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                    // Removing this phone's own registration mid-session would
-                    // drop the tunnel and leave the UI claiming it was up.
-                    // Sign out does that deliberately; this button should not
-                    // do it by accident.
-                    IconButton(
-                        onClick = { confirming = d },
-                        enabled = !isThis || ui.tunnel == ConnState.Disconnected,
-                    ) {
-                        Icon(
-                            Icons.Outlined.Delete,
-                            contentDescription = "Remove ${d.name}",
-                            tint = if (isThis && ui.tunnel != ConnState.Disconnected)
-                                       ZT_InkFnt else ZT_Terra,
-                        )
-                    }
+        ui.devices.forEach { d ->
+            val isThis = d.pubkey == ui.thisDevicePubkey
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (isThis) "${d.name} (this phone)" else d.name.ifBlank { "unnamed" },
+                        color = ZT_Ink, fontSize = 14.sp,
+                    )
+                    Text(
+                        buildString {
+                            append(d.meshIp)
+                            if (d.multihop && d.entryNode != null && d.exitNode != null) {
+                                append("  ·  ${d.entryNode} → ${d.exitNode}")
+                            }
+                        },
+                        color = ZT_InkFnt, fontSize = 12.sp,
+                        fontFamily = ZT_Mono,
+                    )
+                }
+                // Removing this phone's own registration mid-session would
+                // drop the tunnel and leave the UI claiming it was up.
+                // Sign out does that deliberately; this button should not
+                // do it by accident.
+                IconButton(
+                    onClick = { confirming = d },
+                    enabled = !isThis || ui.tunnel == ConnState.Disconnected,
+                ) {
+                    Icon(
+                        Icons.Outlined.Delete,
+                        contentDescription = "Remove ${d.name}",
+                        tint = if (isThis && ui.tunnel != ConnState.Disconnected)
+                                   ZT_Line else ZT_InkDim,
+                    )
                 }
             }
         }
@@ -740,7 +779,10 @@ private fun DevicesCard(
         AlertDialog(
             onDismissRequest = { confirming = null },
             containerColor = ZT_BgElev,
-            title = { Text("Remove this device?", color = ZT_Ink) },
+            title = {
+                Text("Remove this device?", style = MaterialTheme.typography.headlineSmall,
+                     color = ZT_Ink)
+            },
             text = {
                 Text(
                     "${d.name.ifBlank { "This device" }} will lose its tunnel and free " +
@@ -750,7 +792,7 @@ private fun DevicesCard(
             },
             confirmButton = {
                 TextButton(onClick = { onRemove(d.pubkey); confirming = null }) {
-                    Text("Remove", color = ZT_Terra)
+                    Text("Remove", color = ZT_TerraText)
                 }
             },
             dismissButton = {
@@ -793,35 +835,26 @@ private fun NoticeBanner(notice: NoticeResponse, onDismiss: () -> Unit) {
     val link = remember(notice.body) { noticeLink(notice.body) }
     val accent = when (notice.severity) {
         "urgent"  -> ZT_Terra
-        "warning" -> ZT_Amber
-        else      -> ZT_InkFnt
+        "warning" -> ZT_Amber.copy(alpha = .5f)
+        else      -> ZT_Line
     }
     Row(
         Modifier
             .fillMaxWidth()
-            .background(ZT_BgElev, RoundedCornerShape(3.dp))
-            .border(1.dp, ZT_Line, RoundedCornerShape(3.dp))
-            .padding(start = 3.dp)
-            .padding(14.dp),
+            .background(ZT_BgElev, CardShape)
+            .border(1.dp, accent, CardShape)
+            .padding(start = 20.dp, top = 16.dp, bottom = 16.dp, end = 4.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Box(
-            Modifier
-                .width(3.dp)
-                .height(36.dp)
-                .background(accent, RoundedCornerShape(2.dp))
-        )
-        Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
                 notice.subject,
-                color = if (notice.severity == "urgent") ZT_Terra else ZT_Ink,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
+                color = if (notice.severity == "urgent") ZT_TerraText else ZT_Ink,
+                style = MaterialTheme.typography.titleMedium,
             )
             if (notice.body.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
-                Text(notice.body, color = ZT_InkDim, fontSize = 12.sp)
+                Hint(notice.body, ZT_InkDim)
             }
             if (link != null) {
                 Spacer(Modifier.height(8.dp))
@@ -835,13 +868,12 @@ private fun NoticeBanner(notice: NoticeResponse, onDismiss: () -> Unit) {
                     },
                     contentPadding = PaddingValues(0.dp),
                 ) {
-                    Text("Open $link", color = ZT_Amber, fontSize = 12.sp,
-                         fontWeight = FontWeight.SemiBold)
+                    Text("Open $link", color = ZT_Amber, fontSize = 13.sp)
                 }
             }
         }
         TextButton(onClick = onDismiss) {
-            Text("Dismiss", color = ZT_InkDim, fontSize = 11.sp)
+            Text("Dismiss", color = ZT_InkDim, fontSize = 13.sp)
         }
     }
 }
@@ -850,16 +882,15 @@ private fun NoticeBanner(notice: NoticeResponse, onDismiss: () -> Unit) {
 private fun ErrorBanner(message: String, onDismiss: () -> Unit) {
     Surface(
         color = ZT_BgElev,
-        shape = RoundedCornerShape(4.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, ZT_Terra, RoundedCornerShape(4.dp)),
+        shape = CardShape,
+        border = BorderStroke(1.dp, ZT_Terra),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
+            Modifier.padding(start = 20.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(message, color = ZT_Ink, fontSize = 13.sp, modifier = Modifier.weight(1f))
+            Text(message, color = ZT_Ink, modifier = Modifier.weight(1f))
             IconButton(onClick = onDismiss) {
                 Icon(Icons.Outlined.Close, contentDescription = "Dismiss", tint = ZT_InkDim)
             }
@@ -891,31 +922,23 @@ private fun SettingsSheet(
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = ZT_BgElev) {
         Column(
             Modifier
-                .padding(24.dp)
+                .padding(horizontal = 24.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text("Settings", style = MaterialTheme.typography.headlineMedium, color = ZT_Ink)
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(
-                    checked = autoConnect,
-                    onCheckedChange = {
-                        autoConnect = it
-                        AppState.encryptedPrefs(ctx).edit()
-                            .putBoolean(TunnelBootstrap.KEY_AUTO_CONNECT, it).apply()
-                    },
-                )
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("Reconnect after restart", color = ZT_Ink)
-                    Text(
-                        "Brings the tunnel back up when the phone boots. Android can " +
-                        "delay or skip this; Always-on VPN below is the reliable version.",
-                        color = ZT_InkFnt, fontSize = 12.sp,
-                    )
-                }
-            }
+            SwitchRow(
+                title = "Reconnect after restart",
+                hint = "Brings the tunnel back up when the phone boots. Android can " +
+                    "delay or skip this; Always-on VPN below is the reliable version.",
+                checked = autoConnect,
+                onChange = {
+                    autoConnect = it
+                    AppState.encryptedPrefs(ctx).edit()
+                        .putBoolean(TunnelBootstrap.KEY_AUTO_CONNECT, it).apply()
+                },
+            )
 
             // Always-on + block-without-VPN is the system's own kill switch,
             // and it is stronger than anything an app can do for itself. We
@@ -923,11 +946,10 @@ private fun SettingsSheet(
             // so the honest thing is to say so and open the right screen.
             Column(Modifier.fillMaxWidth()) {
                 Text("Always-on VPN", color = ZT_Ink)
-                Text(
+                Hint(
                     "Android can hold the tunnel open and block traffic whenever it " +
                     "is down — a kill switch the app cannot be talked out of. It has " +
                     "to be switched on in system settings.",
-                    color = ZT_InkFnt, fontSize = 12.sp,
                 )
                 Spacer(Modifier.height(8.dp))
                 TextButton(
@@ -952,10 +974,9 @@ private fun SettingsSheet(
             // and there was nothing anywhere that could write it.
             Column(Modifier.fillMaxWidth()) {
                 Text("Control plane", color = ZT_Ink)
-                Text(
+                Hint(
                     "Leave this alone unless you run your own 0trust deployment. " +
                     "HTTPS only — the account token is a bearer credential.",
-                    color = ZT_InkFnt, fontSize = 12.sp,
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
@@ -963,6 +984,8 @@ private fun SettingsSheet(
                     onValueChange = { apiBase = it },
                     singleLine = true,
                     label = { Text("Address") },
+                    shape = ControlShape,
+                    colors = fieldColors(),
                     placeholder = { Text(BuildConfig.DEFAULT_API_BASE) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.fillMaxWidth(),
@@ -972,6 +995,7 @@ private fun SettingsSheet(
                     TextButton(
                         onClick = { onSetApiBase(apiBase) },
                         enabled = apiBase.trim().trimEnd('/') != ui.apiBase,
+                        contentPadding = PaddingValues(0.dp),
                     ) {
                         Text("Save", color = ZT_Amber)
                     }
@@ -986,21 +1010,15 @@ private fun SettingsSheet(
 
             HorizontalDivider(color = ZT_Line)
 
-            TextButton(onClick = onLogout) {
-                Text("Sign out", color = ZT_Terra)
+            TextButton(onClick = onLogout, contentPadding = PaddingValues(0.dp)) {
+                Text("Sign out", color = ZT_TerraText)
             }
-            Text(
+            Hint(
                 "Signing out stops the tunnel and forgets the token and this " +
                 "device's key. There is no recovery — keep your token.",
-                color = ZT_InkFnt, fontSize = 12.sp,
             )
 
-            Spacer(Modifier.height(24.dp))
-            Text(
-                "0trust VPN  ·  v${BuildConfig.VERSION_NAME}",
-                fontSize = 11.sp,
-                color = ZT_InkFnt,
-            )
+            Hint("0trustvpn ${BuildConfig.VERSION_NAME}")
             Spacer(Modifier.height(24.dp))
         }
     }
@@ -1012,21 +1030,10 @@ private fun SettingsSheet(
 
 @Composable
 private fun Brand() {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            "0",
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 36.sp,
-            color = ZT_Amber,
-        )
-        Text(
-            "trustvpn",
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 22.sp,
-            color = ZT_Ink,
-            modifier = Modifier.padding(start = 2.dp, bottom = 4.dp),
-        )
+    Row {
+        Text("0", fontFamily = ZT_Mono, fontWeight = FontWeight.Bold,
+             fontSize = 18.sp, color = ZT_Amber)
+        Text("trustvpn", fontFamily = ZT_Mono, fontWeight = FontWeight.Bold,
+             fontSize = 18.sp, color = ZT_Ink)
     }
 }

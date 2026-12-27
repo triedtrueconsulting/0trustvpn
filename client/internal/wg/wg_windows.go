@@ -72,24 +72,10 @@ func Up() error {
 	return err
 }
 
-// SyncConfig: on Windows, the tunnel service watches the config file for
-// changes. Rewriting it triggers a reload of the peer list without a full
-// service restart. We still re-call /installtunnelservice as a belt-and-
-// suspenders measure if the service isn't running.
-func SyncConfig(content string) error {
-	if _, err := WriteConfig(content); err != nil {
-		return err
-	}
-	if !IsUp() {
-		return Up()
-	}
-	// The tunnel service hot-reloads the peer list when the file mtime changes.
-	// Touch the file to make sure the watcher fires even on filesystems with
-	// coarse mtime resolution.
-	cfg := configPath()
-	now := time.Now()
-	_ = os.Chtimes(cfg, now, now)
-	return nil
+// replacePeers is never reached on Windows: hotSwappable says no, because the
+// tunnel service reads its config once, at start.
+func replacePeers(string) error {
+	return fmt.Errorf("not supported on Windows")
 }
 
 // Down uninstalls the tunnel service.
@@ -101,8 +87,19 @@ func Down() error {
 	if err != nil {
 		return err
 	}
-	_, err = run(exe, "/uninstalltunnelservice", ifname)
-	return err
+	if _, err = run(exe, "/uninstalltunnelservice", ifname); err != nil {
+		return err
+	}
+	// The service goes away a moment after the command returns, and Up()
+	// straight after it would see the old one still there and do nothing.
+	for i := 0; i < 40 && serviceExists(); i++ {
+		time.Sleep(250 * time.Millisecond)
+	}
+	return nil
+}
+
+func serviceExists() bool {
+	return exec.Command("sc.exe", "query", "WireGuardTunnel$"+ifname).Run() == nil
 }
 
 // IsUp checks whether the Windows service WireGuardTunnel$<ifname> exists

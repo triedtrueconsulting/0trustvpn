@@ -113,7 +113,7 @@ if r.status_code == 200:
           base64.b64encode(hashlib.sha256(b"buc-01").digest()).decode(), b)
     check("endpoint is ENTRY public ip",
           b["peers"][0]["endpoint"].startswith("203.0.113.10:"), b)
-    check("multi-hop pair has expiry", isinstance(b["expires_at"], int), b)
+    check("multi-hop pair does not lapse", "expires_at" not in b, b)
 
 pub3 = base64.b64encode(b"\x03" * 32).decode()
 r = c.post("/api/v1/wg/register", headers=H,

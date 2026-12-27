@@ -18,6 +18,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,6 +30,10 @@ import (
 )
 
 const ifname = "0trust0"
+
+// HandshakeTimeout is how long to wait for a node to answer before saying the
+// tunnel does not work.
+const HandshakeTimeout = 30 * time.Second
 
 // GenKeypair generates a Curve25519 keypair using crypto/ecdh from the
 // Go stdlib (no external deps). Returns (privateKey, publicKey), each
@@ -49,6 +54,60 @@ type Option func(*buildOpts)
 type buildOpts struct {
 	killSwitch bool
 	mtu        int
+	noIPv6     bool
+	relayVia   netip.Addr
+}
+
+// RelayMark is the routing mark the obfuscation relay puts on its packets.
+// The config for a relayed tunnel asks wg-quick to use the same one, so the
+// relay's packets are treated exactly like WireGuard's own: they take the
+// ordinary route instead of the tunnel's, and the kill switch lets them out.
+// Linux only.
+const RelayMark = 51880
+
+// WithRelay marks this tunnel as reached through a local relay that talks to
+// the node at addr.
+//
+// The tunnel claims every address, and WireGuard only exempts its own socket.
+// The relay is a separate program, so its packets to the node were sent back
+// into the tunnel they were supposed to carry, and nothing ever connected.
+// On Linux a shared mark exempts them. Elsewhere there are no marks, so the
+// node's own address is left out of what the tunnel claims.
+func WithRelay(addr netip.Addr) Option { return func(o *buildOpts) { o.relayVia = addr } }
+
+// allExcept returns the prefixes that cover all of IPv4 apart from addr.
+func allExcept(addr netip.Addr) []string {
+	var out []string
+	ip := addr.As4()
+	for bits := 1; bits <= 32; bits++ {
+		// The sibling of addr's own prefix at this length: same leading
+		// bits, the last one flipped.
+		sib := ip
+		sib[(bits-1)/8] ^= 1 << (7 - (bits-1)%8)
+		out = append(out, netip.PrefixFrom(netip.AddrFrom4(sib), bits).Masked().String())
+	}
+	return out
+}
+
+// WithoutIPv6 leaves every IPv6 address and prefix out of the config.
+//
+// Only for a machine with no IPv6 at all — see ipv6Unavailable. Everywhere
+// else ::/0 has to be claimed even when the tunnel cannot carry it, because
+// that is what stops IPv6 leaving around the side.
+func WithoutIPv6() Option { return func(o *buildOpts) { o.noIPv6 = true } }
+
+// ipv6Unavailable is a variable so tests can exercise both answers on any
+// machine. See the platform files.
+var ipv6Unavailable = hostHasNoIPv6
+
+func onlyIPv4(cidrs []string) []string {
+	var out []string
+	for _, c := range cidrs {
+		if !strings.Contains(c, ":") {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // WithMTU pins the interface MTU instead of letting wg-quick derive one.
@@ -60,7 +119,6 @@ type buildOpts struct {
 // network drops. The handshake is small enough to fit either way, so the
 // tunnel comes up and looks healthy while full-size packets vanish. The
 // control plane publishes the right number per transport; this writes it.
-
 func WithMTU(mtu int) Option { return func(o *buildOpts) { o.mtu = mtu } }
 
 // WithKillSwitch blocks any traffic that is not going through the tunnel, so
@@ -117,6 +175,9 @@ func OptionsFor(killSwitch bool, mtu ...int) []Option {
 	if len(mtu) > 0 && mtu[0] > 0 {
 		opts = append(opts, WithMTU(mtu[0]))
 	}
+	if ipv6Unavailable() {
+		opts = append(opts, WithoutIPv6())
+	}
 	return opts
 }
 
@@ -145,6 +206,9 @@ func buildConfig(privKey string, addrs []string, dns []string, peers []api.Peer,
 	for _, fn := range opts {
 		fn(&o)
 	}
+	if o.noIPv6 {
+		addrs, dns = onlyIPv4(addrs), onlyIPv4(dns)
+	}
 	var b strings.Builder
 	b.WriteString("[Interface]\n")
 	fmt.Fprintf(&b, "PrivateKey = %s\n", privKey)
@@ -154,6 +218,10 @@ func buildConfig(privKey string, addrs []string, dns []string, peers []api.Peer,
 	}
 	if o.mtu > 0 {
 		fmt.Fprintf(&b, "MTU = %d\n", o.mtu)
+	}
+	relayMark := o.relayVia.IsValid() && runtime.GOOS == "linux"
+	if relayMark {
+		fmt.Fprintf(&b, "FwMark = %d\n", RelayMark)
 	}
 	if o.killSwitch {
 		for _, line := range killSwitchLines() {
@@ -173,7 +241,22 @@ func buildConfig(privKey string, addrs []string, dns []string, peers []api.Peer,
 			fmt.Fprintf(&b, "PresharedKey = %s\n", p.PresharedKey)
 		}
 		fmt.Fprintf(&b, "Endpoint = %s\n", p.Endpoint)
-		fmt.Fprintf(&b, "AllowedIPs = %s\n", strings.Join(p.AllowedIPs, ", "))
+		allowed := p.AllowedIPs
+		if o.noIPv6 {
+			allowed = onlyIPv4(allowed)
+		}
+		if o.relayVia.Is4() && !relayMark {
+			var split []string
+			for _, c := range allowed {
+				if c == "0.0.0.0/0" {
+					split = append(split, allExcept(o.relayVia)...)
+				} else {
+					split = append(split, c)
+				}
+			}
+			allowed = split
+		}
+		fmt.Fprintf(&b, "AllowedIPs = %s\n", strings.Join(allowed, ", "))
 		if p.PersistentKeepalive > 0 {
 			fmt.Fprintf(&b, "PersistentKeepalive = %d\n", p.PersistentKeepalive)
 		}
@@ -227,6 +310,78 @@ func WriteConfig(content string) (string, error) {
 	return path, nil
 }
 
+// Apply makes the running tunnel match content, whatever state it is in.
+//
+// Up() alone does nothing when the interface already exists. So choosing
+// another region while connected rewrote the file, reported success on the
+// old node's handshake, and then lost the connection seconds later when that
+// node was told the device had left.
+func Apply(content string) (string, error) {
+	if !IsUp() {
+		path, err := WriteConfig(content)
+		if err != nil {
+			return path, err
+		}
+		return path, Up()
+	}
+	old, _ := os.ReadFile(configPath())
+	if hotSwappable(runtime.GOOS, string(old), content) {
+		path, err := WriteConfig(content)
+		if err != nil {
+			return path, err
+		}
+		return path, replacePeers(content)
+	}
+	// Down first, while the OLD file is still there: wg-quick runs the
+	// PreDown lines it finds in it. Overwriting it first is how turning the
+	// kill switch off left its block rule behind with nothing to remove it.
+	if err := Down(); err != nil {
+		return configPath(), err
+	}
+	path, err := WriteConfig(content)
+	if err != nil {
+		return path, err
+	}
+	return path, Up()
+}
+
+// hotSwappable reports whether only the peers differ, on a platform where
+// peers can be changed under a running tunnel. macOS needs a route to the new
+// endpoint and Windows reads its config once, so both restart instead.
+func hotSwappable(goos, old, updated string) bool {
+	head := func(s string) string {
+		before, _, _ := strings.Cut(s, "[Peer]")
+		return before
+	}
+	return goos == "linux" && old != "" && head(old) == head(updated)
+}
+
+// syncText reduces a wg-quick config to what wg(8) itself accepts. Address,
+// DNS, MTU and the hooks are wg-quick's own, and `wg syncconf` rejects the
+// whole file over any of them. The mark has to be restated, because leaving it
+// out clears it, and then the tunnel's own packets are routed back into the
+// tunnel. The port is deliberately a new one: an entry node that hands out the
+// same number again would otherwise match the old flow and keep sending to the
+// previous exit.
+func syncText(content, fwmark string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(content, "\n") {
+		key, _, _ := strings.Cut(line, "=")
+		switch strings.TrimSpace(key) {
+		case "Address", "DNS", "MTU", "FwMark", "PostUp", "PreDown":
+			continue
+		}
+		b.WriteString(line + "\n")
+		if strings.TrimSpace(line) == "[Interface]" {
+			b.WriteString("ListenPort = 0\n")
+			if fwmark != "" && fwmark != "off" {
+				b.WriteString("FwMark = " + fwmark + "\n")
+			}
+		}
+	}
+	return b.String()
+}
+
 // parseLatestHandshake reads `wg show <iface> latest-handshakes` output —
 // one "<pubkey>\t<unix seconds>" line per peer — and returns the most recent
 // non-zero timestamp. Peers that have never handshaked report 0.
@@ -256,7 +411,16 @@ func parseLatestHandshake(out string) time.Time {
 	return time.Unix(newest, 0)
 }
 
+// Live reports whether a node has answered recently enough for the tunnel to
+// be carrying traffic. WireGuard renews every two minutes while it is used,
+// and keepalives use it, and it abandons a session after three.
+func Live() bool {
+	hs, err := LatestHandshake()
+	return err == nil && !hs.IsZero() && time.Since(hs) < 3*time.Minute
+}
+
 // WaitForHandshake polls until a peer handshakes or the deadline passes.
+// After Apply changes the peers, only a new handshake can satisfy it.
 // A zero time with a nil error means "no handshake yet", not a failure to
 // look — the caller decides what to tell the user.
 func WaitForHandshake(timeout time.Duration) (time.Time, error) {

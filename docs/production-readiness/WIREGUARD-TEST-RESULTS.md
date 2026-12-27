@@ -9,6 +9,35 @@ has to be run elsewhere. A VPN audit that blurs the two is worthless.
 
 ---
 
+## 0. Update, 2026-12-25: real tunnels
+
+Sections 1 to 5 describe the October audit, which had no WireGuard at all.
+Since then the stack has run as six separate Ubuntu 24.04 machines (control
+plane, three nodes, a customer, and a stand-in for the internet), installed
+with `install.sh`, using the official userspace `wireguard-go`.
+
+Checked by where the traffic came out and by capturing packets:
+
+- single-hop, multi-hop, obfuscated, and obfuscated multi-hop tunnels carry
+  traffic and names resolve, from the command line and from the desktop app
+- full-size packets fit at both published MTUs
+- changing region while connected, rotating, and the kill switch
+- with the kill switch on, nothing but encrypted packets to the nodes left the
+  customer's machine while switching region or after the tunnel was killed
+- a trial, a Bitcoin payment (short, unconfirmed, complete), expiry cutting
+  access, and renewal restoring it, against a stand-in block explorer
+- all nodes rejoining after a restart; tunnels surviving a control-plane outage
+- the control plane rebuilt on an empty machine from an encrypted backup
+- 2,000 devices registering in 14 seconds, with two nodes carrying them
+
+`tests/desktop/connect.py` repeats the connect and region change in CI on
+Windows and Linux.
+
+Not checked: kernel WireGuard, IPv6 (the lab kernel has none), Let's Encrypt,
+the real Quad9, and anything about distance or a hostile network.
+
+---
+
 ## 1. Environmental limitation — read this first
 
 **The WireGuard kernel module is not available in this environment and

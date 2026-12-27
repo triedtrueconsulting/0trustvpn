@@ -63,7 +63,6 @@ USER ──▶│ 0trust.  │ ───────────▶   │  Contr
 │   ├── internal/config/      Local credential storage
 │   ├── internal/wg/          wg(8) / wg-quick(8) wrapper
 │   ├── internal/gui/         Embedded HTTP server + HTML UI for 0trust gui
-│   ├── systemd/              0trust-rotate.{service,timer} for clients
 │   ├── go.mod
 │   └── Makefile              Cross-compile to 5 platforms
 ├── nginx/                    Reverse proxy + TLS + rate limits
@@ -394,19 +393,10 @@ make all       # produces dist/0trust-0.1.0-{linux,darwin,windows}-{amd64,arm64}
 make build     # current platform only
 ```
 
-#### Automatic hop-pair rotation
+#### Hop-pair rotation
 
-Multi-hop pairs expire 24h after creation. To rotate automatically, install
-the client-side systemd timer (Linux):
-
-```bash
-sudo cp client/systemd/0trust-rotate.{service,timer} /etc/systemd/system/
-sudo systemctl enable --now 0trust-rotate.timer
-```
-
-The timer fires every 6h with a 15-minute random jitter, well inside the
-24h pair TTL. On macOS or Windows, schedule `0trust rotate` from `launchd` /
-Task Scheduler.
+A multi-hop pair lasts as long as the device stays registered. Connecting or
+running `0trust rotate` replaces it.
 
 #### GUI architecture notes
 

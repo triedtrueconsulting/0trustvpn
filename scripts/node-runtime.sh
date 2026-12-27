@@ -125,6 +125,11 @@ ztv_egress_ruleset() {
 table inet ztv_egress
 delete table inet ztv_egress
 table inet ztv_egress {
+  # Mesh addresses opening connections right now. Memory only, forgotten a
+  # minute after the last one.
+  set new4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+  set new6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+
   chain forward {
     type filter hook forward priority 0; policy accept;
 
@@ -150,10 +155,66 @@ table inet ztv_egress {
     ip6 daddr { fc00::/7, fe80::/10 } drop
 
     # Throttle connection storms (scan mitigation) without touching browsing.
-    ct state new limit rate over 80/second drop
+    # Counted per customer. One limit for the whole node let a single scanner
+    # stop everybody else opening anything, and with the default burst of five
+    # packets one ordinary page load was enough to hit it.
+    ct state new update @new4 { ip saddr limit rate over 100/second burst 500 packets } drop
+    ct state new update @new6 { ip6 saddr limit rate over 100/second burst 500 packets } drop
   }
 }
 EOF
+}
+
+
+# --- Forwarding through ufw ------------------------------------------------
+# ufw's default for forwarded packets is DROP, and a node's whole job is to
+# forward packets. An accept in our own nftables table does not help: every
+# table on the forward hook gets a vote and one drop wins. So a node installed
+# with the firewall on completed handshakes, answered DNS (that is INPUT, not
+# FORWARD), heartbeated as healthy, and carried no customer traffic at all.
+#
+# Two kinds of packet, and nothing else, so the box does not become a router
+# for whoever shares its network segment:
+#   - customer traffic coming out of the tunnel
+#   - multi-hop packets meshd has already DNATed towards an exit node
+# Replies are covered by ufw's own ESTABLISHED rule. What customers may reach
+# is still decided by ztv_egress above.
+#
+# $1 = 4 or 6
+ztv_ufw_forward_rules() {
+    local chain=ufw-before-forward net="$ZTV_CLIENT_NET"
+    if [[ "$1" == 6 ]]; then chain=ufw6-before-forward net="$ZTV_CLIENT_NET6"; fi
+    cat <<EOF
+# BEGIN 0trust forwarding
+-A $chain -i wg+ -s $net -j ACCEPT
+-A $chain -p udp -m conntrack --ctstate DNAT -j ACCEPT
+# END 0trust forwarding
+EOF
+}
+
+# The one function here that changes something. ufw has no command that can
+# express the DNAT rule, so this edits the rules files it documents for the
+# purpose. Idempotent, and permanent: ufw replays them at boot.
+ztv_ufw_open_forwarding() {
+    local dir="${ZTV_UFW_DIR:-/etc/ufw}" fam file tmp
+    for fam in 4 6; do
+        file="$dir/before.rules"
+        if [[ "$fam" == 6 ]]; then file="$dir/before6.rules"; fi
+        [[ -f "$file" ]] || continue
+        tmp="$(mktemp)"
+        # Drop any earlier copy, then insert before the filter table's COMMIT.
+        ZTV_BLOCK="$(ztv_ufw_forward_rules "$fam")" awk '
+            /^# BEGIN 0trust forwarding/ { skip = 1 }
+            !skip {
+                if ($0 ~ /^\*/) table = $0
+                if ($0 == "COMMIT" && table == "*filter") print ENVIRON["ZTV_BLOCK"]
+                print
+            }
+            /^# END 0trust forwarding/ { skip = 0 }
+        ' "$file" > "$tmp"
+        cat "$tmp" > "$file"      # keeps the owner and mode ufw expects
+        rm -f "$tmp"
+    done
 }
 
 
@@ -216,6 +277,13 @@ EOF
     cat <<'EOF'
 
 cache-size=1000
+
+# The client checks its MTU by sending this resolver a query padded to a full
+# tunnel packet. dnsmasq's default limit is 1232 bytes and it ignores anything
+# longer, so every customer on a perfectly good network was told that their
+# network drops large packets. Replies stay as small as they were: their size
+# follows what the asker can accept.
+edns-packet-max=1472
 
 # Deliberately NOT set: log-queries. Enabling it would write every hostname a
 # customer looks up into the journal — exactly the record the privacy policy
@@ -317,7 +385,7 @@ MESH_GATEWAY=$7
 MESH_NETWORK=$ZTV_CLIENT_NET
 MESH_NETWORK6=$ZTV_CLIENT_NET6
 ZTV_NFT_TABLE=$8
-POLL_INTERVAL=30
+POLL_INTERVAL=5
 ${ZTV_CONTROL_PROXY:+ZTV_CONTROL_PROXY=$ZTV_CONTROL_PROXY}
 EOF
 }

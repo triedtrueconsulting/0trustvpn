@@ -869,7 +869,8 @@ class WatchOnlyProvider:
         and offering it on the checkout would send a customer to an address
         that does not exist. currencies_for() asks this.
         """
-        out = [c for c in ("BTC", "ZEC") if self.wallets.get(c)]
+        out = [c for c in ("BTC", "ZEC")
+               if chainwatch.looks_like_xpub(self.wallets.get(c, ""))]
         if self.monero() is not None:
             out.append("XMR")
         return tuple(out)
@@ -879,24 +880,21 @@ class WatchOnlyProvider:
         """
         The receive address for this invoice.
 
-        A plain address in a wallet slot is accepted and reused, because some
-        operators genuinely want that, but it is worse in every way: payments
-        become impossible to attribute when two customers owe the same amount,
-        and the whole payment history becomes public and linked. The dashboard
-        says so.
+        A plain address in a wallet slot is refused. It used to be accepted
+        and reused, and an invoice is paid when its address has received
+        enough: after the first sale, every later invoice settled on that
+        same money and the subscriptions were free.
         """
         coin = coin.upper()
         wallet = self.wallets.get(coin, "")
         if not wallet:
             raise PaymentError(
                 f"{self.ENV_WALLET.get(coin, coin)} is not set — no wallet to pay into")
-        if chainwatch.looks_like_xpub(wallet):
-            return chainwatch.receive_address(wallet, index, coin=coin)
-        return wallet
-
-    def reuses_one_address(self, coin: str = "BTC") -> bool:
-        w = self.wallets.get(coin.upper(), "")
-        return bool(w) and not chainwatch.looks_like_xpub(w)
+        if not chainwatch.looks_like_xpub(wallet):
+            raise PaymentError(
+                f"{self.ENV_WALLET.get(coin, coin)} is not an extended public "
+                f"key (xpub/ypub/zpub), so {coin} is not offered")
+        return chainwatch.receive_address(wallet, index, coin=coin)
 
     # -- price -------------------------------------------------------------
     def price_usd(self, coin: str = "BTC") -> float:
@@ -1188,7 +1186,9 @@ class WatchOnlyProvider:
         return None, PENDING
 
     def health(self) -> tuple[bool, str]:
-        coins = self.supported()
+        coins = [c for c in self.wallets if self.wallets[c]]
+        if self.monero() is not None:
+            coins.append("XMR")
         if not coins:
             return False, ("no wallet configured — set WALLET_BTC, WALLET_ZEC, "
                            "or MONERO_WALLET_RPC")
@@ -1208,10 +1208,8 @@ class WatchOnlyProvider:
             except PaymentError as e:
                 failed.append(f"{coin}: price feed: {str(e)[:80]}")
                 continue
-            where = "one reused address" if self.reuses_one_address(coin) \
-                else f"first address {addr}"
             notes.append(f"{coin}: ${price:,.2f}, "
-                         f"{self.confirmations.get(coin, 1)} conf, {where}")
+                         f"{self.confirmations.get(coin, 1)} conf, first address {addr}")
         if failed:
             return False, "; ".join(failed + notes)[:400]
         return True, "; ".join(notes)[:400]

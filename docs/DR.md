@@ -18,11 +18,12 @@ because a procedure you've never run is barely better than no procedure.
 # 1. Provision a fresh Ubuntu 24.04 VPS
 # 2. Point DNS for 0trustvpn.com at the new host (TTL <300 helps here)
 # 3. Bootstrap as usual
-git clone https://github.com/0trust/cli /opt/0trust-src
-sudo /opt/0trust-src/scripts/bootstrap.sh
+sudo git clone https://github.com/triedtrueconsulting/0trustvpn /opt/0trust-src
+sudo /opt/0trust-src/scripts/install.sh --mode production \
+     --domain 0trustvpn.com --email you@example.com
 
-# 4. Stop the API service while we restore the DB
-sudo systemctl stop 0trust-api
+# 4. Stop everything that opens the database while we restore it
+sudo systemctl stop 0trust-api 0trust-poll.timer 0trust-sweep.timer
 
 # 5. Decrypt the most recent backup — to a scratch path first.
 #    Never decrypt straight over the live database: if the archive is
@@ -39,7 +40,8 @@ sqlite3 /tmp/0trust-restore.db 'SELECT COUNT(*) FROM accounts;'
 
 sudo install -o 0trust -g 0trust -m 600 \
              /tmp/0trust-restore.db /var/lib/0trust/0trust.db
-shred -u /tmp/0trust-restore.db
+sudo rm -f /var/lib/0trust/0trust.db-wal /var/lib/0trust/0trust.db-shm
+sudo shred -u /tmp/0trust-restore.db
 
 # 6. Restore api.env (BTCPay key, node PSK, trial secret).
 #
@@ -51,15 +53,23 @@ shred -u /tmp/0trust-restore.db
 #    authenticate its nodes and cannot verify a payment webhook: the database
 #    comes back and the service does not.
 sudo age -d -i /root/.age/0trust-backup.key \
-              /var/lib/0trust/backups/daily/0trust-env-<timestamp>.env.age \
-              > /etc/0trust/api.env
-sudo chmod 600 /etc/0trust/api.env
+              -o /etc/0trust/api.env \
+              /path/to/0trust-env-<timestamp>.env.age
+sudo chown root:0trust /etc/0trust/api.env
+sudo chmod 640 /etc/0trust/api.env
 
 # 7. Start
-sudo systemctl start 0trust-api
+sudo systemctl start 0trust-api 0trust-poll.timer 0trust-sweep.timer
 sudo systemctl status 0trust-api
 curl -fsS https://0trustvpn.com/api/v1/health
 ```
+
+**What is lost:** everything since the last backup, at most about an hour if
+backups are pushed off-host. A customer who paid or signed up in that window
+has a token the restored database has never seen; settle those by hand against
+the wallet. New invoices skip any address that already holds a payment, so an
+address handed out in the lost window is not given to somebody else. A customer
+who changed region in that window has to reconnect.
 
 **Verification:** customers can log in (`0trust login <known-token>` against the new host), `/status` page loads, `/api/v1/regions` returns the three regions.
 

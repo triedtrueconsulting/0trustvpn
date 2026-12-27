@@ -86,6 +86,7 @@ fi
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 not found. $2"; }
 need xcodebuild "Install Xcode from the App Store, then: sudo xcode-select -s /Applications/Xcode.app"
 need xcodegen   "brew install xcodegen"
+need go         "brew install go"
 
 [[ -n "$VERSION" ]] || die "--version is required (e.g. --version 0.1.0)"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--version must look like 1.2.3"
@@ -102,6 +103,9 @@ if [[ "$EXPORT" != "none" && -z "$TEAM" ]]; then
 fi
 
 # ------------------------------------------------------------- generate ----
+say "fetching WireGuardKit"
+./fetch-wireguard.sh
+
 say "generating 0trust.xcodeproj from project.yml"
 xcodegen generate
 

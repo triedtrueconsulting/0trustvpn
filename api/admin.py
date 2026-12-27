@@ -567,7 +567,7 @@ def get_account(account_id: int, admin: dict = Depends(current_admin)):
         acct.pop("token_hash", None)   # nothing is served by echoing it
         devices = [dict(r) for r in conn.execute(
             """SELECT d.id, d.pubkey, d.device_name, d.mesh_ip, d.created_at,
-                      d.last_seen, hp.entry_node, hp.exit_node, hp.expires_at AS pair_expires
+                      d.last_seen, hp.entry_node, hp.exit_node
                FROM devices d
                LEFT JOIN hop_pairs hp ON hp.device_id = d.id
                WHERE d.account_id = ? ORDER BY d.created_at""", (account_id,))]
