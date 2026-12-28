@@ -19,7 +19,7 @@ The tunnel lives in its own network namespace, so the server's own traffic
 never goes through it. Everything created here is removed, except the trial
 account, which expires by itself.
 """
-import hashlib, json, os, re, sqlite3, subprocess, sys, time
+import hashlib, json, os, re, sqlite3, subprocess, sys, time, traceback
 import urllib.error, urllib.request
 
 API = os.environ.get("ZTV_CHECK_API", "http://127.0.0.1:8080")
@@ -47,6 +47,9 @@ def call(method, path, body=None, token=None):
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"{method} {path.split('?')[0]}: HTTP {e.code} "
                            f"{e.read().decode(errors='replace')[:200]}") from None
+    except OSError as e:              # refused, timed out, or cut off
+        raise RuntimeError(f"{method} {path.split('?')[0]}: no answer from the service ({e}). "
+                           "See: journalctl -u 0trust-api") from None
 
 
 def run(*cmd, stdin=None, check=True):
@@ -189,10 +192,17 @@ def payment():
 
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "tunnel":
-        sys.exit(not tunnel(sys.argv[2:]))
-    if sys.argv[1:] == ["payment"]:
-        try:
-            sys.exit(not payment())
-        except RuntimeError as e:
-            sys.exit(not say(False, str(e)))
-    sys.exit(__doc__)
+        check = lambda: tunnel(sys.argv[2:])
+    elif sys.argv[1:] == ["payment"]:
+        check = payment
+    else:
+        sys.exit(__doc__)
+    try:
+        sys.exit(not check())
+    except RuntimeError as e:
+        sys.exit(not say(False, str(e)))
+    except Exception as e:
+        # launch.sh shows only the marked lines, so a bare traceback would
+        # leave the operator with a failure and no reason. It goes to the log.
+        traceback.print_exc()
+        sys.exit(not say(False, f"the check itself failed: {type(e).__name__}: {e}"))
