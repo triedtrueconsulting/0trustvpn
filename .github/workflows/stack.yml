@@ -1,0 +1,40 @@
+# The whole product on separate machines, with WireGuard in the kernel and IPv6
+# through the tunnel. The emulation suite in validate.yml can have neither.
+name: stack
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'api/**'
+      - 'client/**'
+      - 'nginx/**'
+      - 'scripts/**'
+      - 'systemd/**'
+      - 'wireguard/**'
+      - 'tests/stack/**'
+      - '.github/workflows/stack.yml'
+
+concurrency:
+  group: stack-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  stack:
+    name: Whole stack (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: client/go.mod, cache: false }
+      - run: sudo modprobe wireguard && ./tests/stack/run.sh
+        env: { PYTHONUNBUFFERED: '1' }
