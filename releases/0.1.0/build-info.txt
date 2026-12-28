@@ -20,3 +20,5 @@ two independent builds produce byte-identical binaries. To verify:
 
 If the diff is empty, the release reproduces. If not, file an issue
 with both your SHA256SUMS and the source tree state.
+
+The Android app was rebuilt later, from b012d54a6b7db3782dc790ec129d044bb986993f.
