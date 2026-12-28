@@ -310,6 +310,12 @@ for h in "${ALL[@]}"; do
                 -o StrictHostKeyChecking=accept-new "$(login "$h")" >/dev/null 2>&1 || true
         fi
         if ! err="$(on "$h" 2>&1 >/dev/null <<<'true')"; then
+            if grep -q 'sudo:' <<<"$err"; then
+                printf '%s[!] %s: the login works, but it may not use sudo without a password%s\n' "$RED" "$(label "$h")" "$NC" >&2
+                note "On that server: echo '${h%%@*} ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/launch"
+                note "Or let root log in with the key below, and drop \"${h%%@*}@\" from $CONF"
+                bad=1; continue
+            fi
             printf '%s[!] cannot log in to %s%s\n' "$RED" "$(label "$h")" "$NC" >&2
             note "$(tail -n 1 <<<"$err")"
             bad=1; continue
