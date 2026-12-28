@@ -158,10 +158,11 @@ done
 # ----------------------------------------------------------- installing ----
 step "installing, $HOW"
 ZPUB="$(python3 - <<'P'
-import sys
+import secrets, sys
 sys.path[:0] = ["tests/emulation", "api"]
 import harness
-print(harness.account_zpub_from_mnemonic("abandon " * 11 + "about"))
+# A new wallet, because the real explorer knows the well-known test ones.
+print(harness.account_zpub_from_mnemonic(secrets.token_hex(16)))
 P
 )" || die "no test wallet"
 by_hand() {

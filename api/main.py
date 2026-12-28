@@ -594,19 +594,26 @@ def _fresh_address_index(coin: str) -> int:
     been paid: the next customer's invoice would settle on somebody else's
     money. If the explorer does not answer, take the index as it is, since an
     explorer outage must not stop sales.
+
+    A wallet with a long history can use up the time a customer will wait. The
+    counter keeps its place, so the next try carries on from there. Never fall
+    back to a used address: its invoice counts as paid at once.
     """
     watch = provider()
-    for _ in range(50):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
         index = _next_address_index(coin.lower())
         try:
             if not any(watch.address_received(
                     watch.address_for(index, coin), coin, min_conf=1)):
-                break
+                return index
         except PaymentError as e:
             log.warning("could not check whether a %s address is unused: %s",
                         coin, e)
-            break
-    return index
+            return index
+    log.error("still looking for an unused %s address, at number %d", coin, index)
+    raise HTTPException(502, "Could not prepare a payment address in time. "
+                             "Please try again.")
 
 
 def create_invoice(account_id: int, months: int, amount_usd: float,

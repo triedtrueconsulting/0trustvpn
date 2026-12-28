@@ -20,7 +20,7 @@ has paid is not a branch worth having.
 PAY writes a balance for an address so a test can say "this invoice was paid"
 without a blockchain.
 """
-import json, os, sys, threading
+import json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # address -> list of {sats, height}. height None means still in the mempool.
@@ -43,6 +43,10 @@ PRICE_DOWN = [False]
 # attacker can bring about for free, since invoice addresses are published to
 # whoever is paying and dust-spamming one inflates its history without limit.
 FLOOD = [0]
+# Accept the request, then answer only after this many seconds.
+SLOW = [0]
+# Answer 200 with a web page, as a bot check or a parked domain does.
+PAGE = [False]
 
 
 class H(BaseHTTPRequestHandler):
@@ -56,6 +60,10 @@ class H(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(b)
 
     def do_GET(self):
+        time.sleep(SLOW[0])
+        if PAGE[0]:
+            self.send_response(200); self.end_headers()
+            return self.wfile.write(b"<html>Checking your browser</html>")
         if DOWN[0]:
             return self._json(503, {"error": "explorer down"})
         path = self.path.split("?")[0].rstrip("/")
