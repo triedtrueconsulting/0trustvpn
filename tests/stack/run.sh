@@ -3,15 +3,16 @@
 # The whole product on separate machines, with real tunnels
 # ============================================================================
 # Six systemd containers on one network: a control plane, three nodes, a
-# customer, and "net", which stands in for the internet. Everything is
-# installed with scripts/install.sh, as an operator would.
+# customer, and "net", which stands in for the internet.
 #
 # Real here: WireGuard in the kernel, nftables, ufw, certbot against Pebble
 # (Let's Encrypt's test CA), Quad9 over TLS, IPv6 through the tunnel, reboots.
 # Pretend: the blockchain (tests/emulation/fake_explorer.py), the IPv6
 # internet, and the three countries.
 #
-#   sudo modprobe wireguard && ./tests/stack/run.sh
+#   sudo modprobe wireguard
+#   ./tests/stack/run.sh             install.sh by hand on each machine
+#   ./tests/stack/run.sh launch      scripts/launch.sh, from a seventh one
 #
 # Needs docker, go, python3 and a kernel with WireGuard and IPv6. It creates
 # and removes containers named ztv-* and a network named ztv-wan.
@@ -23,7 +24,9 @@ DOMAIN=0trustvpn.com
 NODES="zur rey buc"
 SITE4=198.51.100.7
 SITE6=2001:db8:ffff::7
+HOW="${1:-by-hand}"
 declare -A V4=([cp]=10 [zur]=11 [rey]=12 [buc]=13 [net]=50 [cust]=100)
+[[ "$HOW" == launch ]] && V4[pc]=60
 FAILED=0
 
 on()    { local c=$1; shift; docker exec "ztv-$c" bash -c "$*"; }
@@ -144,15 +147,15 @@ routes() {
         ip -6 route replace 2001:db8:77::50 dev eth0
         ip -6 route replace default via 2001:db8:77::50; true"
 }
-for c in cp $NODES cust; do
+for c in cp $NODES cust ${V4[pc]:+pc}; do
     for f in ca le; do docker cp -q "$WORK/$f.crt" "ztv-$c:/usr/local/share/ca-certificates/$f.crt"; done
-    on "$c" "update-ca-certificates >/dev/null 2>&1; cp -r /src /root/r; mkdir -p ~/.config/letsencrypt
+    on "$c" "update-ca-certificates >/dev/null 2>&1; cp -r /src /root/r; chown -R root: /root/r; mkdir -p ~/.config/letsencrypt
         echo 'server = https://acme.test:14000/dir' > ~/.config/letsencrypt/cli.ini"
     routes "$c"
 done
 
-# ----------------------------------------------------------- control plane ----
-step "control plane"
+# ----------------------------------------------------------- installing ----
+step "installing, $HOW"
 ZPUB="$(python3 - <<'P'
 import sys
 sys.path[:0] = ["tests/emulation", "api"]
@@ -160,9 +163,48 @@ import harness
 print(harness.account_zpub_from_mnemonic("abandon " * 11 + "about"))
 P
 )" || die "no test wallet"
-on cp "cd /root/r && ./scripts/check-wallet.sh --pin $ZPUB >/dev/null \
-    && ./scripts/install.sh --mode production --domain $DOMAIN --email ops@example.com \
-       --wallet $ZPUB --non-interactive" > "$WORK/cp.log" 2>&1 || die "install.sh --mode production"
+by_hand() {
+    on cp "cd /root/r && ./scripts/check-wallet.sh --pin $ZPUB >/dev/null \
+        && ./scripts/install.sh --mode production --domain $DOMAIN --email ops@example.com \
+           --wallet $ZPUB --non-interactive" > "$WORK/cp.log" 2>&1 || die "install.sh --mode production"
+    for r in $NODES; do
+        token="$(on cp "sudo -u 0trust python3 /opt/0trust/api/mint-provision-token.py \
+            --region $r --role both --uses 20 --ttl 86400" | awk '/--provision-token/ {print $2}')"
+        arch="$(on "$r" "dpkg --print-architecture; mkdir -p /root/r/client/dist" | head -1)"
+        docker cp -q "$WORK/0trust-obfs" "ztv-$r:/root/r/client/dist/0trust-obfs-linux-$arch"
+        on "$r" "cd /root/r && ./scripts/install.sh --mode node --control-url https://$DOMAIN \
+            --region $r --role both --wg-port 51820 --obfs-port 443 \
+            --provision-token $token --non-interactive" > "$WORK/$r.log" 2>&1 \
+            || die "install.sh --mode node on $r"
+    done
+}
+launch() {
+    on pc "export DEBIAN_FRONTEND=noninteractive; apt-get install -y -qq age gpg >/dev/null 2>&1
+        mkdir -p ~/.0trust-launch; ssh-keygen -q -t ed25519 -N '' -f ~/.0trust-launch/id_ed25519
+        cd /root/r && ./scripts/check-wallet.sh --pin $ZPUB >/dev/null
+        printf '%s\n' DOMAIN=$DOMAIN EMAIL=ops@example.com CONTROL=203.0.113.10 \
+            NODE_ZUR=203.0.113.11 NODE_REY=203.0.113.12 NODE_BUC=203.0.113.13 \
+            WALLET_BTC=$ZPUB > ~/.0trust-launch/launch.conf" || die "the operator's computer"
+    key="$(on pc "cat ~/.0trust-launch/id_ed25519.pub")"
+    for c in cp $NODES; do
+        on "$c" "mkdir -p ~/.ssh; chmod 700 ~/.ssh; echo '$key' >> ~/.ssh/authorized_keys
+            systemctl start ssh"
+    done
+    on pc "cd /root/r && ./scripts/launch.sh --plan" > "$WORK/plan.log" 2>&1 || die "launch.sh --plan"
+    check "a dry run changes nothing" "" "$(on cp "ls /etc/0trust /opt/0trust-src 2>/dev/null")"
+    on pc "cd /root/r && ./scripts/launch.sh" 2>&1 | tee "$WORK/launch.log"
+    [[ "${PIPESTATUS[0]}" == 0 ]] || die "launch.sh"
+    # What an operator does to update: customers must not notice.
+    keys="$(for r in $NODES; do on "$r" "wg show wg0 public-key"; done)"
+    on pc "cd /root/r && ./scripts/launch.sh" > "$WORK/again.log" 2>&1 || die "launch.sh, a second time"
+    check "a second run keeps every node's key" "$keys" \
+        "$(for r in $NODES; do on "$r" "wg show wg0 public-key"; done)"
+}
+"${HOW//-/_}"
+for r in $NODES; do
+    check "$r runs WireGuard in the kernel" wireguard \
+        "$(on "$r" "ip -d link show wg0 | grep -o wireguard | head -1; pgrep -a wireguard-go")"
+done
 on cp "echo NODE_RPC_BTC=http://203.0.113.50:8097 >> /etc/0trust/api.env
     echo ZTV_PRICE_API=http://203.0.113.50:8097/0/public/Ticker >> /etc/0trust/api.env
     systemctl restart 0trust-api"
@@ -172,20 +214,6 @@ on cp "certbot renew --force-renewal" > "$WORK/renew.log" 2>&1; sleep 2
 check "a renewed certificate is the one nginx serves" yes \
     "$([[ -n "$first" && "$(serial)" != "$first" ]] && echo yes || echo no)"
 
-# ------------------------------------------------------------------ nodes ----
-step "nodes"
-for r in $NODES; do
-    token="$(on cp "sudo -u 0trust python3 /opt/0trust/api/mint-provision-token.py \
-        --region $r --role both --uses 20 --ttl 86400" | awk '/--provision-token/ {print $2}')"
-    arch="$(on "$r" "dpkg --print-architecture; mkdir -p /root/r/client/dist" | head -1)"
-    docker cp -q "$WORK/0trust-obfs" "ztv-$r:/root/r/client/dist/0trust-obfs-linux-$arch"
-    on "$r" "cd /root/r && ./scripts/install.sh --mode node --control-url https://$DOMAIN \
-        --region $r --role both --wg-port 51820 --obfs-port 443 \
-        --provision-token $token --non-interactive" > "$WORK/$r.log" 2>&1 \
-        || die "install.sh --mode node on $r"
-    check "$r runs WireGuard in the kernel" wireguard \
-        "$(on "$r" "ip -d link show wg0 | grep -o wireguard | head -1; pgrep -a wireguard-go")"
-done
 sleep 35     # one heartbeat, which is how the control plane learns about IPv6
 
 # --------------------------------------------------------------- customer ----
@@ -214,6 +242,30 @@ c["solution"] = str(i)
 print(call("/trial", {k: c[k] for k in ("nonce", "expires_at", "signature", "solution")})["token"])
 P
 docker cp -q "$WORK/trial.py" ztv-cust:/root/
+cat > "$WORK/dns.py" <<'P'
+"""Ask the node's resolver for fresh names and count packets leaving on UDP 53."""
+import socket, subprocess, threading, uuid
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+s.bind(("eth0", 0))
+s.settimeout(4)
+answers = []
+def ask():
+    for _ in range(3):
+        answers.append(subprocess.run(
+            ["dig", "+time=3", "+tries=1", "@10.64.0.1", f"{uuid.uuid4().hex}.example.com"],
+            capture_output=True, text=True).stdout)
+threading.Thread(target=ask).start()
+clear = 0
+try:
+    while True:
+        p = s.recv(2048)
+        # IPv4, UDP, to port 53
+        clear += p[12:14] == b"\x08\x00" and p[23] == 17 and p[36:38] == b"\x00\x35"
+except TimeoutError:
+    pass
+print("answered" if all("NXDOMAIN" in a or "NOERROR" in a for a in answers) and answers
+      else "no answer", clear)
+P
 on cust "python3 /root/trial.py | 0trust login" || die "the free trial did not log in"
 
 seen4() { on cust "curl -s -m8 http://$SITE4/ || echo dead"; }
@@ -240,21 +292,8 @@ connect "--obfuscate=false zur"; through "back to plain" zur
 
 step "nothing leaks"
 connect zur
-check "upstream lookups from the node are encrypted" 0 \
-    "$(on zur "timeout 8 python3 - <<'P'
-import socket
-s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0800))
-s.bind(('eth0', 0)); s.settimeout(6); n = 0
-import subprocess
-subprocess.Popen('for i in 1 2 3; do dig +time=2 +tries=1 @10.64.0.1 n\$RANDOM.quad9.net; done', shell=True, executable='/bin/bash', stdout=subprocess.DEVNULL)
-try:
-    while True:
-        p = s.recv(2048)
-        if p[23] == 17 and int.from_bytes(p[36:38], 'big') == 53: n += 1
-except TimeoutError: pass
-print(n)
-P
-")"
+docker cp -q "$WORK/dns.py" ztv-zur:/root/
+check "the node looks names up, and never in the clear" "answered 0" "$(on zur "python3 /root/dns.py")"
 
 # --------------------------------------------------------------- payments ----
 step "payments"
@@ -292,7 +331,10 @@ check "after disconnecting, a website sees the customer" 203.0.113.100 "$(seen4)
 step "privacy checks"
 for c in cp $NODES; do
     on "$c" "cd /root/r && ./scripts/audit-verify.sh" > "$WORK/audit-$c.log" 2>&1
-    check "audit-verify.sh passes on $c" 0 $?
+    # These addresses belong to no country, so that one check cannot pass here.
+    check "audit-verify.sh passes on $c" "" \
+        "$(grep 'FAIL' "$WORK/audit-$c.log" | grep -vE 'juris-public-ip-geolocate|PASS:|Any FAIL' | awk '{print $1}' | tr '\n' ' ')"
+    check "audit-verify.sh ran on $c" yes "$(grep -q 'PASS:' "$WORK/audit-$c.log" && echo yes || echo no)"
 done
 
 echo; echo "  $FAILED failed"

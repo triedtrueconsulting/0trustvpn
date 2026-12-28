@@ -24,11 +24,12 @@ permissions:
 
 jobs:
   stack:
-    name: Whole stack (${{ matrix.runner }})
+    name: Whole stack (${{ matrix.how }}, ${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        how: [by-hand, launch]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -36,5 +37,6 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-go@v5
         with: { go-version-file: client/go.mod, cache: false }
-      - run: sudo modprobe wireguard && ./tests/stack/run.sh
+      # The nodes promise no swap, and containers see the host's.
+      - run: sudo modprobe wireguard && sudo swapoff -a && ./tests/stack/run.sh ${{ matrix.how }}
         env: { PYTHONUNBUFFERED: '1' }
