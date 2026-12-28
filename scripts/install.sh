@@ -117,6 +117,19 @@ INSTALL_DEGRADED=0
 # Set when the mesh step could not bring the WireGuard interfaces up, so the
 # closing summary describes the box that exists rather than the one intended.
 VPN_BROKEN=0
+# apt_install <package...> — quiet when it works. When it does not, dpkg's own
+# explanation is the only useful line, and it used to go to /dev/null.
+apt_install() {
+    local out
+    out="$(mktemp)"
+    if ! apt-get install -y -qq "$@" >"$out" 2>&1; then
+        tail -n 20 "$out" >&2
+        rm -f "$out"
+        die "apt could not install the packages, for the reason above"
+    fi
+    rm -f "$out"
+}
+
 # install_fail2ban_jail — our sshd jail, on the control plane and every node.
 #
 # The package alone was doing less than it looked like: install.sh added
@@ -1231,7 +1244,7 @@ if [[ "$MODE" == "node" ]]; then
     if [[ $DRY_RUN -eq 0 ]]; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
-        apt-get install -y -qq "${NODE_PACKAGES[@]}" >/dev/null
+        apt_install "${NODE_PACKAGES[@]}"
     fi
     ok "packages: ${NODE_PACKAGES[*]}"
 
@@ -1489,7 +1502,7 @@ PACKAGES=(nginx python3 python3-venv python3-pip sqlite3 curl jq openssl
 if [[ $DRY_RUN -eq 0 ]]; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq "${PACKAGES[@]}" >/dev/null
+    apt_install "${PACKAGES[@]}"
 fi
 ok "packages: ${PACKAGES[*]}"
 
