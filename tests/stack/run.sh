@@ -36,7 +36,8 @@ die()   { echo "  FAIL  $*"; exit 1; }
 logs()  {
     for f in "$WORK"/*.log; do echo "--- $f"; tail -40 "$f"; done
     for c in "${!V4[@]}"; do
-        echo "--- $c"; on "$c" 'systemctl --failed --no-legend; journalctl -p warning -n 25 --no-pager -o cat' || true
+        echo "--- $c"; on "$c" 'systemctl --failed --no-legend; journalctl _TRANSPORT=stdout -p info -n 40 --no-pager -o cat
+            grep -B12 -iE "error" /var/log/apt/term.log | tail -40' || true
     done
 }
 cleanup() {
@@ -54,6 +55,7 @@ FROM ubuntu:24.04
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     systemd systemd-sysv systemd-resolved dbus openssh-server ca-certificates \
     curl iproute2 iputils-ping dnsutils sudo git python3 >/dev/null
+RUN rm -f /usr/sbin/policy-rc.d
 CMD ["/sbin/init"]
 D
 docker network create --ipv6 --subnet 203.0.113.0/24 --subnet 2001:db8:77::/64 \
@@ -144,8 +146,8 @@ routes() {
 }
 for c in cp $NODES cust; do
     for f in ca le; do docker cp -q "$WORK/$f.crt" "ztv-$c:/usr/local/share/ca-certificates/$f.crt"; done
-    on "$c" "update-ca-certificates >/dev/null 2>&1; cp -r /src /root/r; mkdir -p /etc/letsencrypt
-        echo 'server = https://acme.test:14000/dir' > /etc/letsencrypt/cli.ini"
+    on "$c" "update-ca-certificates >/dev/null 2>&1; cp -r /src /root/r; mkdir -p ~/.config/letsencrypt
+        echo 'server = https://acme.test:14000/dir' > ~/.config/letsencrypt/cli.ini"
     routes "$c"
 done
 
