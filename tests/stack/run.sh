@@ -129,6 +129,7 @@ for f in pebble pebble.json s.crt s.key site.py chain.py; do
     docker cp -q "$WORK/$f" ztv-net:/root/ || die "copy $f"
 done
 on net "ip addr add $SITE4/32 dev eth0; ip -6 addr add $SITE6/128 dev eth0
+    ip -6 route replace unreachable default metric 1   # the real one is not reachable from here
     sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 \
         net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.eth0.send_redirects=0
     systemd-run -q --unit site python3 /root/site.py
@@ -193,7 +194,10 @@ launch() {
     on pc "cd /root/r && ./scripts/launch.sh --plan" > "$WORK/plan.log" 2>&1 || die "launch.sh --plan"
     check "a dry run changes nothing" "" "$(on cp "ls /etc/0trust /opt/0trust-src 2>/dev/null")"
     on pc "cd /root/r && ./scripts/launch.sh" 2>&1 | tee "$WORK/launch.log"
-    [[ "${PIPESTATUS[0]}" == 0 ]] || die "launch.sh"
+    if [[ "${PIPESTATUS[0]}" != 0 ]]; then
+        on pc "tail -n 60 ~/.0trust-launch/logs/control.log"
+        die "launch.sh"
+    fi
     # What an operator does to update: customers must not notice.
     keys="$(for r in $NODES; do on "$r" "wg show wg0 public-key"; done)"
     on pc "cd /root/r && ./scripts/launch.sh" > "$WORK/again.log" 2>&1 || die "launch.sh, a second time"
