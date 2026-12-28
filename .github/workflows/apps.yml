@@ -423,3 +423,51 @@ jobs:
           S
           docker run --rm -e IMAGE='${{ matrix.image }}' -v "$PWD/t.sh:/t.sh" -v "$(ls -d "$PWD"/*/):/r" \
               '${{ matrix.image }}' sh /t.sh
+
+  # ------------------------------------------------------------- publish ----
+  # Approved by the owner for this one file: the Android app of 0.1.0, rebuilt
+  # because it said "Connected" before the server had answered. The other 19
+  # files stay as they are. Runs only for a commit with the line below, and is
+  # removed again once the file has landed. Still unsigned.
+  publish:
+    name: Replace the 0.1.0 Android app on claude/app-builds
+    needs: [android, release]
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.REV }}', path: source, persist-credentials: false }
+      - id: asked
+        run: |
+          if git -C source log -1 --format=%B | grep -qx 'Publish-Android: 0.1.0'; then
+              echo "yes=1" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.asked.outputs.yes
+        uses: actions/download-artifact@v4
+        with: { name: release, path: new }
+      - if: steps.asked.outputs.yes
+        uses: actions/checkout@v4
+        with: { ref: claude/app-builds, path: builds }
+      - name: Replace the file
+        if: steps.asked.outputs.yes
+        run: |
+          apk=0trust-0.1.0-unsigned.apk
+          (cd new/0.1.0 && grep " $apk\$" SHA256SUMS | sha256sum --strict -c)
+          cd builds/releases/0.1.0
+          if [ -e SHA256SUMS.asc ]; then
+              echo "::error::0.1.0 is already signed; not replacing it"; exit 1
+          fi
+          cp ../../../new/0.1.0/$apk .
+          sum=$(sha256sum "$apk")
+          sed -i "s|^.* $apk\$|$sum|" SHA256SUMS
+          printf '\nThe Android app was rebuilt later, from %s.\n' "$REV" >> build-info.txt
+          sha256sum --strict -c SHA256SUMS
+          git add -A .
+          [ "$(git diff --cached --name-only | wc -l)" = 3 ]
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Rebuild the 0.1.0 Android app, unsigned, from ${REV::7}"
+          git push origin HEAD:refs/heads/claude/app-builds
