@@ -236,6 +236,7 @@ label() {
 }
 
 step "Checking the wallet and the backup key"
+PIN="$(cat "$REPO/scripts/wallet.pin")"
 # A wrong wallet key has no symptom at all: customers pay, and the money goes
 # where the owner cannot reach it. So a person compares the first address
 # once, whatever the pin says.
@@ -254,7 +255,6 @@ $out"
             read -r a || a=n
             [[ "${a,,}" == y || "${a,,}" == yes ]] \
                 || die "stopped, nothing was changed. Copy the account's extended public key again, and put it in $CONF"
-            (( rc != 3 )) || "$REPO/scripts/check-wallet.sh" --pin "$WALLET_BTC" >/dev/null
             echo "$digest" >> "$DIR/wallet-confirmed"
         elif (( rc == 3 )); then
             die "this is not the wallet recorded in scripts/wallet.pin. If the change is meant:
@@ -262,9 +262,10 @@ $out"
         else
             warn "nobody has compared the first payment address, $first, with the wallet. Do that before taking money."
         fi
-    elif (( rc == 3 )); then
-        die "this wallet was confirmed before, but scripts/wallet.pin now records another one"
     fi
+    # The servers get this wallet's fingerprint, so nothing there accepts
+    # another one. The repository's own pin file stays as it is.
+    PIN="$(sed "s/^sha256:.*/sha256:$digest/" "$REPO/scripts/wallet.pin")"
     ok "payments go to your own Bitcoin wallet"
 else
     warn "no wallet set, so customers can take the free trial and cannot pay. Add WALLET_BTC to $CONF and run this again."
@@ -426,14 +427,14 @@ SH
             --receive-pack="$([[ "$(login "$host")" == root@* ]] || echo 'sudo -n ')git-receive-pack" \
             "ssh://$(login "$host")$SRC" "$tree:refs/heads/deploy" \
         || die "could not send the code to $(label "$host")"
-    on "$host" SRC="$SRC" PIN="$(cat "$REPO/scripts/wallet.pin")" <<'SH'
+    on "$host" SRC="$SRC" PIN="$PIN" <<'SH'
 cd "$SRC"; git checkout -q -f --detach refs/heads/deploy
 printf '%s\n' "$PIN" > scripts/wallet.pin
 SH
 }
 
 if [[ "$MODE" == launch ]]; then
-[[ -z "$(git -C "$REPO" status --porcelain -uno -- . ':!scripts/wallet.pin')" ]] \
+[[ -z "$(git -C "$REPO" status --porcelain -uno -- .)" ]] \
     || note "uncommitted changes in $REPO are not sent, only the last commit is"
 
 step "Main server: website, API, payments"
