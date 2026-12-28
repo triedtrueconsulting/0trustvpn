@@ -8,7 +8,7 @@ It taps what a customer taps, and lets a website say which address the phone
 came from. The emulator needs an Android 13 image without Google Play, because
 the test has to make it trust the pretend certificate authority.
 """
-import re, subprocess, sys, time
+import os, re, subprocess, sys, tempfile, time
 import xml.etree.ElementTree as ET
 
 APK, ROOT_CERT, TOKEN = sys.argv[1:4]
@@ -16,6 +16,22 @@ APP = "vpn.zerotrust.app"
 SITE = "http://198.51.100.7/"
 SITE6 = "http://[2001:db8:ffff::7]/"
 failed = 0
+
+# The Android image has no curl, so the phone gets a small one: it prints the
+# page, or its size when the page is long.
+FETCH = """package main
+import ("fmt"; "io"; "net/http"; "os"; "time")
+func main() {
+	c := http.Client{Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse }}
+	if len(os.Args) > 2 { c.Timeout = 10 * time.Second }
+	r, err := c.Get(os.Args[1])
+	if err != nil { fmt.Println("dead"); return }
+	b, err := io.ReadAll(r.Body)
+	if err != nil { fmt.Println("cut off after", len(b)); return }
+	if len(b) > 1000 { fmt.Println(len(b)) } else { fmt.Print(string(b)) }
+}
+"""
 
 
 def adb(*args, check=True, timeout=120):
@@ -80,7 +96,7 @@ def tap(*texts, **kw):
 
 
 def visits(url):
-    return shell(f"curl -s -m 10 '{url}' || echo dead", check=False)
+    return shell(f"/data/local/tmp/fetch '{url}' quick", check=False)
 
 
 def connected(name, exit_v4, exit_v6):
@@ -89,7 +105,7 @@ def connected(name, exit_v4, exit_v6):
     check(f"{name}: a website sees the exit", exit_v4, visits(SITE))
     check(f"{name}: over IPv6 too", exit_v6, visits(SITE6))
     check(f"{name}: a 5 MB page loads", "5000000",
-          shell(f"curl -s -m 60 -o /dev/null -w '%{{size_download}}' {SITE}big", check=False))
+          shell(f"/data/local/tmp/fetch '{SITE}big'", check=False))
     check(f"{name}: names resolve through the node", True,
           "bytes from" in shell("ping -c1 -W5 dns.quad9.net", check=False)
           or "PING dns.quad9.net (" in shell("ping -c1 -W5 dns.quad9.net", check=False))
@@ -122,12 +138,21 @@ def main():
     for s in ("window_animation", "transition_animation", "animator_duration"):
         shell(f"settings put global {s}_scale 0")
 
+    with tempfile.TemporaryDirectory() as d:
+        open(f"{d}/fetch.go", "w").write(FETCH)
+        subprocess.run(["go", "build", "-o", f"{d}/fetch", f"{d}/fetch.go"], check=True,
+                       env={**os.environ, "CGO_ENABLED": "0"})
+        adb("push", f"{d}/fetch", "/data/local/tmp/fetch")
+    shell("chmod 755 /data/local/tmp/fetch")
+
     adb("install", APK, timeout=300)
     shell(f"pm grant {APP} android.permission.POST_NOTIFICATIONS")
     adb("logcat", "-c")
     shell(f"am start -W -n {APP}/.MainActivity")
 
     print("\n== the Android app", flush=True)
+    check("the phone reaches the control plane on its own", True,
+          visits("http://203.0.113.10/") not in ("", "dead"))
     check("before connecting, the website is out of reach", "dead", visits(SITE))
     tap("Account token", "XXXX-XXXX-XXXX-XXXX")
     shell(f"input text {TOKEN}")
@@ -158,6 +183,16 @@ def main():
     check("DPI protection is really on", True, item[0].startswith("On"))
     disconnect()
 
+    # The entry node stops answering. The app must not call that connected.
+    subprocess.run(["docker", "pause", "ztv-rey"], check=True, stdout=subprocess.DEVNULL)
+    tap("Connect", scroll=True)
+    check("a server that does not answer is not called connected", "Not connected",
+          wait("Connected", "Not connected", seconds=90, scroll=True)[0])
+    subprocess.run(["docker", "unpause", "ztv-rey"], check=True, stdout=subprocess.DEVNULL)
+    tap("Try again", scroll=True)
+    connected("the server is back", "203.0.113.13", "2001:db8:77::13")
+    disconnect()
+
 
 try:
     main()
@@ -169,6 +204,7 @@ finally:
         print(crash.group(0))
     if failed or sys.exc_info()[0]:
         print("\n".join(l for l in log.splitlines()
-                        if re.search(r"WireGuard|zerotrust|0trust|okhttp", l, re.I))[-6000:])
+                        if re.search(r"WireGuard|zerotrust|0trust|okhttp", l, re.I)
+                        and "UAPI" not in l)[-6000:])
 print(f"\n  {failed} failed")
 sys.exit(failed > 0)

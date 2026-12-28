@@ -8,6 +8,7 @@ on:
     paths:
       - 'api/**'
       - 'client/**'
+      - 'mobile/android/**'
       - 'nginx/**'
       - 'scripts/**'
       - 'systemd/**'
@@ -41,8 +42,8 @@ jobs:
       - run: sudo modprobe wireguard && sudo swapoff -a && ./tests/stack/run.sh ${{ matrix.how }}
         env: { PYTHONUNBUFFERED: '1' }
 
-  # The app as published, signed with a throwaway key because Android installs
-  # nothing unsigned.
+  # On a pull request: the app built from it. Started by hand: the published
+  # file. Signed with a throwaway key, because Android installs nothing unsigned.
   android:
     name: Android app through the whole stack
     runs-on: ubuntu-24.04
@@ -52,12 +53,28 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-go@v5
         with: { go-version-file: client/go.mod, cache: false }
-      - name: Sign the published app
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Build the app
+        if: github.event_name == 'pull_request'
+        working-directory: mobile/android
+        # Maven Central turns GitHub's shared addresses away for a while.
+        run: |
+          for wait in 60 120 240 0; do
+              ./gradlew --no-daemon assembleRelease && break
+              [ "$wait" != 0 ] || exit 1
+              sleep "$wait"
+          done
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/raw.apk"
+      - name: Get the published app
+        if: github.event_name != 'pull_request'
         run: |
           git fetch -q --depth 1 origin claude/app-builds
           f=$(git ls-tree -r --name-only FETCH_HEAD releases | grep -E 'unsigned\.apk$' | sort -V | tail -n1)
           echo "testing $f"
           git show "FETCH_HEAD:$f" > "$RUNNER_TEMP/raw.apk"
+      - name: Sign it
+        run: |
           bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
           keytool -genkeypair -alias t -keyalg RSA -keysize 2048 -validity 2 -dname CN=test \
               -keystore "$RUNNER_TEMP/t.jks" -storepass throwaway -keypass throwaway
