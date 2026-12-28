@@ -13,6 +13,9 @@
 #   sudo modprobe wireguard
 #   ./tests/stack/run.sh             install.sh by hand on each machine
 #   ./tests/stack/run.sh launch      scripts/launch.sh, from a seventh one
+#   APK=x.apk ./tests/stack/run.sh android
+#                                    by hand, and the customer is the Android
+#                                    app on the emulator adb is connected to
 #
 # Needs docker, go, python3 and a kernel with WireGuard and IPv6. It creates
 # and removes containers named ztv-* and a network named ztv-wan.
@@ -205,6 +208,7 @@ launch() {
     check "a second run keeps every node's key" "$keys" \
         "$(for r in $NODES; do on "$r" "wg show wg0 public-key"; done)"
 }
+android() { by_hand; }
 "${HOW//-/_}"
 for r in $NODES; do
     check "$r runs WireGuard in the kernel" wireguard \
@@ -222,14 +226,6 @@ check "a renewed certificate is the one nginx serves" yes \
 sleep 35     # one heartbeat, which is how the control plane learns about IPv6
 
 # --------------------------------------------------------------- customer ----
-step "customer"
-docker cp -q "$WORK/0trust" ztv-cust:/usr/local/bin/0trust
-on cust "export DEBIAN_FRONTEND=noninteractive
-    apt-get install -y -qq wireguard-tools iptables nftables >/dev/null 2>&1
-    umount /etc/resolv.conf; mkdir -p /etc/systemd/resolved.conf.d
-    printf '[Resolve]\nDNS=9.9.9.9\n' > /etc/systemd/resolved.conf.d/x.conf
-    systemctl enable --now systemd-resolved; systemctl restart systemd-resolved
-    ln -sf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf" >/dev/null 2>&1
 cat > "$WORK/trial.py" <<'P'
 """Sign up for the free trial the way the web page does."""
 import hashlib, itertools, json, urllib.request
@@ -247,6 +243,21 @@ c["solution"] = str(i)
 print(call("/trial", {k: c[k] for k in ("nonce", "expires_at", "signature", "solution")})["token"])
 P
 docker cp -q "$WORK/trial.py" ztv-cust:/root/
+if [[ "$HOW" == android ]]; then
+    token="$(on cust "python3 /root/trial.py")" || die "no free trial"
+    # "net" answers for the pretend internet; the phone gets there through a
+    # node or not at all.
+    python3 tests/stack/android.py "$APK" "$WORK/le.crt" "$token" || die "the Android app"
+    exit "$(( FAILED > 0 ))"
+fi
+step "customer"
+docker cp -q "$WORK/0trust" ztv-cust:/usr/local/bin/0trust
+on cust "export DEBIAN_FRONTEND=noninteractive
+    apt-get install -y -qq wireguard-tools iptables nftables >/dev/null 2>&1
+    umount /etc/resolv.conf; mkdir -p /etc/systemd/resolved.conf.d
+    printf '[Resolve]\nDNS=9.9.9.9\n' > /etc/systemd/resolved.conf.d/x.conf
+    systemctl enable --now systemd-resolved; systemctl restart systemd-resolved
+    ln -sf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf" >/dev/null 2>&1
 cat > "$WORK/dns.py" <<'P'
 """Ask the node's resolver for fresh names and count packets leaving on UDP 53."""
 import socket, subprocess, threading, uuid

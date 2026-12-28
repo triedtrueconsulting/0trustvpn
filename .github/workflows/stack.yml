@@ -40,3 +40,42 @@ jobs:
       # The nodes promise no swap, and containers see the host's.
       - run: sudo modprobe wireguard && sudo swapoff -a && ./tests/stack/run.sh ${{ matrix.how }}
         env: { PYTHONUNBUFFERED: '1' }
+
+  # The app as published, signed with a throwaway key because Android installs
+  # nothing unsigned.
+  android:
+    name: Android app through the whole stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: client/go.mod, cache: false }
+      - name: Sign the published app
+        run: |
+          git fetch -q --depth 1 origin claude/app-builds
+          f=$(git ls-tree -r --name-only FETCH_HEAD releases | grep -E 'unsigned\.apk$' | sort -V | tail -n1)
+          echo "testing $f"
+          git show "FETCH_HEAD:$f" > "$RUNNER_TEMP/raw.apk"
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          keytool -genkeypair -alias t -keyalg RSA -keysize 2048 -validity 2 -dname CN=test \
+              -keystore "$RUNNER_TEMP/t.jks" -storepass throwaway -keypass throwaway
+          "$bt/zipalign" -f -p 4 "$RUNNER_TEMP/raw.apk" "$RUNNER_TEMP/aligned.apk"
+          "$bt/apksigner" sign --ks "$RUNNER_TEMP/t.jks" --ks-pass pass:throwaway \
+              --out "$RUNNER_TEMP/app.apk" "$RUNNER_TEMP/aligned.apk"
+      - name: Start an emulator and run
+        env: { PYTHONUNBUFFERED: '1' }
+        run: |
+          sudo chmod 666 /dev/kvm
+          sudo modprobe wireguard; sudo swapoff -a
+          PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          img='system-images;android-33;default;x86_64'
+          (yes || true) | sdkmanager "emulator" "platform-tools" "$img" >/dev/null
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"; mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n t -k "$img" --device pixel_6
+          emulator -avd t -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect >/tmp/emu.log 2>&1 &
+          timeout 300 adb wait-for-device
+          timeout 300 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+          APK="$RUNNER_TEMP/app.apk" ./tests/stack/run.sh android || {
+              adb exec-out screencap -p > "$RUNNER_TEMP/screen.png"; exit 1; }
