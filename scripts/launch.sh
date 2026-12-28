@@ -215,11 +215,11 @@ on_logged() {
     local name="$1" log="$DIR/logs/$1.log" rc=0; shift
     printf '\n===== %s =====\n' "$(date -u +%FT%TZ)" >> "$log"
     on "$@" 2>&1 | tee -a "$log" | { grep --line-buffered -E '\[(✓|!)\]' || true; } || rc=$?
-    (( rc == 0 )) || {
+    [[ "$rc" == 0 || -n "${NO_TAIL:-}" ]] || {
         printf '%s\n' "--- the last lines from $name:" >&2
         tail -n 25 "$log" >&2
-        return "$rc"
     }
+    return "$rc"
 }
 
 if [[ "$MODE" == dashboard ]]; then
@@ -555,7 +555,8 @@ SH
     esac
     if (( ! done_ )); then
         [[ "$state" == new ]] || on "$h" <<<'journalctl -u 0trust-node-enroll -n 20 --no-pager | grep -qE "Invalid provisioning token|Token expired"' \
-            || die "node $r did not come up. The full log is $DIR/logs/$r.log"
+            || die "node $r did not come up: $(on "$h" <<<'journalctl -u 0trust-node-enroll -n 20 -o cat --no-pager | grep "^\[enroll\]" | tail -n 1' || true)
+    The full log is $DIR/logs/$r.log"
         token="$(new_token)"
         [[ -n "$token" ]] || die "the main server would not issue a token for $r"
         install_node "$token" || die "node $r did not install. The full log is $DIR/logs/$r.log
@@ -590,14 +591,14 @@ if [[ "$WALLET_BTC" != later ]]; then
     # Once per wallet: each invoice uses up one of its addresses, and wallets
     # stop looking after about twenty unused ones.
     if grep -qxF "$digest" "$DIR/payment-proved" 2>/dev/null; then ok "already proved for this wallet"
-    elif on_logged control "$CONTROL" SRC="$SRC" WALLET_BTC="$WALLET_BTC" <<<'python3 "$SRC/scripts/live-check.py" payment'; then
+    elif NO_TAIL=1 on_logged control "$CONTROL" SRC="$SRC" WALLET_BTC="$WALLET_BTC" <<<'python3 "$SRC/scripts/live-check.py" payment'; then
         echo "$digest" >> "$DIR/payment-proved"
     else fail "a test invoice did not work"; fi
 fi
 
 if [[ -n "$BACKUP_KEY" ]]; then
     step "Proof: backups"
-    if on "$CONTROL" <<<'systemctl start 0trust-backup.service; systemctl is-enabled -q 0trust-backup.timer; find /var/lib/0trust/backups/daily -name "*.age" -mmin -10 | grep -q .'; then
+    if on "$CONTROL" <<<'systemctl start 0trust-backup.service; systemctl is-enabled -q 0trust-backup.timer; find /var/lib/0trust/backups -name "*.db.age" -mmin -5 | grep -q .'; then
         ok "a backup was made just now, and one follows every hour"
         warn "backups stay on the main server until you set ZTV_OFFSITE in /etc/0trust/backup.env there (docs/DR.md)"
     else fail "the backup did not run: journalctl -u 0trust-backup on the main server"; fi
@@ -606,7 +607,7 @@ fi
 if (( ${#REGIONS[@]} )); then
     step "Proof: real traffic through every node (a few minutes)"
     rc=0
-    on_logged control "$CONTROL" SRC="$SRC" R="${REGIONS[*]}" IP_URLS="${ZTV_IP_URLS:-}" <<'SH' || rc=$?
+    NO_TAIL=1 on_logged control "$CONTROL" SRC="$SRC" R="${REGIONS[*]}" IP_URLS="${ZTV_IP_URLS:-}" <<'SH' || rc=$?
 [ -z "$IP_URLS" ] && unset IP_URLS || export ZTV_IP_URLS="$IP_URLS"
 python3 "$SRC/scripts/live-check.py" tunnel $R
 SH

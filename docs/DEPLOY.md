@@ -1,4 +1,63 @@
-# Deploying on a fresh Ubuntu 24.04 VPS
+# Deploying 0trust
+
+## Everything at once
+
+One command on your own computer sets up all four servers and proves they
+work. It takes about five minutes once the servers and the domain exist.
+
+**What you need first**
+
+1. **Four servers** with a fresh Ubuntu 24.04, each with its own IPv4 address.
+   One main server (2 GB of memory) anywhere, and one node (1 GB) each in
+   Zurich, Reykjavik and Bucharest. The nodes must be **KVM**: LXC and OpenVZ
+   servers cannot run WireGuard. If the provider has its own firewall, open
+   TCP 22, 80 and 443 on the main server, and TCP 22, UDP 443, UDP 8443 and
+   UDP 52000-59999 on the nodes.
+2. **The domain**, with two DNS records of type A, `@` and `www`, holding the
+   main server's address.
+3. **Your Bitcoin wallet's extended public key** (`zpub...` or `xpub...`). It
+   can receive and not spend. Leave it for later if you like: free trials work
+   without it.
+
+**Then**, on Linux, a Mac, or Ubuntu under Windows (WSL):
+
+```bash
+sudo apt install -y openssh-client git python3 curl openssl gpg age
+git clone https://github.com/triedtrueconsulting/0trustvpn && cd 0trustvpn
+./scripts/launch.sh --plan      # checks everything, changes no server
+./scripts/launch.sh             # does it
+```
+
+It asks seven questions the first time, and each server's password once. You
+compare one Bitcoin address with your wallet, because a wrong key has no other
+symptom: customers pay, and nobody can reach the money.
+
+It then installs the website, API, certificate, payments, app downloads and
+encrypted backups on the main server, enrols the three nodes, and creates the
+dashboard login. At the end it tests the result as a customer would: it takes
+a free trial, opens a real tunnel through every node and between countries,
+checks which address websites see, and opens a real invoice and checks that
+its address belongs to your wallet. A server that is up and does not work is
+reported as not working.
+
+| later | |
+| --- | --- |
+| open the dashboard | `./scripts/launch.sh dashboard` |
+| ship new code, or publish signed apps | `git pull && ./scripts/launch.sh` |
+| test everything again | `./scripts/launch.sh --verify` |
+| add a node or a wallet | edit `~/.0trust-launch/launch.conf`, run it again |
+
+Running it again is always safe. It keeps the secrets, the database and the
+nodes' keys, so connected customers stay connected. `~/.0trust-launch` holds
+the ssh key to all four servers and the dashboard password, and
+`~/.0trust-keys` the key that opens the backups. Copy both somewhere safe and
+never onto a server.
+
+It takes Bitcoin. Zcash and Monero are added afterwards on the main server;
+see [Mode 2](#mode-2--production). The rest of this page is what the command
+does underneath, for doing it by hand.
+
+## By hand: one server at a time
 
 One script, three modes. All idempotent — re-run to pick up new code or to
 repair a half-finished run.
