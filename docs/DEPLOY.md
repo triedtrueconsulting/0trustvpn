@@ -331,7 +331,8 @@ It refuses a box that is not already a node.
 
 The node keeps the WireGuard key it made at boot, so connected customers stay
 connected. A **reboot** is different: the key is new, and every customer on
-the node has to connect again. Reboot nodes one at a time, at a quiet hour.
+the node has to press Disconnect and then Connect. Connect alone fails, because
+the request goes into the dead tunnel. Reboot nodes one at a time, at a quiet hour.
 
 `scripts/audit-verify.sh node-code-current` is the check for this: it compares
 the installed scripts against the checkout and fails if they differ. Worth
