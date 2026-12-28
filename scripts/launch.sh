@@ -183,6 +183,9 @@ done
 dup="$( { ip_of "$CONTROL"; echo; for r in ${REGIONS[@]+"${REGIONS[@]}"}; do ip_of "${NODE[$r]}"; echo; done; } | sort | uniq -d)"
 [[ -z "$dup" ]] || die "$dup is listed twice. Each role needs its own server."
 
+(( ${#REGIONS[@]} == 3 )) \
+    || warn "${#REGIONS[@]} of 3 nodes are listed in $CONF. The website promises Zurich, Reykjavik and Bucharest."
+
 # ---------------------------------------------------------------------------
 # ssh
 # ---------------------------------------------------------------------------
@@ -326,7 +329,8 @@ step "Checking the servers can do the job"
 # half-built deployment.
 for h in "${ALL[@]}"; do
     role=node; [[ "$h" == "$CONTROL" ]] && role=control
-    on "$h" ROLE=$role <<'SH' || bad=1
+    fine=1
+    on "$h" ROLE=$role <<'SH' || fine=0
 no() { echo "    - $*"; BAD=1; }
 BAD=0
 . /etc/os-release
@@ -348,7 +352,8 @@ else
 fi
 [ $BAD = 0 ]
 SH
-    if (( bad )); then
+    if (( ! fine )); then
+        bad=1
         printf '%s[!] %s is not suitable, for the reasons above%s\n' "$RED" "$(label "$h")" "$NC" >&2
     else ok "$(label "$h")"; fi
 done
@@ -601,8 +606,6 @@ python3 "$SRC/scripts/live-check.py" tunnel $R
 SH
     (( rc == 0 )) || fail "traffic does not flow on every route, see above"
 fi
-(( ${#REGIONS[@]} == 3 )) \
-    || warn "${#REGIONS[@]} of 3 nodes are set up. The website promises Zurich, Reykjavik and Bucharest."
 
 step "What only you can do"
 on "$CONTROL" SRC="$SRC" <<'SH' > "$DIR/logs/preflight.log" 2>&1 || true
