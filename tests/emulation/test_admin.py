@@ -485,6 +485,17 @@ try:
           again["expires_at"] == after["expires_at"],
           f"expiry moved {after['expires_at']} -> {again['expires_at']}")
 
+    # Providers redeliver, and a signature never expires. The expiry comes
+    # first because it could walk the invoice back to a state that credits.
+    for event in ("InvoiceExpired", "InvoiceSettled"):
+        H.settle(one["invoice_id"], event)
+    again = H.call("GET", "/api/v1/account/status", headers=hdr3)[1]
+    check("a payment notice replayed after the refund credits nothing",
+          again["expires_at"] == after["expires_at"],
+          f"expiry moved {after['expires_at']} -> {again['expires_at']}")
+    st, r = H.call("GET", f"/api/v1/payment/{one['invoice_id']}/status")
+    check("and the invoice still reads refunded", r.get("status") == "refunded", r)
+
     # An invoice nobody has paid has nothing to refund.
     st, unpaid = H.call("POST", "/api/v1/account", {"months": 1})
     st, r = adm("POST", f"/invoices/{unpaid['invoice_id']}/refund", {})
