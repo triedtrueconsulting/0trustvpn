@@ -19,7 +19,7 @@ The tunnel lives in its own network namespace, so the server's own traffic
 never goes through it. Everything created here is removed, except the trial
 account, which expires by itself.
 """
-import hashlib, json, os, re, sqlite3, subprocess, sys, time
+import hashlib, json, os, re, sqlite3, subprocess, sys, time, traceback
 import urllib.error, urllib.request
 
 API = os.environ.get("ZTV_CHECK_API", "http://127.0.0.1:8080")
@@ -29,6 +29,7 @@ IP_URLS = os.environ.get("ZTV_IP_URLS",
 NS = IFACE = "ztvcheck"
 # A node learns about a new device on its next poll, up to 40 seconds away.
 WAIT = 100
+TRIES = 6
 
 
 def say(ok, text):
@@ -43,10 +44,13 @@ def call(method, path, body=None, token=None):
         headers={"Content-Type": "application/json",
                  **({"X-Account-Token": token} if token else {})})
     try:
-        return json.load(urllib.request.urlopen(req, timeout=30))
+        return json.load(urllib.request.urlopen(req, timeout=60))
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"{method} {path.split('?')[0]}: HTTP {e.code} "
                            f"{e.read().decode(errors='replace')[:200]}") from None
+    except OSError as e:              # refused, timed out, or cut off
+        raise RuntimeError(f"{method} {path.split('?')[0]}: no answer from the service ({e}). "
+                           "See: journalctl -u 0trust-api") from None
 
 
 def run(*cmd, stdin=None, check=True):
@@ -169,7 +173,17 @@ def payment():
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "api"))
     import chainwatch
     key = os.environ["WALLET_BTC"]
-    made = call("POST", "/api/v1/account", {"months": 1, "currency": "BTC"})
+    # A wallet used before makes the first invoice slow: the service skips its
+    # used addresses one lookup at a time, gives up with a 502 after a while,
+    # and carries on from there on the next request.
+    for attempt in range(TRIES):
+        try:
+            made = call("POST", "/api/v1/account", {"months": 1, "currency": "BTC"})
+            break
+        except RuntimeError as e:
+            if "HTTP 502" not in str(e) or attempt == TRIES - 1:
+                raise
+            time.sleep(2)
     m = call("GET", f"/api/v1/payment/{made['invoice_id']}/methods")["methods"][0]
     index = query("SELECT derivation_index FROM invoices WHERE id = ?", made["invoice_id"])[0]
     mine = chainwatch.receive_address(key, index, coin="BTC")
@@ -189,10 +203,17 @@ def payment():
 
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "tunnel":
-        sys.exit(not tunnel(sys.argv[2:]))
-    if sys.argv[1:] == ["payment"]:
-        try:
-            sys.exit(not payment())
-        except RuntimeError as e:
-            sys.exit(not say(False, str(e)))
-    sys.exit(__doc__)
+        check = lambda: tunnel(sys.argv[2:])
+    elif sys.argv[1:] == ["payment"]:
+        check = payment
+    else:
+        sys.exit(__doc__)
+    try:
+        sys.exit(not check())
+    except RuntimeError as e:
+        sys.exit(not say(False, str(e)))
+    except Exception as e:
+        # launch.sh shows only the marked lines, so a bare traceback would
+        # leave the operator with a failure and no reason. It goes to the log.
+        traceback.print_exc()
+        sys.exit(not say(False, f"the check itself failed: {type(e).__name__}: {e}"))

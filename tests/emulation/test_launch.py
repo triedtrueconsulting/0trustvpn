@@ -7,7 +7,7 @@ called. Skips (77) without ssh-keygen. What this guards: a wrong answer must sto
 sent, and no key may ever appear in a process list. Installing for real needs
 real machines; docs/DEPLOY.md's command ends with its own proof for that.
 """
-import os, re, shutil, stat, subprocess, sys
+import os, re, shutil, socket, stat, subprocess, sys, threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness as H
 
@@ -118,6 +118,42 @@ check("a pinned wallet passes and shows its first address",
 check("it is never on an ssh command line", ZPUB not in open(ARGV).read())
 check("and the repository's own pin is left alone",
       open(os.path.join(H.REPO, "scripts", "wallet.pin")).read() == pin_before)
+
+print("[5] a proof that cannot finish says why, on a line launch.sh shows")
+
+
+def proof(*answers):
+    """Run the payment proof against a service that gives these answers in turn."""
+    srv = socket.create_server(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{srv.getsockname()[1]}"
+
+    def serve():
+        for answer in answers:
+            with srv.accept()[0] as c:
+                c.recv(65536)
+                c.sendall(answer)
+    if not answers:
+        srv.close()
+    else:
+        threading.Thread(target=serve, daemon=True).start()
+    p = subprocess.run([sys.executable, os.path.join(H.REPO, "scripts", "live-check.py"), "payment"],
+                       capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "ZTV_CHECK_API": url, "WALLET_BTC": ZPUB})
+    srv.close()
+    return p.returncode, [l for l in p.stdout.splitlines() if l.startswith("[!]")], p.stderr
+
+
+BUSY = b"HTTP/1.0 502 Bad Gateway\r\n\r\nstill looking"
+NONSENSE = b"HTTP/1.0 200 OK\r\n\r\nnot json"
+for name, answers, want in [
+    ("a service that is down", [], "no answer from the service"),
+    ("a service that hangs up", [b""], "no answer from the service"),
+    ("an answer that makes no sense", [NONSENSE], "the check itself failed"),
+    ("a slow wallet lookup is asked again", [BUSY, BUSY, NONSENSE], "the check itself failed"),
+    ("but not for ever", [BUSY] * 6 + [NONSENSE], "HTTP 502"),
+]:
+    rc, lines, err = proof(*answers)
+    check(name, rc == 1 and len(lines) == 1 and want in lines[0], f"{rc} {lines} {err[-300:]}")
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(bool(FAIL))
