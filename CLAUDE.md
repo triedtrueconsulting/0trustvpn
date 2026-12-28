@@ -70,7 +70,9 @@ tor/                              v3 onion mirror (serves browsing, NOT /api)
 nginx/0trustvpn.com.conf          Main site config (rate limits, routes, TLS)
 scripts/                          bootstrap.sh, bootstrap-node.sh, audit-verify.sh,
                                   backup.sh, release.sh, verify-release.sh,
-                                  install.sh (one-shot VPS), node-runtime.sh
+                                  launch.sh (all four servers over ssh, from the operator's
+                   own computer, then live-check.py proves tunnels + payments),
+                  install.sh (one-shot VPS), node-runtime.sh
                                   (sysctl/NAT/egress/resolver, shared by the
                                    node bootstrap and the test installer),
                                   preflight.sh (launch gate: is the DEPLOYMENT
@@ -358,6 +360,12 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   with a token minted on the control plane, meshd, NAT, egress filter, resolver.
   `scripts/bootstrap-node.sh` remains the manual path for a node you want to
   name yourself, and it still prints an INSERT for the operator to run.
+- **`launch.sh` runs on the operator's computer, never on a server.** Whoever
+  runs it holds ssh access to every node, and that on the control plane would
+  make one seizure four. It only calls install.sh, so there is one installer;
+  it sends the code without history, and secrets travel on stdin, never argv.
+  Its last word comes from `live-check.py`, which passes only when a page
+  fetched through a real tunnel reports the exit node's address.
 - **A reboot must be a rejoin, not an outage.** The node's disk is tmpfs, so a
   restart loses its WireGuard key, its node id and its PSK — and a one-shot
   provisioning token cannot bring it back. `provision_tokens.max_uses > 1`

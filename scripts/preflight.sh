@@ -291,6 +291,8 @@ gate installers-signed "the release carries signed installers" \
      "build the MSI on Windows and the APK in Android Studio, then scripts/release.sh" <<EOF
 $(v="$(grep -om1 -E '/releases/([0-9.]+)/' web/download.html | tr -d '/' | sed 's/releases//')"
   d="releases/$v"
+  # On the server the release is where publish-releases.sh put it.
+  [[ -d "$d" ]] || { w="${ZTV_WEBROOT:-/var/www/0trust}/releases/$v"; [[ ! -d "$w" ]] || d="$w"; }
   if [[ ! -d "$d" ]]; then echo "no $d/ yet — nothing has been released"
   elif [[ ! -f "$d/SHA256SUMS.asc" ]]; then echo "$d is unsigned"
   else

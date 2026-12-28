@@ -42,7 +42,8 @@ sudo ./scripts/install.sh --mode production \
 ```
 
 Idempotent, and `--dry-run` shows what a run would do without touching the
-box. Full walkthrough in [`docs/DEPLOY.md`](docs/DEPLOY.md).
+box. Full walkthrough in [`docs/DEPLOY.md`](docs/DEPLOY.md). To set up the real
+thing, all four servers at once, run `./scripts/launch.sh` on your own computer.
 
 ## Validate a change
 
