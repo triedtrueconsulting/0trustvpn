@@ -54,8 +54,9 @@ def credit(conn, inv, now: int) -> bool:
     else already did — the same conditional UPDATE the webhook path uses.
     """
     cur = conn.execute(
-        "UPDATE invoices SET status = ?, settled_at = ? WHERE id = ? AND status != ?",
-        (payments.SETTLED, now, inv["id"], payments.SETTLED))
+        "UPDATE invoices SET status = ?, settled_at = ? "
+        "WHERE id = ? AND status NOT IN (?, ?)",
+        (payments.SETTLED, now, inv["id"], payments.SETTLED, payments.REFUNDED))
     if cur.rowcount == 0:
         return False
     acc = conn.execute("SELECT id, expires_at FROM accounts WHERE id = ?",

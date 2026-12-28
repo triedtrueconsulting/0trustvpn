@@ -560,7 +560,7 @@ def allocate_mesh_ip(conn) -> str:
 
 import payments  # noqa: E402  (kept next to its only users)
 from payments import (  # noqa: E402
-    CURRENCIES, EXPIRED, INVALID, PENDING, SETTLED, PaymentError, provider,
+    CURRENCIES, EXPIRED, INVALID, PENDING, REFUNDED, SETTLED, PaymentError, provider,
 )
 
 
@@ -594,19 +594,26 @@ def _fresh_address_index(coin: str) -> int:
     been paid: the next customer's invoice would settle on somebody else's
     money. If the explorer does not answer, take the index as it is, since an
     explorer outage must not stop sales.
+
+    A wallet with a long history can use up the time a customer will wait. The
+    counter keeps its place, so the next try carries on from there. Never fall
+    back to a used address: its invoice counts as paid at once.
     """
     watch = provider()
-    for _ in range(50):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
         index = _next_address_index(coin.lower())
         try:
             if not any(watch.address_received(
                     watch.address_for(index, coin), coin, min_conf=1)):
-                break
+                return index
         except PaymentError as e:
             log.warning("could not check whether a %s address is unused: %s",
                         coin, e)
-            break
-    return index
+            return index
+    log.error("still looking for an unused %s address, at number %d", coin, index)
+    raise HTTPException(502, "Could not prepare a payment address in time. "
+                             "Please try again.")
 
 
 def create_invoice(account_id: int, months: int, amount_usd: float,
@@ -1540,7 +1547,7 @@ def payment_status(invoice_id: str):
         raise HTTPException(404, "Invoice not found")
 
     # If a webhook already reached a terminal state, return it immediately
-    if row["status"] in (SETTLED, EXPIRED, INVALID):
+    if row["status"] in (SETTLED, REFUNDED, EXPIRED, INVALID):
         return {"status": row["status"], "settled_at": row["settled_at"]}
 
     # Otherwise ask the provider (cheap call; rate-limited at nginx).
@@ -1663,7 +1670,9 @@ def _apply_webhook(body: bytes, headers) -> dict:
             # signed delivery could otherwise replay it for unlimited free
             # months, since the HMAC stays valid forever. The settled_at
             # marker, not the signature, is what makes crediting single-shot.
-            if inv["status"] == SETTLED:
+            # REFUNDED counts as credited: the same replay would otherwise hand
+            # a refunded customer their months back.
+            if inv["status"] in (SETTLED, REFUNDED):
                 return {"ok": True, "duplicate": True}
 
             now = int(time.time())
@@ -1678,8 +1687,8 @@ def _apply_webhook(body: bytes, headers) -> dict:
             # concurrent deliveries of the same invoice can't both apply.
             cur = conn.execute(
                 """UPDATE invoices SET status = ?, settled_at = ?
-                   WHERE id = ? AND status != ?""",
-                (SETTLED, now, invoice_id, SETTLED),
+                   WHERE id = ? AND status NOT IN (?, ?)""",
+                (SETTLED, now, invoice_id, SETTLED, REFUNDED),
             )
             if cur.rowcount == 0:
                 return {"ok": True, "duplicate": True}
@@ -1696,11 +1705,12 @@ def _apply_webhook(body: bytes, headers) -> dict:
             )
             referrals.on_settled(conn, acc["id"], invoice_id, now)
         elif event_type in (EXPIRED, INVALID):
-            # Never walk a settled invoice backwards — providers can emit an
-            # expiry for an invoice that settled late.
+            # Never walk a settled or refunded invoice backwards — providers
+            # can emit an expiry for an invoice that settled late.
             conn.execute(
-                "UPDATE invoices SET status = ? WHERE id = ? AND status != ?",
-                (event_type, invoice_id, SETTLED),
+                "UPDATE invoices SET status = ? WHERE id = ? "
+                "AND status NOT IN (?, ?)",
+                (event_type, invoice_id, SETTLED, REFUNDED),
             )
 
     return {"ok": True}

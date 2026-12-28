@@ -49,6 +49,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import secrets
@@ -164,6 +165,12 @@ def _read_capped(r, what: str) -> bytes:
     return payload
 
 
+# urllib wraps only a failed connection in URLError. A server that accepts and
+# then says nothing, hangs up halfway or sends an HTML page raises these as
+# they are, and one such answer stopped the poller for every pending invoice.
+_NO_ANSWER = (OSError, http.client.HTTPException, ValueError)
+
+
 def _http(method: str, url: str, headers: dict, body: dict | None = None,
           timeout: float = 15.0) -> Any:
     data = json.dumps(body).encode() if body is not None else None
@@ -181,8 +188,9 @@ def _http(method: str, url: str, headers: dict, body: dict | None = None,
     except urllib.error.HTTPError as e:
         detail = e.read(4096).decode("utf-8", errors="replace")[:500]
         raise PaymentError(f"{e.code} {e.reason}: {detail}") from e
-    except urllib.error.URLError as e:
-        raise PaymentError(f"payment provider unreachable: {e.reason}") from e
+    except _NO_ANSWER as e:
+        raise PaymentError(
+            f"payment provider unreachable: {getattr(e, 'reason', e)}") from e
 
 
 # ---------------------------------------------------------------------------
@@ -562,8 +570,9 @@ class StripeProvider:
         except urllib.error.HTTPError as e:
             raise PaymentError(
                 f"{e.code}: {e.read(4096).decode('utf-8', 'replace')[:400]}") from e
-        except urllib.error.URLError as e:
-            raise PaymentError(f"Stripe unreachable: {e.reason}") from e
+        except _NO_ANSWER as e:
+            raise PaymentError(
+                f"Stripe unreachable: {getattr(e, 'reason', e)}") from e
 
     def create_invoice(self, amount_usd: float, account_id: int, months: int,
                        redirect_url: str | None = None) -> dict:

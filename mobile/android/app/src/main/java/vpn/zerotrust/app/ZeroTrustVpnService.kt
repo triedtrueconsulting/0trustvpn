@@ -21,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -53,7 +54,7 @@ import kotlinx.coroutines.withContext
 class ZeroTrustVpnService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var tunnel: ZeroTrustTunnel? = null
+    @Volatile private var tunnel: ZeroTrustTunnel? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -100,6 +101,14 @@ class ZeroTrustVpnService : Service() {
                 withContext(Dispatchers.IO) {
                     backend.setState(tun, Tunnel.State.UP, cfg)
                 }
+                if (!serverAnswers(backend, tun)) {
+                    // Disconnect was pressed while we were waiting.
+                    if (tunnel !== tun) return@launch
+                    tunnel = null
+                    backend.setState(tun, Tunnel.State.DOWN, null)
+                    error("The server did not answer, so you are not connected. " +
+                          "Check your internet connection or choose another country.")
+                }
 
                 broadcast(ConnState.Connected, "Tunnel up")
                 foreground(buildNotification(
@@ -116,6 +125,21 @@ class ZeroTrustVpnService : Service() {
                 stopForegroundAndSelf()
             }
         }
+    }
+
+    /**
+     * State.UP only means the interface exists; nothing has been sent to the
+     * node yet. WireGuard counts a received byte only once the node has proved
+     * it holds the right key, so the first one is the handshake. The desktop
+     * client waits for the same thing, for the same 30 seconds.
+     */
+    private suspend fun serverAnswers(backend: Backend, tun: ZeroTrustTunnel): Boolean {
+        repeat(60) {
+            if (tunnel !== tun) return false
+            if (backend.getStatistics(tun).totalRx() > 0) return true
+            delay(500)
+        }
+        return false
     }
 
     private fun disconnect() {

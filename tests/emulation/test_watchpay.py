@@ -744,6 +744,37 @@ try:
           and invoice(acct["invoice_id"])["derivation_index"] == 2, acct)
     fake_explorer.reset()
 
+    print("\n[used] a wallet with a long history never gives out a used address")
+    # Half a second per answer, so the search runs out of time on the way.
+    used = 60
+    for i in range(used):
+        fake_explorer.pay(prov.address_for(i, "BTC"), 1_000_000)
+    sql("UPDATE address_index SET next = 0 WHERE chain = 'btc'")
+    fake_explorer.SLOW[0] = 0.5
+    st, body = H.call("POST", "/api/v1/account", {"months": 1})
+    check("the customer is asked to try again", st == 502
+          and "try again" in str(body), f"{st} {body}")
+    fake_explorer.SLOW[0] = 0
+    st, acct = H.call("POST", "/api/v1/account", {"months": 1})
+    check("and the next try gets an unused address", st == 200
+          and invoice(acct["invoice_id"])["derivation_index"] == used, acct)
+    fake_explorer.reset()
+
+    print("\n[silent] an explorer that connects and says nothing useful")
+    def ask(timeout=1.0):
+        try:
+            pay_mod._http("GET", EXPLORER + "/address/x", {}, None, timeout)
+        except Exception as e:                      # noqa: BLE001
+            return type(e).__name__
+        return "no error"
+    fake_explorer.SLOW[0] = 2
+    check("no answer is a payment error, which the poller survives",
+          ask(0.5) == "PaymentError", ask(0.5))
+    fake_explorer.SLOW[0] = 0
+    fake_explorer.PAGE[0] = True
+    check("so is a web page instead of data", ask() == "PaymentError", ask())
+    fake_explorer.PAGE[0] = False
+
     print("\n[plain] a plain address is not a wallet")
     # Every invoice after the first sale settled on the money already there.
     plain = pay_mod.WatchOnlyProvider(
