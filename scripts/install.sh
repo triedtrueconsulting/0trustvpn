@@ -1154,6 +1154,24 @@ preflight_host() {
         fi
     fi
 
+    # The relay is a compiled program that a git checkout does not carry. It
+    # used to be missed only when it was needed, with the box half built.
+    if [[ "$MODE" == "node" && "$OBFS_PORT" != "0" ]]; then
+        local arch
+        arch="$(dpkg --print-architecture 2>/dev/null || true)"
+        if [[ ! -x "$REPO_DIR/client/dist/0trust-obfs-linux-$arch" ]] \
+           && ! command -v go >/dev/null 2>&1; then
+            printf '%s[!] --obfs-port needs the 0trust-obfs program, and it is not here%s\n' "$RED" "$NC" >&2
+            note "scripts/launch.sh fetches it for you. By hand, from your control plane:"
+            note "  mkdir -p $REPO_DIR/client/dist"
+            note "  curl -fo $REPO_DIR/client/dist/0trust-obfs-linux-$arch \\"
+            note "    $CONTROL_URL/releases/<version>/0trust-obfs-linux-$arch"
+            note "  chmod 755 $REPO_DIR/client/dist/0trust-obfs-linux-$arch"
+            note "Or use --no-obfs: the node works without it."
+            fatal=1
+        fi
+    fi
+
     # A dry run exists to show what WOULD happen, including on a box that
     # cannot host this role. Report everything, refuse nothing: there is no
     # state to protect, and an operator rendering configs on a laptop should
