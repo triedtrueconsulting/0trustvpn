@@ -172,7 +172,7 @@ by_hand() {
     for r in $NODES; do
         token="$(on cp "sudo -u 0trust python3 /opt/0trust/api/mint-provision-token.py \
             --region $r --role both --uses 20 --ttl 86400" | awk '/--provision-token/ {print $2}')"
-        arch="$(on "$r" "dpkg --print-architecture; mkdir -p /root/r/client/dist" | head -1)"
+        arch="$(on "$r" "dpkg --print-architecture; mkdir -p /root/r/client/dist")"
         docker cp -q "$WORK/0trust-obfs" "ztv-$r:/root/r/client/dist/0trust-obfs-linux-$arch"
         on "$r" "cd /root/r && ./scripts/install.sh --mode node --control-url https://$DOMAIN \
             --region $r --role both --wg-port 51820 --obfs-port 443 \
@@ -208,7 +208,7 @@ launch() {
 "${HOW//-/_}"
 for r in $NODES; do
     check "$r runs WireGuard in the kernel" wireguard \
-        "$(on "$r" "ip -d link show wg0 | grep -o wireguard | head -1; pgrep -a wireguard-go")"
+        "$(on "$r" "ip -d link show wg0 | grep -om1 wireguard; pgrep -a wireguard-go")"
 done
 on cp "echo NODE_RPC_BTC=http://203.0.113.50:8097 >> /etc/0trust/api.env
     echo ZTV_PRICE_API=http://203.0.113.50:8097/0/public/Ticker >> /etc/0trust/api.env
