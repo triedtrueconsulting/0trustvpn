@@ -1663,6 +1663,11 @@ elif [[ $DRY_RUN -eq 0 ]]; then
     done
     grep -q "^ZTV_TRIAL_SECRET=" "$ETC/api.env" \
         || echo "ZTV_TRIAL_SECRET=$(gen)" >> "$ETC/api.env"
+    # --wallet on a re-run used to be validated, accepted and then dropped, so
+    # adding a wallet to a running deployment looked done and was not.
+    if [[ -n "$WALLET_BTC" ]]; then
+        sed -i "s|^WALLET_BTC=.*|WALLET_BTC=$WALLET_BTC|" "$ETC/api.env"
+    fi
     ok "$ETC/api.env already present — left your values, added any missing keys"
 fi
 
@@ -2440,8 +2445,10 @@ fi
 log "Starting services"
 # ----------------------------------------------------------------------------
 if [[ $DRY_RUN -eq 0 ]]; then
-    systemctl enable --now 0trust-api.service
-    systemctl enable --now 0trust-proxy.service
+    systemctl enable 0trust-api.service 0trust-proxy.service
+    # restart, not `enable --now`: that leaves a running service alone, so a
+    # re-run to pick up new code installed it and went on running the old.
+    systemctl restart 0trust-api.service 0trust-proxy.service
     systemctl enable --now 0trust-sweep.timer
     # Harmless with any other provider — the poller exits immediately unless
     # ZTV_PAYMENT_PROVIDER=watch, so enabling it unconditionally means an
