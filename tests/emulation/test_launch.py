@@ -122,16 +122,17 @@ check("and the repository's own pin is left alone",
 print("[5] a proof that cannot finish says why, on a line launch.sh shows")
 
 
-def proof(answer):
-    """Run the payment proof against a service that only ever says `answer`."""
+def proof(*answers):
+    """Run the payment proof against a service that gives these answers in turn."""
     srv = socket.create_server(("127.0.0.1", 0))
     url = f"http://127.0.0.1:{srv.getsockname()[1]}"
 
     def serve():
-        with srv.accept()[0] as c:
-            c.recv(65536)
-            c.sendall(answer)
-    if answer is None:
+        for answer in answers:
+            with srv.accept()[0] as c:
+                c.recv(65536)
+                c.sendall(answer)
+    if not answers:
         srv.close()
     else:
         threading.Thread(target=serve, daemon=True).start()
@@ -142,12 +143,16 @@ def proof(answer):
     return p.returncode, [l for l in p.stdout.splitlines() if l.startswith("[!]")], p.stderr
 
 
-for name, answer, want in [
-    ("a service that is down", None, "no answer from the service"),
-    ("a service that hangs up", b"", "no answer from the service"),
-    ("an answer that makes no sense", b"HTTP/1.0 200 OK\r\n\r\nnot json", "the check itself failed"),
+BUSY = b"HTTP/1.0 502 Bad Gateway\r\n\r\nstill looking"
+NONSENSE = b"HTTP/1.0 200 OK\r\n\r\nnot json"
+for name, answers, want in [
+    ("a service that is down", [], "no answer from the service"),
+    ("a service that hangs up", [b""], "no answer from the service"),
+    ("an answer that makes no sense", [NONSENSE], "the check itself failed"),
+    ("a slow wallet lookup is asked again", [BUSY, BUSY, NONSENSE], "the check itself failed"),
+    ("but not for ever", [BUSY] * 6 + [NONSENSE], "HTTP 502"),
 ]:
-    rc, lines, err = proof(answer)
+    rc, lines, err = proof(*answers)
     check(name, rc == 1 and len(lines) == 1 and want in lines[0], f"{rc} {lines} {err[-300:]}")
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
