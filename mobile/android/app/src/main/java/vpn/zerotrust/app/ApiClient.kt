@@ -3,6 +3,7 @@ package vpn.zerotrust.app
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -14,17 +15,30 @@ import java.util.concurrent.TimeUnit
 // The Python API uses snake_case JSON; we keep Kotlin-idiomatic camelCase
 // property names by annotating each field with @SerialName.
 
+// Whether this build writes a pre-shared key into the tunnel config.
+// WgConfig does, so it is true.
+//
+// Defaulted on both requests rather than passed by callers: a PSK is
+// all-or-nothing — WireGuard refuses the handshake when one side has one and
+// the other does not — so a call site that omitted it would tell the control
+// plane this client cannot use a PSK, have the stored key cleared, and leave
+// the exit node dropping it on its next sync. Rotate is the reason it is not
+// the caller's decision, exactly as on the desktop client.
+const val SUPPORTS_PSK = true
+
 @Serializable data class WgRegisterRequest(
     val pubkey: String,
     @SerialName("device_name") val deviceName: String,
     val region: String,
     @SerialName("exit_region") val exitRegion: String? = null,
+    @SerialName("supports_psk") val supportsPsk: Boolean = SUPPORTS_PSK,
 )
 
 @Serializable data class WgRotateRequest(
     val pubkey: String,
     val region: String,
     @SerialName("exit_region") val exitRegion: String? = null,
+    @SerialName("supports_psk") val supportsPsk: Boolean = SUPPORTS_PSK,
 )
 
 @Serializable data class WgPeer(
@@ -33,6 +47,10 @@ import java.util.concurrent.TimeUnit
     val endpoint: String,
     @SerialName("allowed_ips")          val allowedIps: List<String> = emptyList(),
     @SerialName("persistent_keepalive") val persistentKeepalive: Int = 25,
+    // WireGuard's per-peer pre-shared key, mixed into the handshake on top
+    // of the Curve25519 exchange. Null when the control plane has none for
+    // this device.
+    @SerialName("preshared_key")        val presharedKey: String? = null,
 )
 
 @Serializable data class WgRegisterResponse(
@@ -46,12 +64,36 @@ import java.util.concurrent.TimeUnit
     val multihop: Boolean = false,
     @SerialName("entry_node") val entryNode: String? = null,
     @SerialName("exit_node")  val exitNode:  String? = null,
-    @SerialName("expires_at") val expiresAt: Long? = null,
     // Set when the control plane resolved entry and exit to the same machine:
     // a single-VPS test deployment wearing three region codes. The route is
     // real, the privacy property multi-hop exists for is not, and the app has
     // to say so instead of printing the usual claim. The CLI already does.
     @SerialName("same_host")  val sameHost: Boolean = false,
+    // MTU for THIS config. The obfuscated transport adds 55 bytes per packet,
+    // so the two differ and the control plane answers per response rather
+    // than leaving a client to work it out. Zero means an older control plane
+    // said nothing, and the app keeps wireguard-android's own default.
+    val mtu: Int = 0,
+    // Set when the node this config points at runs an obfuscation relay.
+    // Absent means it does not — a normal state, not an error, and the app
+    // must connect directly rather than failing.
+    val obfuscation: ObfuscationInfo? = null,
+)
+
+/**
+ * How to reach a node without looking like WireGuard.
+ *
+ * `key` is shared by every client on that node — it is what lets the relay
+ * open their packets, not an access credential. WireGuard remains the only
+ * thing authenticating anybody, exactly as when this is unused.
+ */
+@Serializable data class ObfuscationInfo(
+    val kind: String = "",
+    val method: String = "",
+    val endpoint: String = "",
+    val key: String = "",
+    val target: String = "",
+    val mtu: Int = 0,
 )
 
 @Serializable data class AccountStatusResponse(
@@ -110,6 +152,10 @@ class ApiClient(private val baseUrl: String, private val token: String) {
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
+        // Keep no idle connections. One opened before the tunnel came up, or
+        // before it moved to another node, is stuck on the old route, and the
+        // next request on it would wait out the read timeout.
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
         .build()
 
     private val json = Json {

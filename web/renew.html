@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Renew Your VPN Subscription — Pay in Crypto</title>
+<meta name="description" content="Top up an existing 0trustvpn account. Paste your token, pick a term, pay in crypto. New time stacks on whatever is left, and your token does not change.">
+<link rel="canonical" href="https://0trustvpn.com/renew">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="0trustvpn">
+<meta property="og:locale" content="en">
+<meta property="og:title" content="Renew Your VPN Subscription — Pay in Crypto">
+<meta property="og:description" content="Top up an existing 0trustvpn account. Paste your token, pick a term, pay in crypto. New time stacks on whatever is left, and your token does not change.">
+<meta property="og:url" content="https://0trustvpn.com/renew">
+<meta property="og:image" content="https://0trustvpn.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="0trustvpn — encrypted mesh VPN">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Renew Your VPN Subscription — Pay in Crypto">
+<meta name="twitter:description" content="Top up an existing 0trustvpn account. Paste your token, pick a term, pay in crypto. New time stacks on whatever is left, and your token does not change.">
+<meta name="twitter:image" content="https://0trustvpn.com/og.png">
+
+<!-- SEO:JSONLD -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebPage",
+      "@id": "https://0trustvpn.com/renew#webpage",
+      "url": "https://0trustvpn.com/renew",
+      "name": "Renew Your VPN Subscription — Pay in Crypto",
+      "description": "Top up an existing 0trustvpn account. Paste your token, pick a term, pay in crypto. New time stacks on whatever is left, and your token does not change.",
+      "isPartOf": {
+        "@id": "https://0trustvpn.com/#website"
+      },
+      "publisher": {
+        "@id": "https://0trustvpn.com/#organization"
+      },
+      "inLanguage": "en",
+      "breadcrumb": {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "Home",
+            "item": "https://0trustvpn.com/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "Renew Your VPN Subscription — Pay in Crypto"
+          }
+        ]
+      }
+    }
+  ]
+}
+</script>
+<!-- /SEO:JSONLD -->
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/favicon.svg">
+<link rel="stylesheet" href="/fonts/faces.css">
+<link rel="stylesheet" href="/site.css">
+<style>
+  #tok { text-transform: uppercase; }
+  #tok::placeholder { text-transform: none; }
+  .card > button { margin-top: 16px; }
+  .kv { display: flex; justify-content: space-between; gap: 16px; padding: 12px 0;
+        border-bottom: 1px solid var(--line); font-size: 15px; line-height: 24px; }
+  .kv b { font-weight: 400; color: var(--ink-dim); }
+  .terms { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 12px 0 0; }
+  main .card .term { display: block; padding: 16px 12px; background: var(--bg);
+                     border-color: var(--line-strong); color: var(--ink); }
+  main .card .term:hover { background: var(--raised); }
+  main .card .term.sel { border-color: var(--amber); box-shadow: inset 0 0 0 1px var(--amber); }
+  .term b { display: block; font: 400 32px/36px var(--serif); }
+  .term span { display: block; font-size: 14px; line-height: 20px; color: var(--ink-dim); margin-top: 4px; }
+  .coins { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 24px; }
+  main .card .coin { flex: 1 1 64px; background: var(--bg); border-color: var(--line-strong); color: var(--ink-dim); }
+  main .card .coin.sel { border-color: var(--amber); color: var(--ink); }
+  .amount { font: 500 24px/32px var(--mono); text-align: center; }
+  .fiat { text-align: center; color: var(--ink-dim); font-size: 14px; line-height: 20px; margin-bottom: 20px; }
+  .qr { display: flex; justify-content: center; margin: 0 0 24px; }
+  .qr canvas, .qr img { background: #fff; padding: 12px; border-radius: 12px; }
+  .addr { background: var(--bg); border: 1px solid var(--line-strong); border-radius: 10px;
+          padding: 12px 16px; font: 400 14px/24px var(--mono); word-break: break-all; }
+  .status { text-align: center; font-size: 14px; line-height: 20px; color: var(--ink-dim); margin-top: 16px; }
+</style>
+</head>
+<body class="has-sitenav">
+
+<nav class="sitenav">
+  <a class="sitenav-skip" href="#content">Skip to content</a>
+  <a class="sitenav-brand" href="/"><span class="zero">0</span><span>trustvpn</span></a>
+  <span class="sitenav-crumb">/ renew</span>
+  <div class="sitenav-links">
+    <a href="/#how">How it works</a>
+    <a href="/#jurisdictions">Jurisdictions</a>
+    <a href="/#pricing">Pricing</a>
+    <a href="/audit">Audit</a>
+    <a href="/download">Download</a>
+    <a href="/status">Status</a>
+    <a href="/help">Help</a>
+    <a href="/proxy">Free proxy</a>
+  </div>
+  <a class="sitenav-cta" href="/trial">Free trial</a>
+</nav>
+
+<main id="content" tabindex="-1">
+  <h1>Renew your account</h1>
+  <p class="sub">Paste the token you already have. New time stacks on whatever
+  is left, so renewing early costs you nothing — and the token does not
+  change, so nothing needs reinstalling.</p>
+
+  <!-- STEP 1 — identify the account -->
+  <div class="card" id="cardToken">
+    <label for="tok">Account token</label>
+    <input id="tok" type="text" placeholder="XXXX-XXXX-XXXX-XXXX" maxlength="19"
+           autocomplete="off" spellcheck="false" autocapitalize="characters">
+    <p class="muted">This is the whole credential.
+    We do not store it here, it never goes in a link, and it is sent to the
+    control plane in a header rather than a URL so it cannot land in a log.</p>
+    <button id="lookup">Check this account</button>
+    <p class="err hide" id="tokErr"></p>
+  </div>
+
+  <!-- STEP 2 — confirm and choose a term -->
+  <div class="card hide" id="cardTerm">
+    <div class="kv"><b>Plan</b><span id="acPlan">—</span></div>
+    <div class="kv"><b>Status</b><span id="acStatus">—</span></div>
+    <div class="kv"><b>Expires</b><span class="mono" id="acExp">—</span></div>
+    <div class="kv"><b>Devices</b><span id="acDev">—</span></div>
+    <p class="muted">How long do you want to add?</p>
+    <div class="terms" id="terms"></div>
+    <button id="buy" disabled>Get a payment address</button>
+    <p class="err hide" id="buyErr"></p>
+  </div>
+
+  <!-- STEP 3 — pay -->
+  <div class="card hide" id="cardPay">
+    <p class="muted">Send the exact amount to the
+    address below. The days are added once the payment confirms — the line
+    underneath says how many confirmations this coin needs.</p>
+    <div class="coins" id="coins"></div>
+    <div class="amount mono" id="payAmount">—</div>
+    <div class="fiat" id="payFiat"></div>
+    <div class="qr" id="qr"></div>
+    <label for="payAddr">Payment address</label>
+    <div class="addr" id="payAddr">—</div>
+    <div class="status" id="payStatus">waiting for payment</div>
+    <p class="muted">This page updates itself when
+    the payment is seen. Closing it does not cancel the invoice — the days are
+    added on their own, and you already have your token.</p>
+  </div>
+
+  <p class="muted">Prefer the command line? <code>0trust topup</code> does the
+  same thing, and the desktop app has an <em>Extend subscription</em> panel.
+  Lost your token? There is no recovery — that is the trade for us keeping
+  nothing that identifies you. <a href="/#pricing">Start a new account</a></p>
+</main>
+
+<!-- QR encoder. Self-hosted from /vendor/ — never loaded from a third-party
+     CDN, so the only domain a renewing customer's browser contacts is ours.
+     Pinned + integrity-checked via scripts/vendor-third-party.sh. -->
+<script src="/vendor/qrcode.min.js"
+        integrity="sha256-xUHvBjJ4hahBW8qN9gceFBibSFUzbe9PNttUvehITzY="
+        crossorigin="anonymous"></script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  // Held in a closure for the life of the page and nowhere else: no
+  // localStorage, no query string, no form GET. Someone renewing on a shared
+  // or borrowed machine leaves nothing behind by closing the tab.
+  let TOKEN = "";
+  let months = null, invoiceId = null, methods = [], poll = null, usd = null;
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g,
+      (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function show(el, on) { el.classList.toggle('hide', !on); }
+  function fail(el, msg) { el.textContent = msg; show(el, true); }
+
+  // Same normalisation the CLI does: people paste with spaces, lowercase, or
+  // without the dashes, and every one of those is the same account.
+  function normalise(raw) {
+    const bare = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return bare.length === 16 ? bare.replace(/(.{4})(?=.)/g, '$1-') : raw.trim();
+  }
+  $('tok').addEventListener('blur', (e) => { e.target.value = normalise(e.target.value); });
+  $('tok').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('lookup').click(); });
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      method: opts.method || 'GET',
+      headers: Object.assign(
+        {'Content-Type': 'application/json'},
+        TOKEN ? {'X-Account-Token': TOKEN} : {}),
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = {detail: text}; }
+    if (!res.ok) throw new Error((data && data.detail) || `HTTP ${res.status}`);
+    return data;
+  }
+
+  const fmtDate = (s) => {
+    if (!s) return '—';
+    const d = new Date(typeof s === 'number' ? s * 1000 : s);
+    return isNaN(d) ? String(s) : d.toISOString().slice(0, 10);
+  };
+
+  // ---- step 1: check the token before asking anyone for money -------------
+  $('lookup').addEventListener('click', async () => {
+    show($('tokErr'), false);
+    const val = normalise($('tok').value);
+    $('tok').value = val;
+    if (!/^[A-Z0-9]{4}(-[A-Z0-9]{4}){3}$/.test(val)) {
+      return fail($('tokErr'), 'That is not a 16-character account token.');
+    }
+    TOKEN = val;
+    $('lookup').disabled = true;
+    try {
+      // require_account, not require_active_account: an expired customer is
+      // exactly who needs this page, and locking them out of the one action
+      // that fixes their account would be the whole bug again.
+      const s = await api('/api/v1/account/status');
+      $('acPlan').textContent = s.plan || 'paid';
+      $('acStatus').textContent = s.status || '—';
+      $('acExp').textContent = fmtDate(s.expires_at);
+      // The cap comes from the response, never from a constant here —
+      // it is 8 paid and 2 on trial and a client that prints one of them
+      // tells half its customers the wrong number.
+      $('acDev').textContent = s.max_devices
+        ? `${s.devices ?? 0} of ${s.max_devices}` : String(s.devices ?? '—');
+      await loadTerms();
+      show($('cardTerm'), true);
+      $('cardTerm').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+    } catch (e) {
+      TOKEN = "";
+      fail($('tokErr'), String(e.message || e).includes('401')
+        || /invalid|unknown|not found/i.test(String(e.message || e))
+        ? 'No account with that token. Check it character by character — we '
+          + 'cannot look it up for you.'
+        : String(e.message || e));
+    } finally { $('lookup').disabled = false; }
+  });
+
+  // ---- step 2: terms come from the control plane, never from here ---------
+  async function loadTerms() {
+    const cfg = await api('/api/v1/config');
+    const box = $('terms');
+    box.replaceChildren();
+    const base = (cfg.pricing || []).find((p) => p.months === 1);
+    for (const p of (cfg.pricing || [])) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'term';
+      b.dataset.months = p.months;
+      const saved = base ? base.usd * p.months - p.usd : 0;
+      b.innerHTML = '<b>$' + esc(p.usd.toFixed(0)) + '</b><span>'
+        + esc(p.months) + ' month' + (p.months === 1 ? '' : 's')
+        + (saved > 0 ? ' &middot; save $' + esc(saved.toFixed(0)) : '')
+        + '</span>';
+      b.addEventListener('click', () => {
+        for (const o of box.children) o.classList.remove('sel');
+        b.classList.add('sel');
+        months = p.months;
+        $('buy').disabled = false;
+      });
+      box.appendChild(b);
+    }
+  }
+
+  // ---- step 3: open the invoice and watch it ------------------------------
+  $('buy').addEventListener('click', async () => {
+    show($('buyErr'), false);
+    $('buy').disabled = true;
+    try {
+      const inv = await api('/api/v1/account/topup',
+                            {method: 'POST', body: {months}});
+      invoiceId = inv.invoice_id;
+      usd = inv.amount_usd;
+      const m = await fetch(`/api/v1/payment/${encodeURIComponent(invoiceId)}/methods`)
+                      .then((r) => r.json());
+      methods = m.methods || [];
+      if (!methods.length && m.checkout_url) {
+        location.href = m.checkout_url;
+        return;
+      }
+      renderCoins();
+      selectCoin(0);
+      show($('cardPay'), true);
+      $('cardPay').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+      watch();
+    } catch (e) {
+      $('buy').disabled = false;
+      fail($('buyErr'), String(e.message || e));
+    }
+  });
+
+  function renderCoins() {
+    const box = $('coins');
+    box.replaceChildren();
+    methods.forEach((m, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'coin';
+      b.textContent = m.currency;
+      b.addEventListener('click', () => selectCoin(i));
+      box.appendChild(b);
+    });
+    show(box, methods.length > 1);
+  }
+
+  function selectCoin(i) {
+    const m = methods[i];
+    if (!m) return;
+    [...$('coins').children].forEach((c, n) => c.classList.toggle('sel', n === i));
+    $('payAmount').textContent = `${m.amount || ''} ${m.currency}`.trim();
+    // The dollar figure comes from the invoice the control plane opened, not
+    // from anything written down here: a price in a client is bug class #11.
+    $('payFiat').textContent = usd != null ? `≈ $${Number(usd).toFixed(2)} USD` : '';
+    $('payAddr').textContent = m.address || '—';
+    const qr = $('qr');
+    qr.replaceChildren();
+    if (window.QRCode && m.address) {
+      new QRCode(qr, {text: m.uri || m.address, width: 180, height: 180,
+                      correctLevel: QRCode.CorrectLevel.M});
+    }
+  }
+
+  function watch() {
+    if (poll) clearInterval(poll);
+    poll = setInterval(async () => {
+      try {
+        const s = await fetch(
+          `/api/v1/payment/${encodeURIComponent(invoiceId)}/status`)
+          .then((r) => r.json());
+        const el = $('payStatus');
+        if (s.status === 'Settled' || s.status === 'Complete' || s.paid) {
+          clearInterval(poll); poll = null;
+          el.innerHTML = '<span style="color:var(--moss-text)">paid — '
+            + esc(months) + ' month' + (months === 1 ? '' : 's')
+            + ' added to your subscription</span>';
+        } else if (s.status === 'Expired' || s.status === 'Invalid') {
+          clearInterval(poll); poll = null;
+          el.innerHTML = '<span style="color:var(--terra-text)">invoice expired — '
+            + 'start again, nothing was charged</span>';
+        } else if (s.underpaid) {
+          // Real coin at an address we control, just not enough. Naming the
+          // shortfall is the difference between finishing the payment and
+          // quietly losing it.
+          el.innerHTML = '<span style="color:var(--amber)">received '
+            + esc(s.confirmed_amount) + ' of ' + esc(s.expected_amount) + ' '
+            + esc(s.currency || '') + ' — send the remaining '
+            + esc(s.short_by) + ' to the same address</span>';
+        } else if (s.awaiting_confirmation || s.seen) {
+          const n = s.confirmations_required || 1;
+          el.innerHTML = '<span style="color:var(--amber)">payment seen — '
+            + 'waiting for ' + esc(String(n)) + ' confirmation'
+            + (n === 1 ? '' : 's') + '. Do not send again.</span>';
+        }
+      } catch (e) { /* transient; the next tick asks again */ }
+    }, 5000);
+  }
+})();
+</script>
+</body>
+</html>

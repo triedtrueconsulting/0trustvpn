@@ -27,14 +27,40 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KOTLIN_VERSION="${KOTLIN_VERSION:-2.0.20}"
 COROUTINES_VERSION="${COROUTINES_VERSION:-1.8.1}"
 CACHE="${KOTLIN_CACHE_DIR:-${TMPDIR:-/tmp}/0trust-kotlinc-$KOTLIN_VERSION}"
-CENTRAL="https://repo1.maven.org/maven2"
+# Maven Central first, then Google's read-only mirror of it.
+#
+# A shared egress gets HTTP 429 from Central partway through, and with one
+# source and `set -e` that ended the whole check:
+#
+#   fetching kotlin-reflect-2.0.20.jar
+#   curl: (22) The requested URL returned error: 429
+#
+# A gate that fails on a transient is a gate people stop running, which is
+# how the only check that parses every Kotlin source stops being run at all.
+# Retry, then fall back; the file is a published artifact at a fixed
+# coordinate either way.
+MIRRORS=(
+    "https://repo1.maven.org/maven2"
+    "https://maven-central.storage-download.googleapis.com/maven2"
+)
 
 fetch() {   # fetch <group-path> <artifact> <version>
-    local out="$CACHE/$2-$3.jar"
+    local out="$CACHE/$2-$3.jar" base attempt
     [ -s "$out" ] && return 0
     echo "  fetching $2-$3.jar"
-    curl -fsSL -o "$out.tmp" "$CENTRAL/$1/$2/$3/$2-$3.jar"
-    mv "$out.tmp" "$out"
+    for base in "${MIRRORS[@]}"; do
+        for attempt in 1 2 3; do
+            if curl -fsSL --retry 2 --retry-delay 2 \
+                    -o "$out.tmp" "$base/$1/$2/$3/$2-$3.jar"; then
+                mv "$out.tmp" "$out"
+                return 0
+            fi
+            rm -f "$out.tmp"
+            sleep $(( attempt * 2 ))
+        done
+    done
+    echo "  could not fetch $2-$3.jar from any mirror" >&2
+    return 1
 }
 
 mkdir -p "$CACHE"
@@ -44,6 +70,8 @@ for a in kotlin-compiler kotlin-stdlib kotlin-reflect kotlin-script-runtime \
     fetch org/jetbrains/kotlin "$a" "$KOTLIN_VERSION"
 done
 fetch org/jetbrains/intellij/deps trove4j 1.0.20200330
+# Parsing works without this one; generating code does not.
+fetch org/jetbrains annotations 13.0
 # The compiler's own IntelliJ core needs these on the classpath to start.
 fetch org/jetbrains/kotlinx kotlinx-coroutines-core-jvm "$COROUTINES_VERSION"
 fetch org/jetbrains/kotlinx kotlinx-coroutines-core "$COROUTINES_VERSION"
@@ -55,6 +83,15 @@ trap 'rm -f "$LOG"' EXIT
 echo "[2/2] parsing $(ls "$SRC"/*.kt | wc -l) files"
 java -cp "$CACHE/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
      -d "$(mktemp -d)" -nowarn "$SRC"/*.kt >"$LOG" 2>&1 || true
+
+# A compiler that crashed read nothing, so it found no errors either.
+if grep -qE '^(exception: |Exception in thread|Error: )' "$LOG"; then
+    echo "FAIL: the Kotlin compiler crashed, so nothing was checked:"
+    grep -m3 -E '^(exception: |Exception in thread|Error: )' "$LOG"
+    echo "Kotlin $KOTLIN_VERSION needs Java 17 or 21. This is:"
+    java -version 2>&1
+    exit 1
+fi
 
 # Anything the parser itself rejected. Resolution failures (and the inference
 # errors they cascade into) are expected without the Android SDK.

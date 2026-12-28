@@ -176,6 +176,28 @@ async function loadOverview() {
     el('div', { class: 'stat ' + cls }, [
       el('div', { class: 'v', text: String(v) }), el('div', { class: 'k', text: k })])));
 
+  // Conversion, from rows the service keeps anyway. There is no visit or
+  // click measurement here and there will not be: that needs a third-party
+  // script or a per-visitor identifier, and privacy.html says we have
+  // neither. So the funnel starts at "someone asked for a trial" — earlier
+  // than that is deliberately invisible to us.
+  const f = d.funnel || {};
+  const pct = (v) => (v === null || v === undefined ? 'n/a' : v + '%');
+  $('funnel').replaceChildren(
+    table(['Stage', 'Count', 'Rate'], [
+      ['Trials started', f.trials_started, '\u2014'],
+      ['Trials that went on to pay', f.trials_converted,
+       pct(f.trial_conversion_pct)],
+      ['Paid without a trial', f.paid_direct, '\u2014'],
+      ['Invoices created', f.invoices_created, '\u2014'],
+      ['Invoices settled', f.invoices_settled, pct(f.checkout_completion_pct)],
+      ['Trials started (30d)', f.trials_started_30d, '\u2014'],
+      ['Invoices settled (30d)', f.invoices_settled_30d, '\u2014'],
+    ].map((r) => [r[0], String(r[1] === undefined ? '\u2014' : r[1]), r[2]])),
+    el('p', { class: 'note', text:
+      'Counted from accounts and invoices. No visitor tracking exists to '
+      + 'count from \u2014 see privacy.html \u00a75.' }));
+
   const unhealthy = d.nodes.filter((n) => !n.healthy).length;
   $('node-health').replaceChildren(
     table(['Node', 'Region', 'Role', 'State', 'Heartbeat'],
@@ -265,10 +287,14 @@ async function showAccount(id) {
             toast('Device removed'); showAccount(id); } }) },
       ])),
     el('h2', { text: 'Invoices' }),
-    table(['ID', 'Months', 'Amount', 'Status', 'Created'],
+    // A refund request arrives as a token, not an invoice id, so the operator
+    // gets here by searching the account. Sending them to the Payments tab to
+    // find the same invoice again is how a promised operation goes unused.
+    table(['ID', 'Months', 'Amount', 'Status', 'Created', ''],
       d.invoices.map((i) => [
         { node: el('code', { text: short(i.id, 20) }) }, String(i.months),
-        fmtMoney(i.amount_usd), i.status, fmtDate(i.created_at)])),
+        fmtMoney(i.amount_usd), i.status, fmtDate(i.created_at),
+        { node: invoiceAction(i, () => showAccount(id)) }])),
     el('h2', { text: 'Note' }), note,
     el('button', { class: 'small', text: 'Save note', onclick: async () => {
         await api(`/accounts/${id}/note`, { method: 'POST', body: { note: note.value } });
@@ -382,7 +408,11 @@ async function loadPayments() { await Promise.all([loadPayHealth(), loadInvoices
 async function loadPayHealth() {
   const h = await api('/payments/health');
   const ok = h.reachable;
-  $('pay-health').replaceChildren(
+  // replaceChildren() stringifies whatever it is handed, so a null argument
+  // becomes the literal text "null" on the page — which is what a correctly
+  // configured provider (nothing missing) rendered under its own table.
+  // el() already drops nulls; this is the one place that bypassed it.
+  $('pay-health').replaceChildren(...[
     table(['Provider', 'Reachable', 'Accepts', 'Detail'], [[
       { node: el('code', { text: h.provider }) },
       { node: el('span', { class: 'pill ' + (ok ? 'ok' : 'bad'),
@@ -394,7 +424,42 @@ async function loadPayHealth() {
       ? el('p', { class: 'note', text:
           'Not configured yet: ' + h.missing_settings.join(', ') +
           ' — set these under Settings, then re-check.' })
-      : null);
+      : null,
+  ].filter((c) => c !== null && c !== undefined));
+}
+
+// One cell, three states. A settled invoice needs the refund control that
+// terms.html §4 promises and that nothing used to offer — the operator sent
+// the coins back by hand and the account kept every day the payment bought.
+function invoiceAction(i, after = loadInvoices) {
+  if (i.status === 'refunded') {
+    return el('span', { class: 'dim', text: 'refunded' });
+  }
+  if (i.status === 'settled') {
+    return el('button', { class: 'small', text: 'Record refund', onclick: async () => {
+      const reason = prompt(
+        `Record a refund for ${i.id}?\n\n` +
+        `This moves NO money — send the coins yourself, from the wallet the ` +
+        `payment arrived in. It marks the invoice refunded and takes the ` +
+        `${i.months} month(s) it paid for back off the subscription.\n\n` +
+        `Reason (optional, goes in the audit log):`, '');
+      if (reason === null) return;
+      // api() stringifies the body itself. Pre-stringifying it here sent the
+      // server a JSON *string* where it wanted an object, so every click on
+      // this button returned 422 — the refund control terms.html §4 relies on
+      // never worked, and no test had ever clicked it.
+      const r = await api(`/invoices/${i.id}/refund`,
+                          { method: 'POST', body: { reason } });
+      toast(r.duplicate ? 'Already refunded'
+                        : 'Recorded — now send the coins');
+      after();
+    } });
+  }
+  return el('button', { class: 'small', text: 'Mark paid', onclick: async () => {
+    if (!confirm(`Credit invoice ${i.id} by hand? Use this when the payment landed on chain but the webhook never arrived.`)) return;
+    const r = await api(`/invoices/${i.id}/settle`, { method: 'POST' });
+    toast(r.duplicate ? 'Already settled' : 'Credited'); after();
+  } });
 }
 
 async function loadInvoices() {
@@ -406,14 +471,11 @@ async function loadInvoices() {
       { node: el('code', { text: '#' + i.account_id }) },
       String(i.months), fmtMoney(i.amount_usd),
       { node: el('span', {
-          class: 'pill ' + ({ settled: 'ok', pending: 'warn' }[i.status] || 'neutral'),
+          class: 'pill ' + ({ settled: 'ok', pending: 'warn',
+                              refunded: 'neutral' }[i.status] || 'neutral'),
           text: i.status }) },
       fmtDate(i.created_at),
-      { node: i.status === 'settled' ? el('span', { class: 'dim', text: '—' })
-          : el('button', { class: 'small', text: 'Mark paid', onclick: async () => {
-              if (!confirm(`Credit invoice ${i.id} by hand? Use this when the payment landed on chain but the webhook never arrived.`)) return;
-              const r = await api(`/invoices/${i.id}/settle`, { method: 'POST' });
-              toast(r.duplicate ? 'Already settled' : 'Credited'); loadInvoices(); } }) },
+      { node: invoiceAction(i) },
     ])));
 }
 
@@ -462,7 +524,7 @@ const GROUP_LABELS = {
   other: 'Other',
 };
 const GROUP_NOTES = {
-  wallets: 'Where funds actually land. The watch-only provider derives a fresh receive address per invoice from these — paste the PUBLIC key (xpub/ypub/zpub), never a private one. A plain address works but is reused for every customer, which makes two payments of the same amount impossible to tell apart. BTC and ZEC are live; ZEC means transparent t1 addresses, since shielded ones cannot be watched from a public key. ETH is read only by BTCPay and hosted gateways.',
+  wallets: 'Where funds actually land. The watch-only provider derives a fresh receive address per invoice from these — paste the PUBLIC key (xpub/ypub/zpub), never a private one. A plain address is refused: every customer after the first would be marked as paid by money already on it. BTC and ZEC are live; ZEC means transparent t1 addresses, since shielded ones cannot be watched from a public key. ETH is read only by BTCPay and hosted gateways.',
   monero: 'Monero has no address to paste. The chain publishes neither recipient nor amount, so detecting a payment needs the private view key and a block scan — a wallet, not a derivation. Point this at a monero-wallet-rpc running VIEW-ONLY against a public remote node: no chain on disk, and nothing here can spend. scripts/setup-monero-watch.sh walks it. Leave the URL blank and XMR is simply not offered at checkout.',
   chain: 'Whose node we borrow. This deployment never syncs a chain locally. The BTC endpoint speaks Esplora (blank = mempool.space); the ZEC one speaks Blockchair or Esplora, chosen automatically from the URL. The price ticker converts USD to each coin — blank uses Kraken\'s public endpoint, which needs no account. The ETH row is reference only; nothing reads it.',
   stripe: 'Cards mean a real identity behind every payment, and a processor that can reverse one. See privacy.html before enabling.',
@@ -488,15 +550,21 @@ async function loadSettings() {
         let field;
         if (spec.type === 'choice') {
           field = el('select', { id, name: key }, (spec.choices || []).map(
-            (c) => el('option', { value: c, text: c, ...(c === spec.value ? { selected: 'selected' } : {}) })));
+            (c) => el('option', { value: c,
+              text: c === spec.default ? `${c} (default)` : c,
+              ...(c === (spec.value || spec.default) ? { selected: 'selected' } : {}) })));
         } else if (spec.type === 'bool') {
           field = el('select', { id, name: key }, ['1', '0'].map(
             (c) => el('option', { value: c, text: c === '1' ? 'enabled' : 'disabled',
               ...(String(spec.value) === c ? { selected: 'selected' } : {}) })));
         } else {
+          // A blank box tells the operator nothing about what the service is
+          // actually doing. Where the control plane publishes a fallback, show
+          // it — an empty "ZEC confirmations before crediting" could be 1 or 5.
           field = el('input', { id, name: key,
             type: spec.type === 'int' ? 'number' : 'text',
-            placeholder: spec.secret ? 'not set' : '' });
+            placeholder: spec.secret ? 'not set'
+                       : spec.default ? `default: ${spec.default}` : '' });
           field.value = spec.value || '';
         }
         return el('div', {}, [

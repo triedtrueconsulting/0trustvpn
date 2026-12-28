@@ -6,12 +6,12 @@
 Runs on every WireGuard mesh node. Behavior depends on the node's role:
 
   role = "exit" or "both":
-      Poll /api/v1/wg/peers every 30s and reconcile the wg0 peer list with
+      Poll /api/v1/wg/peers every ~5s and reconcile the wg0 peer list with
       `wg syncconf`. These are the nodes that actually terminate client
       WireGuard tunnels and NAT traffic out to the internet.
 
   role = "entry" or "both":
-      Poll /api/v1/wg/forwards?node_id=<id> every 30s and reconcile nftables
+      Poll /api/v1/wg/forwards?node_id=<id> every ~5s and reconcile nftables
       DNAT rules so the right UDP port forwards to the right exit. These
       nodes never see plaintext — they're glorified UDP proxies.
 
@@ -22,14 +22,19 @@ role=exit on another, ideally in different jurisdictions.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import logging
 import os
 import random
+import base64
+import socket
+import ssl
 import subprocess
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -47,7 +52,13 @@ MESH_NETWORK6 = os.environ.get("MESH_NETWORK6", "fd0e:5f7a:c21b::/48")
 # The v6 side of MESH_GATEWAY, same derivation the control plane uses: the
 # gateway's v4 address embedded in the low 32 bits of the ULA prefix.
 MESH_GATEWAY6 = os.environ.get("MESH_GATEWAY6", "")
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "30"))
+# This is how long a customer waits. A device that has just registered, or has
+# just moved here from another region, cannot complete a handshake until this
+# node has fetched its key. At 30 seconds the client had usually given up and
+# told the customer the node was down.
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "5"))
+# Liveness does not need to be that fresh: the control plane allows minutes.
+HEARTBEAT_INTERVAL = int(os.environ.get("HEARTBEAT_INTERVAL", "30"))
 # How much to vary that, as a fraction. A node checks in over its own outbound
 # HTTPS, so the traffic itself gives nothing away — but a request to the same
 # host every 30.00 seconds, forever, is a shape. Anyone watching the node's
@@ -56,6 +67,20 @@ POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "30"))
 # identifies the box as part of something coordinated. Jitter costs nothing
 # and removes the pattern. Set ZTV_POLL_JITTER=0 for a fixed cadence.
 POLL_JITTER = float(os.environ.get("ZTV_POLL_JITTER", "0.35"))
+
+# Route the control channel through a SOCKS5 proxy — in practice a local Tor
+# daemon, with CONTROL_URL pointing at the control plane's .onion.
+#
+# What this is for. Jitter above hides the CADENCE of the check-in; it does
+# nothing about the DESTINATION. Every node opens a regular connection to the
+# same control-plane address, so anyone who can watch two nodes' uplinks — a
+# hosting provider with more than one of them, most obviously — can correlate
+# the boxes into one system without decrypting a byte. Sending the check-in
+# through Tor removes the shared destination: each node talks to its own guard
+# relay and the real endpoint is inside the circuit.
+#
+# Empty (the default) means direct, exactly as before.
+CONTROL_PROXY = os.environ.get("ZTV_CONTROL_PROXY", "").strip()
 
 # NOT "0trust_forward": nftables identifiers cannot start with a digit, and
 # nft parses the leading 0 as a number — "syntax error, unexpected number".
@@ -69,6 +94,9 @@ POLL_JITTER = float(os.environ.get("ZTV_POLL_JITTER", "0.35"))
 # The default is unchanged, so a normal one-node box is unaffected.
 NFT_TABLE = os.environ.get("ZTV_NFT_TABLE", "ztv_forward")
 
+# The multi-hop entry range, MULTIHOP_PORT_MIN..MAX in api/main.py.
+ENTRY_PORTS = "52000-59999"
+
 # Tables that predate the rename. Removed on first sync so a node upgrading
 # in place does not keep a stale table around forever.
 LEGACY_NFT_TABLES = ("0trust_forward",)
@@ -78,15 +106,123 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 
 # ----------------------------------------------------------------------------
-# HTTP
+# HTTP  (optionally through SOCKS5, for the onion control channel)
 # ----------------------------------------------------------------------------
+
+def _socks5_connect(proxy: str, host: str, port: int, timeout: float) -> socket.socket:
+    """
+    Open a TCP connection to host:port through a SOCKS5 proxy.
+
+    The hostname is sent to the proxy as a DOMAINNAME request rather than
+    resolved here — "socks5h" semantics. That is not an optimisation: a .onion
+    has no DNS entry at all, so resolving locally would fail, and for a
+    clearnet host resolving locally would leak the destination to the node's
+    resolver, which is most of what routing through the proxy was meant to
+    avoid.
+
+    Deliberately hand-rolled against RFC 1928 rather than adding PySocks: a
+    mesh node's dependency list is the attack surface of every box we run, and
+    this is forty lines of a fully specified protocol.
+    """
+    phost, _, pport = proxy.rpartition(":")
+    if not phost:
+        raise OSError(f"ZTV_CONTROL_PROXY must be host:port, got {proxy!r}")
+    s = socket.create_connection((phost, int(pport)), timeout=timeout)
+    try:
+        # Greeting: version 5, one method, "no authentication".
+        s.sendall(b"\x05\x01\x00")
+        greet = _recv_exactly(s, 2)
+        if greet[0] != 0x05 or greet[1] != 0x00:
+            raise OSError("SOCKS5 proxy refused the no-auth method")
+
+        name = host.encode("idna")
+        if len(name) > 255:
+            raise OSError("hostname too long for SOCKS5")
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name
+                  + port.to_bytes(2, "big"))
+
+        reply = _recv_exactly(s, 4)
+        if reply[1] != 0x00:
+            raise OSError(f"SOCKS5 CONNECT failed (reply code {reply[1]})")
+        # Consume the bound address so the socket is positioned at the payload.
+        atyp = reply[3]
+        if atyp == 0x01:
+            _recv_exactly(s, 4)
+        elif atyp == 0x04:
+            _recv_exactly(s, 16)
+        elif atyp == 0x03:
+            _recv_exactly(s, _recv_exactly(s, 1)[0])
+        else:
+            raise OSError(f"SOCKS5 proxy returned an unknown address type {atyp}")
+        _recv_exactly(s, 2)
+        return s
+    except Exception:
+        s.close()
+        raise
+
+
+def _recv_exactly(s: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            raise OSError("SOCKS5 proxy closed the connection early")
+        buf += chunk
+    return buf
+
+
+class _SocksHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = _socks5_connect(CONTROL_PROXY, self.host, self.port,
+                                    self.timeout)
+
+
+class _SocksHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        sock = _socks5_connect(CONTROL_PROXY, self.host, self.port,
+                               self.timeout)
+        # server_hostname keeps certificate validation against the real host,
+        # not the proxy. Routing through Tor must not weaken TLS.
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _SocksHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_SocksHTTPConnection, req)
+
+
+class _SocksHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_SocksHTTPSConnection, req)
+
+
+def _build_opener() -> urllib.request.OpenerDirector:
+    """
+    The one opener every control-plane call uses.
+
+    When ZTV_CONTROL_PROXY is set it is the ONLY transport. There is
+    deliberately no fall back to a direct connection if the proxy is down: a
+    silent downgrade would put the shared-destination signal back on the wire
+    at exactly the moment someone was interfering with Tor, and nothing would
+    report it. The node keeps serving the tunnels it already has, stops
+    getting updates, and the control plane marks it stale — which is visible.
+    The upstream DNS resolver on this same box fails closed for the same
+    reason.
+    """
+    if not CONTROL_PROXY:
+        return urllib.request.build_opener()
+    return urllib.request.build_opener(_SocksHTTPHandler, _SocksHTTPSHandler)
+
+
+_OPENER = _build_opener()
+
 
 def _get(path: str) -> dict:
     req = urllib.request.Request(
         f"{CONTROL_URL}{path}",
         headers={"X-Node-Psk": NODE_PSK},
     )
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with _OPENER.open(req, timeout=10) as r:
         return json.loads(r.read())
 
 
@@ -101,13 +237,58 @@ def fetch_peers() -> list[dict]:
     return _get(f"/api/v1/wg/peers?node_id={NODE_ID}")["peers"]
 
 
+def _is_wg_key(v: str) -> bool:
+    """A base64-encoded 32-byte X25519 point — the shape wg accepts."""
+    v = (v or "").strip()
+    if len(v) != 44 or "\n" in v or "\r" in v:
+        return False
+    try:
+        return len(base64.b64decode(v, validate=True)) == 32
+    except Exception:
+        return False
+
+
 def build_wg_config(peers: list[dict]) -> str:
     priv = WG_PRIV.read_text().strip()
     lines = ["[Interface]", f"PrivateKey = {priv}", f"ListenPort = {WG_PORT}", ""]
     for p in peers:
+        # Defence in depth. The control plane validates the key at ingest now,
+        # so a malformed one should never arrive — but `wg syncconf` is atomic
+        # and run with check=True, so a single bad [Peer] block would fail the
+        # sync for EVERY customer on this node. Skip the offender and carry the
+        # rest rather than dropping everyone. AllowedIPs is not interpolated
+        # blindly either: reconcile_routes only installs prefixes _in_mesh()
+        # accepts, so a hostile CIDR here cannot become a real route.
+        key = str(p.get("public_key") or "")
+        if not _is_wg_key(key):
+            log.warning("skipping peer with an invalid public key: %r", key[:16])
+            continue
         lines += [
             "[Peer]",
-            f"PublicKey = {p['public_key']}",
+            f"PublicKey = {key}",
+        ]
+        # The pre-shared key, when the control plane published one for this
+        # device. Validated the same way and for the same reason as the
+        # public key: it becomes a `PresharedKey =` line that `wg syncconf`
+        # parses as root, and the sync is atomic, so one malformed value
+        # would break peer sync for every customer on this node.
+        #
+        # A peer whose PSK is unusable is skipped ENTIRELY rather than
+        # configured without it. WireGuard refuses the handshake when one
+        # side has a PSK and the other does not, so writing the peer with no
+        # PresharedKey would produce a tunnel that comes up and never passes
+        # a packet — a silent failure for that customer. Leaving the peer out
+        # fails the same way but is visible in this log, which is the
+        # difference between a diagnosable fault and an unattributable one.
+        psk = str(p.get("preshared_key") or "")
+        if psk:
+            if not _is_wg_key(psk):
+                log.warning("skipping peer %s: malformed preshared key",
+                            key[:16])
+                del lines[-2:]
+                continue
+            lines.append(f"PresharedKey = {psk}")
+        lines += [
             f"AllowedIPs = {p['allowed_ips']}",
             "",
         ]
@@ -220,13 +401,20 @@ def reconcile_routes(peers: list[dict]) -> None:
     except FileNotFoundError:
         log.warning("no `ip` binary — cannot manage peer routes")
         return
+    no_v6 = False
     for dst in sorted(want - have):
+        if no_v6 and ":" in dst:
+            continue
         r = subprocess.run(_ip_cmd(dst) + ["route", "replace", dst, "dev",
                                            WG_IFACE, "proto", ROUTE_PROTO],
                            capture_output=True, text=True)
         if r.returncode != 0:
             log.warning("could not add route %s dev %s: %s",
                         dst, WG_IFACE, r.stderr.strip())
+            # On a host without IPv6 every one of these fails. With a
+            # thousand customers, trying them all again on each change held
+            # the next customer's tunnel up for seconds.
+            no_v6 = no_v6 or ":" in dst
     for dst in sorted(have - want):
         subprocess.run(_ip_cmd(dst) + ["route", "del", dst, "dev", WG_IFACE,
                                        "proto", ROUTE_PROTO],
@@ -333,6 +521,17 @@ def build_nft_ruleset(forwards: list[dict]) -> str:
             f"    udp dport {f['entry_port']} dnat {fam} to {f['exit_endpoint']}")
     lines += [
         "  }",
+        # The same redirect for the obfuscation relay, which runs on this node
+        # and so never passes through prerouting.
+        "  chain output {",
+        "    type nat hook output priority dstnat;",
+    ]
+    for f in forwards:
+        fam = _dnat_family(f["exit_endpoint"])
+        lines.append(f"    fib daddr type local udp dport {f['entry_port']} "
+                     f"dnat {fam} to {f['exit_endpoint']}")
+    lines += [
+        "  }",
         "  chain postrouting {",
         "    type nat hook postrouting priority srcnat;",
         # Masquerade exactly the connections prerouting just DNAT'd.
@@ -347,6 +546,23 @@ def build_nft_ruleset(forwards: list[dict]) -> str:
         # hide from it. `ct status dnat` selects precisely the forwarded
         # flows, whatever ports they landed on.
         "    ct status dnat masquerade",
+        "  }",
+        # An entry port nobody has been given yet. A client starts sending a
+        # few seconds before this node has fetched its rule, and if the kernel
+        # accepts that first packet it remembers the flow as "not translated".
+        # Every retry then matches the remembered flow instead of the new rule,
+        # so the tunnel never comes up. A dropped packet is not remembered.
+        # (Translated packets no longer carry this port when they get here.)
+        # Only NEW flows: the range overlaps the ports this node uses for its
+        # own lookups, and dropping by number alone loses a quarter of the
+        # replies to them.
+        "  chain unassigned {",
+        "    type filter hook input priority filter - 10;",
+        f"    ct state new udp dport {ENTRY_PORTS} drop",
+        "  }",
+        "  chain unassigned_local {",
+        "    type filter hook output priority filter - 10;",
+        f"    ct state new fib daddr type local udp dport {ENTRY_PORTS} drop",
         "  }",
         "}",
     ]
@@ -389,7 +605,11 @@ def reconcile_forwards(forwards: list[dict]) -> None:
 
 def do_exit_sync(state: dict) -> None:
     peers = fetch_peers()
-    h = hash(tuple(sorted((p["public_key"], p["allowed_ips"]) for p in peers)))
+    # The pre-shared key is part of what has to match. Left out, a device that
+    # re-registered with a different one (an app update that adds support, say)
+    # kept its old entry here and could never complete a handshake again.
+    h = hash(tuple(sorted((p["public_key"], p["allowed_ips"],
+                           p.get("preshared_key") or "") for p in peers)))
     if h != state.get("peers_hash"):
         reconcile_peers(peers)
         reconcile_routes(peers)
@@ -404,7 +624,7 @@ def do_entry_sync(state: dict) -> None:
         state["forwards_hash"] = h
 
 
-def heartbeat() -> None:
+def heartbeat() -> bool:
     """
     Tell the control plane we're alive. Best-effort; failures don't block sync.
 
@@ -421,11 +641,13 @@ def heartbeat() -> None:
         method="POST",
     )
     try:
-        urllib.request.urlopen(req, timeout=5).read()
+        _OPENER.open(req, timeout=5).read()
+        return True
     except Exception as e:
         # Warn, not debug: a heartbeat that never lands means the sweeper
         # eventually marks this node dead and traffic stops being routed here.
         log.warning("heartbeat failed: %s", e)
+        return False
 
 
 def next_interval() -> float:
@@ -450,12 +672,21 @@ def main():
     if role in ("exit", "both"):
         bootstrap_interface()
 
-    log.info("starting meshd: node=%s role=%s", NODE_ID, role)
+    # Name the transport. An operator who thinks the control channel is going
+    # over Tor and is wrong has the exact exposure this setting exists to
+    # remove, and nothing else on the box would tell them.
+    if CONTROL_PROXY:
+        log.info("starting meshd: node=%s role=%s control=via SOCKS5 %s (no direct fallback)",
+                 NODE_ID, role, CONTROL_PROXY)
+    else:
+        log.info("starting meshd: node=%s role=%s control=direct", NODE_ID, role)
     state: dict = {}
+    next_heartbeat = 0.0
 
     while True:
         try:
-            heartbeat()
+            if time.monotonic() >= next_heartbeat and heartbeat():
+                next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
             if role in ("exit", "both"):
                 do_exit_sync(state)
             if role in ("entry", "both"):

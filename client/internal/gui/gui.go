@@ -31,6 +31,7 @@ import (
 	"github.com/0trust/cli/internal/api"
 	"github.com/0trust/cli/internal/config"
 	"github.com/0trust/cli/internal/export"
+	"github.com/0trust/cli/internal/transport"
 	"github.com/0trust/cli/internal/wg"
 )
 
@@ -42,6 +43,23 @@ var appCSS []byte
 
 //go:embed assets/app.js
 var appJS []byte
+
+// The window this serves is a browser tab, and it had no icon: the browser
+// asked for /favicon.ico on every start, got a 404, and showed the generic
+// blank-page glyph on the one window that is the product. Generated from the
+// same geometry as the MSI icon and the .desktop SVG by
+// scripts/gen-favicon.py, so the mark cannot drift between the four places
+// it appears.
+//
+//go:embed assets/favicon.png
+var faviconPNG []byte
+
+// The chart the route is drawn on. Byte-identical to web/map.svg — the site
+// draws the same three cities — and test_site.py fails if they drift, because
+// the city coordinates in app.js are positions in this file's viewBox.
+//
+//go:embed assets/map.svg
+var mapSVG []byte
 
 // The brand faces, embedded rather than fetched.
 //
@@ -67,6 +85,14 @@ func mustSub(f embed.FS, dir string) fs.FS {
 
 const ListenAddr = "127.0.0.1:51827"
 
+// maxRequestBytes caps every JSON body this server will read. Three handlers
+// already had it and five did not, which is the shape of an inconsistency
+// that gets noticed the day one of the five is the one being driven: the
+// largest legitimate body here is a device pubkey and a region code. Nothing
+// downstream needs its own bound — config.NormalizeToken is handed a value
+// that has already passed through this.
+const maxRequestBytes = 4096
+
 // Serve starts the GUI server and (optionally) opens the browser. Blocks
 // until the user kills the process or the server exits.
 // alreadyServing reports whether the thing holding our port is another copy of
@@ -86,6 +112,11 @@ func Serve(openBrowser bool) error {
 	mux.HandleFunc("/", handleIndex)
 	mux.HandleFunc("/app.css", handleCSS)
 	mux.HandleFunc("/app.js", handleJS)
+	// Both names: the <link> in index.html points at the PNG, and a browser
+	// asks for /favicon.ico regardless of what the document declares.
+	mux.HandleFunc("/favicon.png", handleFavicon)
+	mux.HandleFunc("/favicon.ico", handleFavicon)
+	mux.HandleFunc("/map.svg", handleMap)
 	// Served straight out of the embedded FS; the paths in faces.css are
 	// /fonts/<file>, the same shape the website uses.
 	mux.Handle("/fonts/", http.StripPrefix("/fonts/",
@@ -105,6 +136,9 @@ func Serve(openBrowser bool) error {
 	mux.HandleFunc("/api/trial", handleTrial)
 	mux.HandleFunc("/api/config", handleConfig)
 	mux.HandleFunc("/api/killswitch", handleKillSwitch)
+	mux.HandleFunc("/api/obfuscate", handleObfuscate)
+	mux.HandleFunc("/api/topup", handleTopup)
+	mux.HandleFunc("/api/topup/status", handleTopupStatus)
 
 	srv := &http.Server{
 		Addr:         ListenAddr,
@@ -168,9 +202,28 @@ func withSameOrigin(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// JSON endpoints: enforce Host header is localhost
+		// JSON endpoints: the Host header has to name loopback EXACTLY.
+		//
+		// This was a prefix test, and a prefix test is not a host test:
+		// `strings.HasPrefix(host, "localhost")` accepts
+		// "localhost.evil.example". That is the whole DNS-rebinding attack.
+		// An attacker registers such a name, serves a page from it, lets the
+		// record rebind to 127.0.0.1, and the page is then SAME-ORIGIN with
+		// this server. A same-origin GET carries no Origin header, so the
+		// check below never fires, and /api/devices, /api/notices and
+		// /api/state answer GET — handing any web page the customer visits
+		// their device list, mesh IPs and subscription state.
+		//
+		// Exact matching closes it: "localhost" cannot be pointed anywhere
+		// (the OS resolves it), and "127.0.0.1" is a literal address that
+		// never goes near DNS. Any other name that resolves to loopback now
+		// fails here, before anything reads state.
 		host := r.Host
-		if !(strings.HasPrefix(host, "127.0.0.1") || strings.HasPrefix(host, "localhost")) {
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -203,6 +256,21 @@ func handleCSS(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(appCSS)
 }
 
+func handleFavicon(w http.ResponseWriter, r *http.Request) {
+	// Served as PNG under both names. Every browser this GUI runs in reads a
+	// PNG offered at /favicon.ico perfectly well — the extension is a
+	// convention, the Content-Type is what decides.
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "max-age=86400")
+	_, _ = w.Write(faviconPNG)
+}
+
+func handleMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "max-age=86400")
+	_, _ = w.Write(mapSVG)
+}
+
 func handleJS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	_, _ = w.Write(appJS)
@@ -232,14 +300,16 @@ type StateView struct {
 	// No omitempty on the counts: zero devices is a real, displayable answer,
 	// and omitting it made a brand-new account render "—" as though the load
 	// had failed.
-	DeviceCount  int    `json:"device_count"`
-	Plan         string `json:"plan,omitempty"` // trial | paid
-	MaxDevices   int    `json:"max_devices"`
-	TunnelUp     bool   `json:"tunnel_up"`
-	Multihop     bool   `json:"multihop"`
-	EntryRegion  string `json:"entry_region,omitempty"`
-	ExitRegion   string `json:"exit_region,omitempty"`
-	HopExpiresAt int64  `json:"hop_expires_at,omitempty"`
+	DeviceCount int    `json:"device_count"`
+	Plan        string `json:"plan,omitempty"` // trial | paid
+	MaxDevices  int    `json:"max_devices"`
+	TunnelUp    bool   `json:"tunnel_up"`
+	// TunnelUp is the interface; TunnelLive is a node that has answered it
+	// recently. Only the second one means traffic is getting through.
+	TunnelLive  bool   `json:"tunnel_live"`
+	Multihop    bool   `json:"multihop"`
+	EntryRegion string `json:"entry_region,omitempty"`
+	ExitRegion  string `json:"exit_region,omitempty"`
 	// Entry and exit are one machine. The routing is real; the privacy
 	// property multi-hop exists for is not, and the page must say so.
 	SameHost bool `json:"same_host"`
@@ -247,6 +317,13 @@ type StateView struct {
 	// would draw it "off" whatever the real setting is.
 	KillSwitch          bool `json:"kill_switch"`
 	KillSwitchSupported bool `json:"kill_switch_supported"`
+	// Obfuscate is the SETTING; RelayActive is the FACT. They differ
+	// whenever the node the customer landed on runs no relay, and the page
+	// must render the fact — someone reading "obfuscated" while sending
+	// plain WireGuard is the worst outcome this feature has.
+	Obfuscate   bool   `json:"obfuscate"`
+	RelayActive bool   `json:"relay_active"`
+	Transport   string `json:"transport"`
 }
 
 // The browser polls /api/state every 3s to keep the tunnel indicator live.
@@ -293,20 +370,23 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view := StateView{
-		LoggedIn:     st.Token != "",
-		APIBase:      st.APIBase,
-		TunnelUp:     wg.IsUp(),
-		Multihop:     st.ExitRegion != "",
-		SameHost:     st.SameHost,
-		EntryRegion:  st.EntryRegion,
-		ExitRegion:   st.ExitRegion,
-		HopExpiresAt: st.ExpiresAt,
+		LoggedIn:    st.Token != "",
+		APIBase:     st.APIBase,
+		TunnelUp:    wg.IsUp(),
+		TunnelLive:  wg.Live(),
+		Multihop:    st.ExitRegion != "",
+		SameHost:    st.SameHost,
+		EntryRegion: st.EntryRegion,
+		ExitRegion:  st.ExitRegion,
 
 		KillSwitch:          st.KillSwitch,
 		KillSwitchSupported: wg.KillSwitchSupported(),
+		Obfuscate:           st.Obfuscate,
+		RelayActive:         transport.Running(st),
+		Transport:           transport.Short(st),
 	}
 	if st.Token != "" {
-		view.Token = maskToken(st.Token)
+		view.Token = config.MaskToken(st.Token)
 		// Best-effort status fetch; don't fail the whole call if API is down
 		c := api.New(st.APIBase, st.Token)
 		if s := cachedStatus(c, r.URL.Query().Get("refresh") == "1"); s != nil {
@@ -334,13 +414,14 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body loginReq
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes)).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json")
 		return
 	}
-	token := strings.ToUpper(strings.TrimSpace(body.Token))
-	if !validToken(token) {
-		writeErr(w, 400, "token must be XXXX-XXXX-XXXX-XXXX")
+	token, ok := config.NormalizeToken(body.Token)
+	if !ok {
+		writeErr(w, 400, "that is not an account token — it must be the 16 "+
+			"characters you were issued (XXXX-XXXX-XXXX-XXXX)")
 		return
 	}
 
@@ -348,7 +429,26 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 	st.Token = token
 	c := api.New(st.APIBase, token)
 	if _, err := c.Status(); err != nil {
-		writeErr(w, 401, "token rejected by server")
+		// "Rejected" is a claim about what the server decided, so only say it
+		// when a server actually decided something. Every error used to land
+		// here as a 401 — a control plane that does not resolve, refuses the
+		// connection or times out was reported as a bad token, which sends
+		// the customer to re-read a token that was fine and says nothing
+		// about the address the client is really talking to.
+		var apiErr *api.APIError
+		if errors.As(err, &apiErr) {
+			if apiErr.Status == http.StatusUnauthorized ||
+				apiErr.Status == http.StatusForbidden {
+				writeErr(w, 401, "token rejected by server")
+			} else {
+				writeErr(w, 502, fmt.Sprintf(
+					"control plane at %s answered HTTP %d",
+					st.APIBase, apiErr.Status))
+			}
+			return
+		}
+		writeErr(w, 502, fmt.Sprintf(
+			"could not reach the control plane at %s (%v)", st.APIBase, err))
 		return
 	}
 	if err := st.Save(); err != nil {
@@ -366,9 +466,10 @@ func handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "POST only")
 		return
 	}
-	if wg.IsUp() {
-		_ = wg.Down()
+	if st, err := config.Load(); err == nil {
+		transport.Stop(st)
 	}
+	_ = wg.Down()
 	if err := config.Clear(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -394,7 +495,7 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body connectReq
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes)).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json")
 		return
 	}
@@ -440,10 +541,15 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(resp.Peers) == 0 {
+		writeErr(w, 502, "the service returned no node to connect to")
+		return
+	}
+
 	st.InterfaceIP = resp.InterfaceIP
+	st.InterfaceIP6 = resp.InterfaceIP6
 	st.EntryRegion = body.Region
 	st.ExitRegion = body.ExitRegion
-	st.ExpiresAt = resp.ExpiresAt
 	// Every other client honours this; the window was the one surface that
 	// went on claiming the exit never sees your IP on a deployment where
 	// entry and exit are the same machine.
@@ -453,27 +559,40 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6, resp.DNS, resp.Peers,
-		wg.OptionsFor(st.KillSwitch)...)
-	if _, err := wg.WriteConfig(cfg); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if err := wg.Up(); err != nil {
+	// Same decision the CLI makes, from the same code — the window
+	// reimplementing it is how a surface ends up quietly ignoring a setting
+	// the customer turned on.
+	tr := transport.Apply(st, resp)
+	if err := st.Save(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 
-	endpoint := ""
-	if len(resp.Peers) > 0 {
-		endpoint = resp.Peers[0].Endpoint
+	if _, err := wg.Apply(transport.Config(st, resp, tr)); err != nil {
+		writeErr(w, 500, err.Error())
+		return
 	}
+	// An interface that exists is not a tunnel that works. The command line
+	// has always waited for the node to answer before saying "connected".
+	hs, hsErr := wg.WaitForHandshake(wg.HandshakeTimeout)
+	if hsErr == nil && hs.IsZero() {
+		writeErr(w, 504, "The node did not answer, so nothing is getting through. "+
+			"Your traffic is blocked rather than exposed. Try another region, "+
+			"or disconnect to get back online.")
+		return
+	}
+
+	endpoint := resp.Peers[0].Endpoint
 	writeJSON(w, 200, map[string]any{
 		"ok":         true,
 		"multihop":   resp.Multihop,
 		"entry_node": resp.EntryNode,
 		"exit_node":  resp.ExitNode,
 		"endpoint":   endpoint,
+		// What the transport actually is, and why, so the page can show a
+		// customer who asked for obfuscation and did not get it.
+		"obfuscated":      tr.Active,
+		"transport_notes": tr.Notes,
 	})
 }
 
@@ -488,6 +607,13 @@ func handleDisconnect(w http.ResponseWriter, r *http.Request) {
 	if err := checkRoot(); err != nil {
 		writeErr(w, 403, err.Error())
 		return
+	}
+	// The relay is a separate process; taking the interface down does not
+	// stop it. Stop it first and unconditionally, for the same reason
+	// `0trust disconnect` does.
+	if st, err := config.Load(); err == nil {
+		transport.Stop(st)
+		_ = st.Save()
 	}
 	if err := wg.Down(); err != nil {
 		writeErr(w, 500, err.Error())
@@ -526,28 +652,28 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	st.ExpiresAt = resp.ExpiresAt
+	st.SameHost = resp.SameHost
+	tr := transport.Apply(st, resp)
 	if err := st.Save(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 
-	cfg := wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6, resp.DNS, resp.Peers,
-		wg.OptionsFor(st.KillSwitch)...)
+	cfg := transport.Config(st, resp, tr)
 	if wg.IsUp() {
-		if err := wg.SyncConfig(cfg); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		_, err = wg.Apply(cfg)
 	} else {
-		_, _ = wg.WriteConfig(cfg)
+		_, err = wg.WriteConfig(cfg)
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
 	}
 
 	writeJSON(w, 200, map[string]any{
 		"ok":         true,
 		"entry_node": resp.EntryNode,
 		"exit_node":  resp.ExitNode,
-		"expires_at": resp.ExpiresAt,
 	})
 }
 
@@ -565,7 +691,7 @@ func handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body exportReq
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes)).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json")
 		return
 	}
@@ -666,7 +792,7 @@ func handleNoticeRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req noticeReadReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == 0 {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes)).Decode(&req); err != nil || req.ID == 0 {
 		writeErr(w, 400, "which notice?")
 		return
 	}
@@ -698,7 +824,7 @@ func handleRemoveDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req removeReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Pubkey == "" {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes)).Decode(&req); err != nil || req.Pubkey == "" {
 		writeErr(w, 400, "pubkey required")
 		return
 	}
@@ -721,11 +847,9 @@ func handleRemoveDevice(w http.ResponseWriter, r *http.Request) {
 	// no longer resolves it, so keeping it would make the next connect look
 	// like a stranger's key. Drop it and tear the tunnel down.
 	if req.Pubkey == st.PublicKey {
-		if wg.IsUp() {
-			_ = wg.Down()
-		}
+		_ = wg.Down()
 		st.PrivateKey, st.PublicKey, st.InterfaceIP = "", "", ""
-		st.EntryRegion, st.ExitRegion, st.ExpiresAt = "", "", 0
+		st.EntryRegion, st.ExitRegion = "", ""
 		if err := st.Save(); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -808,7 +932,7 @@ func handleTrial(w http.ResponseWriter, r *http.Request) {
 	}
 
 	base := strings.TrimRight(st.APIBase, "/")
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: api.Transport}
 
 	resp, err := client.Get(base + "/api/v1/trial/challenge")
 	if err != nil {
@@ -882,7 +1006,7 @@ func handleKillSwitch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes)).Decode(&body); err != nil {
 		writeErr(w, 400, "malformed request")
 		return
 	}
@@ -906,6 +1030,118 @@ func handleKillSwitch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleTopup opens an invoice that extends the account.
+//
+// Every surface showed the renewal warning and none of them could act on it:
+// the notice said to run `0trust topup`, which did not exist, and the window
+// offered nothing at all. A customer who saw "your subscription ends in three
+// days" in this app had no way to do anything about it from here.
+func handleTopup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, 405, "POST only")
+		return
+	}
+	var body struct {
+		Months   int    `json:"months"`
+		Currency string `json:"currency"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes)).Decode(&body); err != nil {
+		writeErr(w, 400, "malformed request")
+		return
+	}
+	st, err := config.Load()
+	if err != nil || st.Token == "" {
+		writeErr(w, 401, "not logged in")
+		return
+	}
+	c := api.New(st.APIBase, st.Token)
+	inv, err := c.Topup(api.TopupReq{Months: body.Months, Currency: body.Currency})
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	// The invoice exists either way; a failure to render the payment details
+	// must not read as a failure to create it, or the customer opens another.
+	methods, mErr := c.PaymentMethods(inv.InvoiceID)
+	out := map[string]any{
+		"ok": true, "invoice_id": inv.InvoiceID,
+		"amount_usd": inv.AmountUSD, "checkout_url": inv.CheckoutURL,
+	}
+	if mErr == nil {
+		out["methods"] = methods.Methods
+		if methods.CheckoutURL != "" {
+			out["checkout_url"] = methods.CheckoutURL
+		}
+	} else {
+		out["methods_error"] = mErr.Error()
+	}
+	invalidateStatus()
+	writeJSON(w, 200, out)
+}
+
+// handleTopupStatus polls one invoice. Separate from handleTopup so that
+// checking on a payment cannot open a second one — the mistake is easy to
+// make and costs the customer real money to unmake.
+func handleTopupStatus(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("invoice")
+	if id == "" {
+		writeErr(w, 400, "invoice required")
+		return
+	}
+	st, err := config.Load()
+	if err != nil || st.Token == "" {
+		writeErr(w, 401, "not logged in")
+		return
+	}
+	s, err := api.New(st.APIBase, st.Token).PaymentStatus(id)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	// A settled invoice changes the account's expiry, and the status card
+	// caches for a minute — drop it so the page shows the new date.
+	if strings.EqualFold(s.Status, "settled") || strings.EqualFold(s.Status, "paid") {
+		invalidateStatus()
+	}
+	writeJSON(w, 200, map[string]any{
+		"status": s.Status, "confirmations": s.Confirmations,
+		"required": s.Required,
+	})
+}
+
+// handleObfuscate flips the persisted obfuscation setting.
+//
+// Like the kill switch it does not touch a live tunnel: the transport is
+// chosen when the tunnel is built, and swapping it under a running
+// connection means tearing the interface down. The page says "next connect"
+// and that is the truth.
+func handleObfuscate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, 405, "POST only")
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes)).Decode(&body); err != nil {
+		writeErr(w, 400, "malformed request")
+		return
+	}
+	st, err := config.Load()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	st.Obfuscate = body.Enabled
+	if err := st.Save(); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "obfuscate": st.Obfuscate, "applies": "next connect",
+	})
+}
+
 // handleConfig passes the control plane's public config through to the page.
 //
 // The trial length is an operator setting, so the GUI cannot hardcode it in
@@ -918,7 +1154,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	base := strings.TrimRight(st.APIBase, "/")
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: api.Transport}
 	resp, err := client.Get(base + "/api/v1/config")
 	if err != nil {
 		writeErr(w, 502, "could not reach the server: "+err.Error())
@@ -957,31 +1193,6 @@ func checkRoot() error {
 		return errors.New("connect/disconnect/rotate need root — start the GUI with sudo")
 	}
 	return nil
-}
-
-func validToken(t string) bool {
-	if len(t) != 19 {
-		return false
-	}
-	for i, ch := range t {
-		if i == 4 || i == 9 || i == 14 {
-			if ch != '-' {
-				return false
-			}
-			continue
-		}
-		if !strings.ContainsRune("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", ch) {
-			return false
-		}
-	}
-	return true
-}
-
-func maskToken(t string) string {
-	if len(t) < 9 {
-		return t
-	}
-	return t[:4] + "-****-****-" + t[len(t)-4:]
 }
 
 func openInBrowser(url string) {

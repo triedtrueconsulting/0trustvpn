@@ -121,26 +121,39 @@ check go-fmt "client is gofmt clean" -- bash -c '
     out=$(cd client && gofmt -l .)
     [ -z "$out" ] || { echo "needs gofmt:"; echo "$out"; exit 1; }'
 
-check go-crosscompile "all six release targets build" -- bash -c '
+check go-crosscompile "all seven release targets build" -- bash -c '
     cd client
-    for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 \
+    for p in linux/amd64 linux/arm64 linux/armv6 darwin/amd64 darwin/arm64 \
              windows/amd64 windows/arm64; do
         os=${p%/*}; arch=${p#*/}; ext=""
         [ "$os" = "windows" ] && ext=".exe"
-        CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+        goarch=$arch; [ "$arch" = "armv6" ] && goarch=arm
+        CGO_ENABLED=0 GOOS=$os GOARCH=$goarch GOARM=6 go build -trimpath \
             -ldflags "-s -w" -o "dist/0trust-$os-$arch$ext" ./cmd/0trust || exit 1
     done'
 
-check deb-package ".deb builds for amd64 + arm64" -- bash -c '
+check deb-package ".deb builds for amd64 + arm64 + armhf" -- bash -c '
     command -v dpkg-deb >/dev/null || exit 77
     # Self-contained: go-crosscompile normally leaves these behind, but a
     # filtered run (./scripts/validate.sh deb) starts from an empty dist/.
     if [ ! -f client/dist/0trust-linux-amd64 ] \
-    || [ ! -f client/dist/0trust-linux-arm64 ]; then
+    || [ ! -f client/dist/0trust-linux-arm64 ] \
+    || [ ! -f client/dist/0trust-linux-armv6 ]; then
         make -C client linux >/dev/null || exit 1
     fi
     ./installer/linux/deb/build.sh >/dev/null || exit 1
-    [ "$(ls installer/linux/deb/out/*.deb 2>/dev/null | wc -l)" -eq 2 ]'
+    [ "$(ls installer/linux/deb/out/*.deb 2>/dev/null | wc -l)" -eq 3 ]'
+
+check rpm-arch-packages ".rpm and Arch packages build" -- bash -c '
+    # nfpm comes from the Go module proxy; no network is not a failure here.
+    ( cd /tmp && go run "$(sed -n "s/^NFPM=//p" "$OLDPWD/installer/linux/nfpm/build.sh")" \
+        --version >/dev/null 2>&1 ) || exit 77
+    if [ ! -f client/dist/0trust-linux-amd64 ] \
+    || [ ! -f client/dist/0trust-linux-arm64 ]; then
+        make -C client linux >/dev/null || exit 1
+    fi
+    ./installer/linux/nfpm/build.sh >/dev/null || exit 1
+    [ "$(ls installer/linux/nfpm/out/ | wc -l)" -eq 3 ]'
 
 # ----------------------------------------------------------------------------
 # Control plane
@@ -161,6 +174,58 @@ if bad:
 check api-smoke "control plane end-to-end" -- bash -c "
     \"$PY\" -c 'import fastapi' >/dev/null 2>&1 || exit 77
     \"$PY\" api/smoke_test.py"
+
+# The only check here whose result can change without anyone touching the
+# repository, and that is the point: a pin that was current when it was
+# written becomes a CVE on somebody else's schedule, and nothing else in this
+# battery would ever notice. fastapi==0.115.0 resolved starlette 0.38.6, which
+# by the time anyone looked carried nine advisories.
+#
+# Audits api/requirements.txt — what actually reaches the control plane — not
+# the dev extras. Skips rather than fails when pip-audit is missing or the
+# advisory database is unreachable, so an offline machine reports "no opinion"
+# instead of a false alarm. A FAIL here means a real advisory against a
+# version we ship: read it, and bump the pin.
+check deps-audit "runtime deps carry no known advisories" -- bash -c '
+    command -v pip-audit >/dev/null 2>&1 || exit 77
+    out=$(pip-audit -r api/requirements.txt --progress-spinner off 2>&1) || true
+    case "$out" in
+        *"No known vulnerabilities found"*) exit 0 ;;
+        *"known vulnerabilit"*) echo "$out"; exit 1 ;;
+        *) echo "advisory database unreachable"; exit 77 ;;
+    esac'
+
+# The same question for the Go client. deps-audit above covered Python and
+# nothing else, so the client went on being built with go1.24.7 after that
+# line left support, and every binary carried 38 standard-library advisories
+# that govulncheck traces as REACHABLE from our code — crypto/tls,
+# crypto/x509, net/http: the path the client uses to reach the control plane.
+#
+# Run with the toolchain go.mod pins first on PATH. govulncheck asks `go` for
+# its version from outside the module, where the toolchain line does not
+# apply, and against a newer standard library that makes it fail to load —
+# which is why a load error here is a FAIL, not a skip. Treating it as a
+# skip would have skipped forever while looking like coverage. Only a missing
+# tool or an unreachable advisory database is an honest 77.
+check go-vulns "Go client carries no reachable known vulnerabilities" -- bash -c '
+    cd client || exit 1
+    gr=$(go env GOROOT 2>/dev/null) || exit 77
+    export PATH="$gr/bin:$(go env GOPATH)/bin:$PATH"
+    command -v govulncheck >/dev/null 2>&1 || exit 77
+    out=$(govulncheck ./... 2>&1); rc=$?
+    case $rc in
+        0) exit 0 ;;
+        3) echo "$out" | tail -40; exit 1 ;;
+    esac
+    case "$out" in
+        *"dial tcp"*|*"no such host"*|*"connection refused"*|*"i/o timeout"*)
+            echo "advisory database unreachable"; exit 77 ;;
+    esac
+    echo "govulncheck could not complete — this is not a pass:"
+    echo "$out" | tail -15
+    echo "(if it is a load error: rebuild govulncheck with the pinned toolchain,"
+    echo " GOTOOLCHAIN=$(go env GOVERSION) go install golang.org/x/vuln/cmd/govulncheck@latest)"
+    exit 1'
 
 # Boots the real stack — control plane, meshd, the compiled client — and
 # drives it. Slower than the rest of the battery put together and worth it:
@@ -229,6 +294,144 @@ if bad:
 check swift-structure "Swift sources are structurally sound" -- \
     ./mobile/ios/syntax-check.sh
 
+# Font.custom does not fail on an unresolvable PostScript name — it quietly
+# substitutes the system font. So a rename in Theme.swift, a face missing from
+# UIAppFonts, or a file whose internal name is not what it is called on disk
+# all ship an app that builds, launches and connects and simply looks wrong.
+# This is the only thing that would catch it before a human noticed.
+check ios-fonts "bundled iOS faces are the ones the app asks for" -- \
+    ./mobile/ios/fetch-fonts.sh --check
+
+# The sitemap names URLs nginx has to route, and the structured data restates
+# prices that live in api/main.py's PRICING. Both are generated for that
+# reason; these two checks are what makes "generated" mean something rather
+# than "generated once, in March".
+check seo-sitemap "sitemap.xml covers the routed pages and is current" -- \
+    ./scripts/gen-sitemap.py --check
+check seo-jsonld "structured data matches the pages and the API's prices" -- \
+    ./scripts/gen-seo.py --check
+check seo-i18n "the /es /de /fr pages are current with their template and prices" -- \
+    ./scripts/gen-i18n.py --check
+
+# The vendored third-party JS is served from our own domain, into every
+# visitor's browser, and its integrity rested on a script nothing ran:
+# vendor-third-party.sh had a working --check-only mode and no gate above it.
+# A file edited in place, or a hash that drifted from the manifest, went
+# unnoticed. --check-only makes no network request.
+check vendor-integrity "vendored third-party JS matches its pinned hashes" -- \
+    ./scripts/vendor-third-party.sh --check-only
+
+# Secrets, in HISTORY and not just the tree.
+#
+# test_audit.py already refuses an extended key in the working tree, and that
+# check was green for months over a history containing two of them: a key
+# committed once and deleted in the next commit stays in the pack and is
+# handed to everyone who clones. For an extended public key there is no
+# recovery — it cannot be rotated, only outrun by moving the funds.
+#
+# The built-in pass has no dependencies so it cannot silently not run;
+# gitleaks adds breadth when installed. Exposures already registered in
+# scripts/secret-scan.known are reprinted as outstanding, not waved through.
+check secret-scan "no new secrets in the tree or in git history" -- \
+    ./scripts/secret-scan.sh
+
+# Static analysis against this codebase's own documented bug classes, not a
+# generic pack: semgrep.dev is unreachable from the build environment, and
+# the local rules know things a generic pack does not — that a blocking call
+# in an `async def` is an invariant here, that this product fails closed on
+# TLS rather than open. Every rule is mutation-tested; tests/sast/ztv.yml
+# says so and names the two ways the SQL rule was dead on arrival.
+# Skips when semgrep is absent: the tool genuinely is not there. That is a
+# different thing from the SKIP-as-a-pass this project has been bitten by,
+# where the component WAS present and only our config was missing.
+check sast "no async-blocking, unbound SQL, or fail-open TLS" -- bash -c '
+    command -v semgrep >/dev/null 2>&1 || exit 77
+    j=$(mktemp); trap "rm -f $j" EXIT
+    semgrep --metrics=off --config tests/sast/ztv.yml --json -o "$j" \
+            api proxy wireguard btcpay canary support >/dev/null 2>&1 || true
+    # Report the findings, not semgrep is own run summary: a gate whose
+    # failure output does not name the file and line is one the next person
+    # re-runs by hand to find out what it meant.
+    python3 - "$j" <<"PYEOF"
+import json, sys
+try:
+    rows = json.load(open(sys.argv[1]))["results"]
+except Exception as e:
+    print("semgrep produced no parseable report:", e); sys.exit(1)
+for r in rows:
+    print("  %s:%s  [%s]" % (r["path"], r["start"]["line"],
+                             r["check_id"].split(".")[-1]))
+    print("      " + " ".join(r["extra"]["message"].split())[:140])
+sys.exit(1 if rows else 0)
+PYEOF
+'
+
+# The GUI's favicon is generated from the same geometry as the MSI icon and
+# the .desktop SVG, then committed. A committed generated file drifts from its
+# generator the moment someone edits one of them.
+# A .ps1 with no BOM is read as Windows-1252 by Windows PowerShell 5.1, and a
+# UTF-8 em-dash becomes three CP1252 characters ending in 0x94 — a smart
+# double quote, which PowerShell accepts as a STRING DELIMITER. So every
+# non-ASCII character silently injects a quote. build.ps1 carried four and
+# parsed only because four is even; a fifth comment with an em-dash in it
+# broke the whole file, and the parse errors pointed at a correct line 80
+# lines further down. ASCII only, and the gate is what makes that stick.
+# xml-parse proves the .wxs is well-formed XML. It says nothing about whether
+# WiX will accept it, and WiX has rules XML does not: an identifier must begin
+# with a letter or an underscore. This product's name begins with a digit, so
+# every Id derived from it - 0trustIcon, 0trustExe, 0trustGuiShortcut - was
+# illegal, and the file had never been compiled, because compiling it needs a
+# Windows host. Eight errors on the operator's first real build.
+check wix-identifiers "MSI identifiers are ones WiX will accept" -- \
+    "$PY" -c '
+import os, re, sys
+import xml.etree.ElementTree as ET
+LEGAL = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+# Media/@Id is a numeric DiskId, not an identifier.
+SKIP_ID_ON = {"Media"}
+# Attributes that hold or reference an identifier.
+REF_ATTRS = ("Icon", "Directory")
+bad = []
+for f in open(os.environ["VALIDATE_FILES"]).read().splitlines():
+    if not f.endswith(".wxs"):
+        continue
+    for el in ET.parse(f).iter():
+        tag = el.tag.rsplit("}", 1)[-1]
+        v = el.get("Id")
+        if v is not None and tag not in SKIP_ID_ON and not LEGAL.match(v):
+            bad.append("%s: <%s Id=\"%s\">" % (f, tag, v))
+        for a in REF_ATTRS:
+            v = el.get(a)
+            if v is not None and not v.startswith("[") and not LEGAL.match(v):
+                bad.append("%s: <%s %s=\"%s\">" % (f, tag, a, v))
+if bad:
+    print("WiX identifiers must start with a letter or underscore:")
+    print("\n".join(bad))
+    sys.exit(1)
+'
+
+check ps1-ascii "PowerShell sources are ASCII, so CP1252 cannot inject quotes" -- \
+    "$PY" -c '
+import os, sys
+bad = []
+for f in open(os.environ["VALIDATE_FILES"]).read().splitlines():
+    if not f.endswith(".ps1"):
+        continue
+    raw = open(f, "rb").read()
+    if raw[:3] == b"\xef\xbb\xbf":
+        continue          # a BOM makes PowerShell read it as UTF-8
+    for n, line in enumerate(raw.split(b"\n"), 1):
+        if any(b > 127 for b in line):
+            bad.append("%s:%d: %s" % (f, n, line.decode("utf-8", "replace")[:70]))
+if bad:
+    print("non-ASCII in a BOM-less .ps1 (CP1252 turns these into quotes):")
+    print("\n".join(bad[:20]))
+    sys.exit(1)
+'
+
+check gui-favicon "the GUI favicon matches its generator" -- \
+    ./scripts/gen-favicon.py --check
+
 check json-parse "every .json parses" -- "$PY" -c '
 import json, os, sys
 bad = []
@@ -270,6 +473,13 @@ check regions-current "only zur/rey/buc appear as regions" -- bash -c '
 # because the check itself died.
 check pipefail-head "no pipeline can die of SIGPIPE under pipefail" -- \
     "$PY" "$REPO_DIR/tests/lint/no-sigpipe-head.py"
+
+# A diagnosis that names a command the CLI does not have is worse than no
+# diagnosis: it reads as a fix. sweep.py shipped `0trust topup` before the
+# subcommand existed, and the path-MTU probe nearly shipped `--mtu` the same
+# way, within minutes of being written.
+check advice-resolves "every command the CLI advises actually exists" -- \
+    "$PY" "$REPO_DIR/tests/lint/advice-resolves.py"
 
 # Our API clients authenticate with X-Account-Token; the token IS the
 # credential and there is no OAuth anywhere in this product. Scoped to

@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VPN for Linux: Command Line, Kill Switch, No Account Email</title>
+<meta name="description" content="A WireGuard VPN for Linux with a real command line: packages for Debian, Ubuntu, Fedora, openSUSE, Arch and Raspberry Pi, a kill switch, no email to sign up.">
+<link rel="canonical" href="https://0trustvpn.com/linux-vpn">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="0trustvpn">
+<meta property="og:locale" content="en">
+<meta property="og:title" content="VPN for Linux: Command Line, Kill Switch, No Account Email">
+<meta property="og:description" content="A WireGuard VPN for Linux with a real command line: packages for Debian, Ubuntu, Fedora, openSUSE, Arch and Raspberry Pi, a kill switch, no email to sign up.">
+<meta property="og:url" content="https://0trustvpn.com/linux-vpn">
+<meta property="og:image" content="https://0trustvpn.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="0trustvpn — encrypted mesh VPN">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="VPN for Linux: Command Line, Kill Switch, No Account Email">
+<meta name="twitter:description" content="A WireGuard VPN for Linux with a real command line: packages for Debian, Ubuntu, Fedora, openSUSE, Arch and Raspberry Pi, a kill switch, no email to sign up.">
+<meta name="twitter:image" content="https://0trustvpn.com/og.png">
+<!-- SEO:JSONLD -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebPage",
+      "@id": "https://0trustvpn.com/linux-vpn#webpage",
+      "url": "https://0trustvpn.com/linux-vpn",
+      "name": "VPN for Linux: Command Line, Kill Switch, No Account Email",
+      "description": "A WireGuard VPN for Linux with a real command line: packages for Debian, Ubuntu, Fedora, openSUSE, Arch and Raspberry Pi, a kill switch, no email to sign up.",
+      "isPartOf": {
+        "@id": "https://0trustvpn.com/#website"
+      },
+      "publisher": {
+        "@id": "https://0trustvpn.com/#organization"
+      },
+      "inLanguage": "en",
+      "breadcrumb": {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "Home",
+            "item": "https://0trustvpn.com/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "VPN for Linux: Command Line, Kill Switch, No Account Email"
+          }
+        ]
+      }
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "https://0trustvpn.com/linux-vpn#faq",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Does the VPN have a kill switch on Linux?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. It uses iptables rules to block traffic that is not going through the tunnel, and it stays on for later connections until you pass --no-kill-switch . It also blocks your local network, so printers and file servers stop responding while it is on. Think about that before you turn it on over SSH, because it can cut off your own session."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can I run it on a server or a Raspberry Pi?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. No desktop is needed, and there are 64-bit and 32-bit ARM packages. Connecting moves all of the machine’s traffic into the tunnel, though, so an SSH session from outside your network may drop. Do it the first time from a console you can reach another way."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Do I have to use your client?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. sudo 0trust export writes a standard WireGuard config file that the ordinary WireGuard tools can use. You lose the kill switch and the check that the server really answered."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How do I check the download is genuine?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Every file on the download page is covered by one checksum list, and that page shows how to check the list’s PGP signature. The packages are not signed individually, and zypper will tell you so."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What does it cost?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "The trial is free for one week , with no card and no email. After that you buy time by the month, and nothing renews by itself. The current prices are on the home page ."
+          }
+        }
+      ]
+    }
+  ]
+}
+</script>
+<!-- /SEO:JSONLD -->
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/favicon.svg">
+<link rel="stylesheet" href="/fonts/faces.css">
+<link rel="stylesheet" href="/site.css">
+<style>
+  .steps li { padding-left: 4px; }
+</style>
+</head>
+<body class="has-sitenav">
+
+<nav class="sitenav">
+  <a class="sitenav-skip" href="#content">Skip to content</a>
+  <a class="sitenav-brand" href="/"><span class="zero">0</span><span>trustvpn</span></a>
+  <span class="sitenav-crumb">/ linux</span>
+  <div class="sitenav-links">
+    <a href="/#how">How it works</a>
+    <a href="/#jurisdictions">Jurisdictions</a>
+    <a href="/#pricing">Pricing</a>
+    <a href="/audit">Audit</a>
+    <a href="/download">Download</a>
+    <a href="/status">Status</a>
+    <a href="/help">Help</a>
+    <a href="/proxy">Free proxy</a>
+  </div>
+  <a class="sitenav-cta" href="/trial">Free trial</a>
+</nav>
+<main id="content" tabindex="-1">
+  <h1>A VPN for Linux that starts at the command line</h1>
+  <p class="sub">Packages for Debian, Ubuntu, Fedora, openSUSE, Arch and
+  Raspberry Pi OS. The same program runs in a terminal, over SSH, or as a
+  desktop window. Signing up needs no email address.</p>
+
+  <h2>From nothing to connected</h2>
+  <ol class="steps">
+    <li><strong>Get a token.</strong> The <a href="/trial">free trial</a> gives
+      you a sixteen-character one in a few seconds. It is your whole
+      account.</li>
+    <li><strong>Install the package</strong> for your system from the
+      <a href="/download#linux-packages">download page</a>, which has the exact
+      command for each distribution. Use the package manager, so that it
+      also fetches <code>wireguard-tools</code>.</li>
+    <li><strong>Sign in and connect.</strong>
+<pre>sudo 0trust login          # paste the token when asked
+sudo 0trust connect zur    # zur, rey or buc</pre></li>
+    <li><strong>Check it.</strong> <code>sudo 0trust status</code> shows the tunnel and the
+      days you have left. If the server never answers, <code>connect</code>
+      says the tunnel is not carrying traffic and exits with an error, so a
+      script can tell too.</li>
+  </ol>
+
+  <h2>What you can do with it</h2>
+  <table class="cmp">
+    <thead><tr><th>You want to</th><th>Command</th></tr></thead>
+    <tbody>
+      <tr><td>Block everything outside the tunnel</td><td><code>sudo 0trust connect --kill-switch</code></td></tr>
+      <tr><td>Enter one country and exit another</td><td><code>sudo 0trust connect zur --exit buc</code></td></tr>
+      <tr><td>Hide the WireGuard signature from filters</td><td><code>sudo 0trust connect --obfuscate</code></td></tr>
+      <tr><td>Set up a phone from this machine</td><td><code>sudo 0trust export --name phone</code></td></tr>
+      <tr><td>Use the desktop window</td><td><code>sudo 0trust gui</code></td></tr>
+      <tr><td>Disconnect</td><td><code>sudo 0trust disconnect</code></td></tr>
+    </tbody>
+  </table>
+  <p>Obfuscation slows the connection and not every server offers it. The
+  client tells you when it lands on one that does not. There is more on
+  <a href="/multi-hop-vpn">when two hops are worth it</a>.</p>
+
+  <h2>Common questions</h2>
+  <div class="q">
+    <h3>Does the VPN have a kill switch on Linux?</h3>
+    <p>Yes. It uses <code>iptables</code> rules to block traffic that is not
+    going through the tunnel, and it stays on for later connections until you
+    pass <code>--no-kill-switch</code>. It also blocks your local network, so
+    printers and file servers stop responding while it is on. Think about
+    that before you turn it on over SSH, because it can cut off your own
+    session.</p>
+  </div>
+  <div class="q">
+    <h3>Can I run it on a server or a Raspberry Pi?</h3>
+    <p>Yes. No desktop is needed, and there are 64-bit and 32-bit ARM
+    packages. Connecting moves all of the machine&rsquo;s traffic into the
+    tunnel, though, so an SSH session from outside your network may drop.
+    Do it the first time from a console you can reach another way.</p>
+  </div>
+  <div class="q">
+    <h3>Do I have to use your client?</h3>
+    <p>No. <code>sudo 0trust export</code> writes a standard WireGuard config
+    file that the ordinary WireGuard tools can use. You lose the kill switch
+    and the check that the server really answered.</p>
+  </div>
+  <div class="q">
+    <h3>How do I check the download is genuine?</h3>
+    <p>Every file on the <a href="/download">download page</a> is covered by
+    one checksum list, and that page shows how to check the list&rsquo;s PGP
+    signature. The packages are not signed individually, and
+    <code>zypper</code> will tell you so.</p>
+  </div>
+  <div class="q">
+    <h3>What does it cost?</h3>
+    <p>The trial is free for <span data-trial="label">one week</span>, with no
+    card and no email. After that you buy time by the month, and nothing renews
+    by itself. The current prices are on the
+    <a href="/#pricing">home page</a>.</p>
+  </div>
+
+  <div class="ok">
+    <strong>Try it on the machine you are reading this on.</strong>
+    <span data-trial="label-cap">One week</span> free, no card, no email.
+    <p>
+      <a href="/trial" class="cta">Get a free token</a>
+    </p>
+  </div>
+
+  <p class="muted">
+    <a href="/">0trustvpn</a> &middot; <a href="/multi-hop-vpn">Multi-hop explained</a> &middot;
+    <a href="/audit">No-logs audit</a> &middot; <a href="/help">Help</a> &middot;
+    <a href="/download">Download</a>
+  </p>
+</main>
+<script src="/trial-config.js"></script>
+</body>
+</html>

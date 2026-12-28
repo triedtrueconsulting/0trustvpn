@@ -51,6 +51,14 @@ struct WgConfig {
         if let ka = p.persistentKeepalive, ka > 0 {
             s += "PersistentKeepalive = \(ka)\n"
         }
+        // Written only when the control plane sent one, and never as an empty
+        // line. A PSK is all-or-nothing: omitting a key the node was told to
+        // expect, or adding one it was not, produces a tunnel that comes up
+        // and never handshakes — on a phone that reads as "connected, nothing
+        // loads", with nothing naming the cause.
+        if let psk = p.presharedKey, !psk.isEmpty {
+            s += "PresharedKey = \(psk)\n"
+        }
         return s
     }
 }

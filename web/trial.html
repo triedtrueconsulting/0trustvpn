@@ -3,52 +3,90 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Free trial — 0trust</title>
+<title>Free VPN Trial — No Credit Card, No Email Needed</title>
+<meta name="description" content="Try a no-logs VPN free for one week. No credit card, no email, no signup form. Your browser solves a puzzle and you get an anonymous token.">
+<link rel="canonical" href="https://0trustvpn.com/trial">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="0trustvpn">
+<meta property="og:locale" content="en">
+<meta property="og:title" content="Free VPN Trial — No Credit Card, No Email Needed">
+<meta property="og:description" content="Try a no-logs VPN free for one week. No credit card, no email, no signup form. Your browser solves a puzzle and you get an anonymous token.">
+<meta property="og:url" content="https://0trustvpn.com/trial">
+<meta property="og:image" content="https://0trustvpn.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="0trustvpn — encrypted mesh VPN">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Free VPN Trial — No Credit Card, No Email Needed">
+<meta name="twitter:description" content="Try a no-logs VPN free for one week. No credit card, no email, no signup form. Your browser solves a puzzle and you get an anonymous token.">
+<meta name="twitter:image" content="https://0trustvpn.com/og.png">
+
+<!-- SEO:JSONLD -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebPage",
+      "@id": "https://0trustvpn.com/trial#webpage",
+      "url": "https://0trustvpn.com/trial",
+      "name": "Free VPN Trial — No Credit Card, No Email Needed",
+      "description": "Try a no-logs VPN free for one week. No credit card, no email, no signup form. Your browser solves a puzzle and you get an anonymous token.",
+      "isPartOf": {
+        "@id": "https://0trustvpn.com/#website"
+      },
+      "publisher": {
+        "@id": "https://0trustvpn.com/#organization"
+      },
+      "inLanguage": "en",
+      "breadcrumb": {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "Home",
+            "item": "https://0trustvpn.com/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "Free VPN Trial — No Credit Card, No Email Needed"
+          }
+        ]
+      }
+    },
+    {
+      "@type": "Offer",
+      "@id": "https://0trustvpn.com/trial#offer",
+      "name": "Free trial",
+      "price": "0",
+      "priceCurrency": "USD",
+      "availability": "https://schema.org/InStock",
+      "url": "https://0trustvpn.com/trial",
+      "itemOffered": {
+        "@id": "https://0trustvpn.com/#product"
+      },
+      "description": "A free trial of 0trustvpn that takes no email address, no payment card and no personal details. The browser solves a proof-of-work and receives an anonymous account token. The current length is published at /api/v1/config and shown on the page itself.",
+      "eligibleCustomerType": "https://schema.org/Enthusiast"
+    }
+  ]
+}
+</script>
+<!-- /SEO:JSONLD -->
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/favicon.svg">
-<meta name="robots" content="noindex">
+<link rel="stylesheet" href="/fonts/faces.css">
 <link rel="stylesheet" href="/site.css">
 <style>
-  :root{--bg:#0c0c0a;--ink:#f4ede0;--amber:#d4a574;--terra:#c44536;--moss:#7d8f5a;--line:#2a2820}
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--ink);
-    font:16px/1.65 "IBM Plex Sans",ui-sans-serif,system-ui,sans-serif}
-  main{max-width:40rem;margin:0 auto;padding:4rem 1.25rem 6rem}
-  h1{font:400 2.4rem/1.15 "Instrument Serif",Georgia,serif;margin:0 0 .5rem}
-  .sub{color:#a89f8d;margin:0 0 2.5rem}
-  code,.mono{font-family:"JetBrains Mono",ui-monospace,monospace}
-  .card{border:1px solid var(--line);border-radius:10px;padding:1.5rem;background:#111008}
-  button{font:600 1rem/1 inherit;background:var(--amber);color:#0c0c0a;border:0;
-    border-radius:6px;padding:.85rem 1.4rem;cursor:pointer}
-  button[disabled]{opacity:.5;cursor:progress}
-  .token{font:700 1.4rem/1.5 "JetBrains Mono",ui-monospace,monospace;color:var(--amber);
-    letter-spacing:.06em;word-break:break-all;margin:.5rem 0 1rem}
-  .warn{border-left:3px solid var(--terra);padding:.6rem 0 .6rem 1rem;margin:1.5rem 0;
-    color:#d8c9b4}
-  .ok{border-left:3px solid var(--moss);padding:.6rem 0 .6rem 1rem;margin:1.5rem 0}
-  ul{padding-left:1.1rem}
-  li{margin:.35rem 0}
-  .muted{color:#8a8172;font-size:.92rem}
-  a{color:var(--amber)}
-  .bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden;margin:1rem 0 0}
-  .bar>i{display:block;height:100%;background:var(--amber);width:0;transition:width .2s}
-  .hide{display:none}
-
-/* Keyboard focus. :focus-visible so a mouse click does not leave a ring
-   behind, but anyone navigating by keyboard can always see where they are. */
-a:focus-visible, button:focus-visible, input:focus-visible {
-  outline: none; border-radius: 2px;
-  box-shadow: 0 0 0 3px rgba(212,165,116,0.3);
-}
-
-/* Surfaces. A flat fill a shade off the page background reads as nothing at
-   all on a dark layout; a top highlight and a real shadow give it an edge
-   without lightening the palette. Matches the client and the dashboard. */
-.card {
-  background-image: linear-gradient(180deg, rgba(244,237,224,0.035) 0%, transparent 40%);
-  box-shadow: 0 4px 16px rgba(0,0,0,0.4), 0 1px 2px rgba(0,0,0,0.55);
-}
+  .token { font: 500 24px/32px var(--mono); color: var(--amber); word-break: break-all; margin: 8px 0 16px; }
+  .bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 16px 0 0; }
+  .bar > i { display: block; height: 100%; background: var(--amber); width: 100%;
+             transform: scaleX(0); transform-origin: left; transition: transform .2s var(--ease); }
+  .card .ok { background: var(--bg); padding: 16px; border-radius: 10px; }
 </style>
 </head>
 <body class="has-sitenav">
@@ -65,12 +103,12 @@ a:focus-visible, button:focus-visible, input:focus-visible {
     <a href="/download">Download</a>
     <a href="/status">Status</a>
     <a href="/help">Help</a>
-    <a href="/surf">Surf</a>
+    <a href="/proxy">Free proxy</a>
   </div>
   <a class="sitenav-cta" href="/trial" aria-current="page">Free trial</a>
 </nav>
 <main id="content" tabindex="-1">
-  <h1><span data-trial="label-cap">One week</span>, free</h1>
+  <h1>Free VPN trial. <span data-trial="label-cap">One week</span>, no card</h1>
   <p class="sub">No email. No card. No name. The same anonymous token a paying
   customer gets, on <span data-trial="devs">2</span> devices instead of
   <span data-paid="devs">8</span>, expiring in
@@ -80,10 +118,18 @@ a:focus-visible, button:focus-visible, input:focus-visible {
     <p>Your browser solves a small puzzle first. That's instead of a captcha or
     an email address: it costs you about a second and makes minting trials in
     bulk expensive.</p>
+    <div class="hide" data-invite="field">
+      <label for="inviteCode">Invite code (optional)</label>
+      <input id="inviteCode" type="text" data-invite="input" maxlength="16"
+             autocomplete="off" spellcheck="false" autocapitalize="characters">
+      <p class="muted hide" data-invite="note">If you pay for this account
+      later, you get a free month on top, and so does the person who invited
+      you.</p>
+    </div>
     <button id="go">Get my token</button>
     <div class="bar hide" id="bar"><i></i></div>
     <p class="muted hide" id="progress"></p>
-    <p class="muted" id="err" style="color:#c44536"></p>
+    <p class="err" id="err"></p>
   </div>
 
   <div class="card hide" id="doneCard">
@@ -95,11 +141,12 @@ a:focus-visible, button:focus-visible, input:focus-visible {
     <div class="ok">
       <strong>Next:</strong> install the client, run <code>0trust login</code>,
       paste the token.
-      <a href="/download">Downloads →</a>
+      <a href="/download">Downloads</a>
     </div>
     <p class="muted">Trial accounts cover <span id="devs">2</span> devices and
-    expire <span id="exp" class="mono"></span>. Top up any time with
-    <code>0trust topup</code> — paid months stack on whatever the trial has left.</p>
+    expire <span id="exp" class="mono"></span>. Top up any time at
+    <a href="/renew">0trustvpn.com/renew</a> or with <code>0trust topup</code>
+    — paid months stack on whatever the trial has left.</p>
   </div>
 
   <div class="warn">
@@ -108,7 +155,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
     <a href="/surf">/surf</a> proxy, which only covers one browser tab.
   </div>
 
-  <h2 style="font:400 1.4rem/1.2 'Instrument Serif',Georgia,serif;margin:2.5rem 0 .5rem">
+  <h2>
     What you're trusting us with</h2>
   <ul class="muted">
     <li>We see the IP you connect to a mesh node from. We don't record it.</li>
@@ -187,16 +234,17 @@ $('#go').addEventListener('click', async () => {
     let width = 0;
     const solution = await solve(ch.nonce, ch.bits, n => {
       width = Math.min(95, width + 2);
-      $('#bar > i').style.width = width + '%';
+      $('#bar > i').style.transform = `scaleX(${width / 100})`;
       $('#progress').textContent = n.toLocaleString() + ' attempts';
     });
-    $('#bar > i').style.width = '100%';
+    $('#bar > i').style.transform = 'scaleX(1)';
 
     const params = new URLSearchParams(location.search);
     const res = await fetch('/api/v1/trial', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         nonce: ch.nonce, expires_at: ch.expires_at, signature: ch.signature,
+        invite: $('#inviteCode').value.trim(),
         solution, source: params.get('from') === 'surf' ? 'proxy' : 'web',
       }),
     });
@@ -215,5 +263,6 @@ $('#go').addEventListener('click', async () => {
   }
 });
 </script>
+<script src="/invite.js"></script>
 </body>
 </html>

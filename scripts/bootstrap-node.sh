@@ -157,7 +157,9 @@ ufw allow in on wg0
 if [[ "$NODE_ROLE" == "entry" || "$NODE_ROLE" == "both" ]]; then
     ufw allow 52000:59999/udp comment '0trust multi-hop'
 fi
+ztv_ufw_open_forwarding
 ufw --force enable
+ufw reload
 
 # ----------------------------------------------------------------------------
 log "Done."

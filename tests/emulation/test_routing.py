@@ -11,7 +11,7 @@ using, and the customer's key sat in three nodes' manifests when one was
 routing them. Every one of those is invisible to a test that only asks
 "did register return 200".
 """
-import os, shutil, sqlite3, sys, time
+import base64, os, shutil, sqlite3, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness as H
@@ -36,13 +36,48 @@ def sql(q, *a):
     return rows
 
 
-def connect(token, region="zur", exit_region=None):
-    body = {"pubkey": H.genkey(), "device_name": "dev", "region": region}
+def connect(token, region="zur", exit_region=None, supports_psk=None, pubkey=None):
+    body = {"pubkey": pubkey or H.genkey(), "device_name": "dev", "region": region}
     if exit_region:
         body["exit_region"] = exit_region
+    if supports_psk is not None:
+        body["supports_psk"] = supports_psk
     st, resp = H.call("POST", "/api/v1/wg/register", body,
                       headers={"X-Account-Token": token})
     return st, resp, body["pubkey"]
+
+
+def node_manifest(node):
+    _, m = H.call("GET", f"/api/v1/wg/peers?node_id={node}",
+                  headers={"X-Node-Psk": H.NODE_PSK})
+    return {p["public_key"]: p for p in m.get("peers", [])}
+
+
+def psk_of(pub):
+    """
+    The PSK the NODE would configure for this device, read from whichever
+    node the control plane actually assigned it to.
+
+    The assignment is looked up in device_nodes rather than guessed from a
+    hardcoded list of node ids. The first version of this iterated
+    ("zur-01", "rey-01", "buc-01"), and by this point in the module earlier
+    sections have changed the mesh, so it was asking nodes the device was
+    never on and reading the answer as "the key is missing".
+
+    Returns None when the device is in its node's manifest with no key, and
+    "<not-assigned>" when it has no node at all — two different faults that
+    collapsing into None made indistinguishable.
+    """
+    rows = sql("""SELECT n.node_id FROM device_nodes n
+                  JOIN devices d ON d.id = n.device_id
+                  WHERE d.pubkey = ?""", pub)
+    if not rows:
+        return "<not-assigned>"
+    for r in rows:
+        p = node_manifest(r["node_id"]).get(pub)
+        if p:
+            return p.get("preshared_key")
+    return "<assigned-but-absent-from-manifest>"
 
 
 try:
@@ -146,6 +181,79 @@ try:
     # plane is the only party that can tell.
     check("same-host multi-hop is flagged so the client stops claiming privacy",
           mh2.get("same_host") is True, mh2)
+
+    # ------------------------------------------------------------------
+    # [7b] The pre-shared key: the post-quantum hedge, and the one setting
+    # where disagreement between the two ends is a DEAD tunnel rather than a
+    # degraded one.
+    #
+    # WireGuard mixes a 32-byte PSK into the handshake on top of the
+    # Curve25519 exchange, so breaking the curve is not on its own enough to
+    # read recorded traffic — which is the harvest-now-decrypt-later threat
+    # this product's whole threat model is about. But WireGuard REFUSES the
+    # handshake when one side has a PSK and the other does not: there is no
+    # graceful degradation. A client that ignores the field against a node
+    # that was told to expect one gets a tunnel that comes up, reports
+    # success, and passes nothing — the unattributable failure this codebase
+    # keeps finding. So every check here is about the two ends agreeing.
+    # ------------------------------------------------------------------
+    print("\n[7b] the pre-shared key reaches BOTH ends, or neither")
+    tok, _ = H.paid_account(1)
+
+    # A client that says nothing is an OLD client. It must be served exactly
+    # as before, and the node must not be told to expect a key.
+    st, resp, pub_old = connect(tok)
+    check("a client that does not mention a PSK still registers", st == 200, resp)
+    check("and is given none",
+          "preshared_key" not in resp["peers"][0], resp["peers"][0])
+    check("and its node is told to expect none", psk_of(pub_old) is None,
+          "the node would demand a PSK this client never sends — dead tunnel")
+
+    # A client that declares support gets one, and the node gets the SAME one.
+    st, resp, pub_new = connect(tok, supports_psk=True)
+    psk = resp["peers"][0].get("preshared_key")
+    check("a client that supports a PSK is given one", bool(psk), resp["peers"][0])
+    check("it is 32 bytes, like `wg genpsk`",
+          bool(psk) and len(base64.b64decode(psk)) == 32, psk and len(psk))
+    check("and the node is given the SAME key", psk_of(pub_new) == psk,
+          f"client {str(psk)[:12]}… vs node {str(psk_of(pub_new))[:12]}… — "
+          "a mismatch is a tunnel that never handshakes")
+
+    # Per device, not per account and not global: one leaked PSK must not
+    # cover another customer's tunnel.
+    st, resp2, pub_other = connect(tok, supports_psk=True)
+    check("each device gets its own key",
+          resp2["peers"][0].get("preshared_key") not in (None, psk),
+          "two devices sharing a PSK makes one leak cover both")
+
+    # Reconnects re-present the same pubkey; registration is idempotent on it.
+    # A PSK that changed per connect would break the running tunnel every time.
+    st, resp3, _ = connect(tok, supports_psk=True, pubkey=pub_new)
+    check("a reconnect keeps the same key",
+          resp3["peers"][0].get("preshared_key") == psk,
+          "a key that changes per connect breaks the tunnel on every reconnect")
+
+    # Rotation rewrites the whole config. A rotation that dropped the PSK
+    # would leave the exit node demanding one the client no longer sends —
+    # the kill-switch-on-rotate bug, in a form where nothing connects.
+    st_r, rot = H.call("POST", "/api/v1/wg/rotate",
+                       {"pubkey": pub_new, "region": "zur",
+                        "exit_region": "rey", "supports_psk": True},
+                       headers={"X-Account-Token": tok})
+    check("rotate succeeds", st_r == 200, f"{st_r} {rot}")
+    check("and carries the PSK through",
+          rot["peers"][0].get("preshared_key") == psk,
+          "rotate rewrites the config; dropping the PSK here kills the tunnel")
+    check("and the new exit node has it too", psk_of(pub_new) == psk,
+          "the session is client<->exit, so the exit is the end that needs it")
+
+    # Downgrade: someone reinstalls an older client. The stored key must be
+    # cleared, or the node keeps demanding one the client cannot send.
+    st, resp4, _ = connect(tok, supports_psk=False, pubkey=pub_new)
+    check("a downgraded client is served without a PSK",
+          "preshared_key" not in resp4["peers"][0], resp4["peers"][0])
+    check("and the key is cleared on the node side too", psk_of(pub_new) is None,
+          "a stale node-side PSK against a downgraded client is a dead tunnel")
 
     print("\n[8] the sweeper retires dead nodes, a heartbeat brings them back")
     sql("UPDATE mesh_nodes SET public_ip = '203.0.113.30' WHERE id = 'buc-01'")

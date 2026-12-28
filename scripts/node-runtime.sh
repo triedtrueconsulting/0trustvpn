@@ -93,6 +93,14 @@ EOF
 ztv_nat_ruleset() {
     local iface="$1"
     cat <<EOF
+# Replace the table, never add to it. \`nft -f\` with a bare \`table ... { }\`
+# APPENDS to one that already exists, and this runs on every enrolment — so a
+# node that had restarted eleven times was carrying eleven identical
+# masquerade pairs. Harmless to packets, unbounded over time, and a node is
+# built to reboot often. The no-op \`table\` line first is the standard idiom:
+# it creates the table when absent so the delete cannot fail on a fresh box.
+table inet ztv_nat
+delete table inet ztv_nat
 table inet ztv_nat {
   chain postrouting {
     type nat hook postrouting priority 100;
@@ -113,7 +121,15 @@ EOF
 # lose a VPS, and every rule here pre-empts one. See docs/ABUSE.md.
 ztv_egress_ruleset() {
     cat <<EOF
+# Replaced, not appended — see ztv_nat_ruleset above for why.
+table inet ztv_egress
+delete table inet ztv_egress
 table inet ztv_egress {
+  # Mesh addresses opening connections right now. Memory only, forgotten a
+  # minute after the last one.
+  set new4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+  set new6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+
   chain forward {
     type filter hook forward priority 0; policy accept;
 
@@ -139,10 +155,66 @@ table inet ztv_egress {
     ip6 daddr { fc00::/7, fe80::/10 } drop
 
     # Throttle connection storms (scan mitigation) without touching browsing.
-    ct state new limit rate over 80/second drop
+    # Counted per customer. One limit for the whole node let a single scanner
+    # stop everybody else opening anything, and with the default burst of five
+    # packets one ordinary page load was enough to hit it.
+    ct state new update @new4 { ip saddr limit rate over 100/second burst 500 packets } drop
+    ct state new update @new6 { ip6 saddr limit rate over 100/second burst 500 packets } drop
   }
 }
 EOF
+}
+
+
+# --- Forwarding through ufw ------------------------------------------------
+# ufw's default for forwarded packets is DROP, and a node's whole job is to
+# forward packets. An accept in our own nftables table does not help: every
+# table on the forward hook gets a vote and one drop wins. So a node installed
+# with the firewall on completed handshakes, answered DNS (that is INPUT, not
+# FORWARD), heartbeated as healthy, and carried no customer traffic at all.
+#
+# Two kinds of packet, and nothing else, so the box does not become a router
+# for whoever shares its network segment:
+#   - customer traffic coming out of the tunnel
+#   - multi-hop packets meshd has already DNATed towards an exit node
+# Replies are covered by ufw's own ESTABLISHED rule. What customers may reach
+# is still decided by ztv_egress above.
+#
+# $1 = 4 or 6
+ztv_ufw_forward_rules() {
+    local chain=ufw-before-forward net="$ZTV_CLIENT_NET"
+    if [[ "$1" == 6 ]]; then chain=ufw6-before-forward net="$ZTV_CLIENT_NET6"; fi
+    cat <<EOF
+# BEGIN 0trust forwarding
+-A $chain -i wg+ -s $net -j ACCEPT
+-A $chain -p udp -m conntrack --ctstate DNAT -j ACCEPT
+# END 0trust forwarding
+EOF
+}
+
+# The one function here that changes something. ufw has no command that can
+# express the DNAT rule, so this edits the rules files it documents for the
+# purpose. Idempotent, and permanent: ufw replays them at boot.
+ztv_ufw_open_forwarding() {
+    local dir="${ZTV_UFW_DIR:-/etc/ufw}" fam file tmp
+    for fam in 4 6; do
+        file="$dir/before.rules"
+        if [[ "$fam" == 6 ]]; then file="$dir/before6.rules"; fi
+        [[ -f "$file" ]] || continue
+        tmp="$(mktemp)"
+        # Drop any earlier copy, then insert before the filter table's COMMIT.
+        ZTV_BLOCK="$(ztv_ufw_forward_rules "$fam")" awk '
+            /^# BEGIN 0trust forwarding/ { skip = 1 }
+            !skip {
+                if ($0 ~ /^\*/) table = $0
+                if ($0 == "COMMIT" && table == "*filter") print ENVIRON["ZTV_BLOCK"]
+                print
+            }
+            /^# END 0trust forwarding/ { skip = 0 }
+        ' "$file" > "$tmp"
+        cat "$tmp" > "$file"      # keeps the owner and mode ufw expects
+        rm -f "$tmp"
+    done
 }
 
 
@@ -160,11 +232,27 @@ ztv_dnsmasq_conf() {
     cat <<EOF
 # 0trust mesh resolver. Managed by scripts/node-runtime.sh.
 
-# Answer ONLY on the mesh gateway. Without bind-interfaces dnsmasq would also
-# answer on the public address, turning the node into an open resolver — free
-# DNS amplification for whoever finds it, and an abuse report within the day.
+# Answer ONLY on the mesh gateway. Left to itself dnsmasq binds the wildcard
+# and would also answer on the public address, turning the node into an open
+# resolver — free DNS amplification for whoever finds it, and an abuse report
+# within the day.
+#
+# bind-dynamic rather than bind-interfaces, and the difference is the whole
+# resolver on this box. bind-interfaces binds the listed addresses ONCE, at
+# startup. The mesh gateway lives on wg0, which meshd creates AFTER enrolment
+# has configured and restarted dnsmasq, so that address never exists yet:
+# dnsmasq exits with "failed to create listening socket for 10.64.0.1: Cannot
+# assign requested address" and nothing ever starts it again. Customers then
+# connect to a tunnel whose only resolver is dead, and every name lookup
+# fails while the client reports itself connected.
+#
+# bind-dynamic watches for interfaces appearing and binds the address when
+# wg0 shows up. It still binds ONLY what listen-address names — verified on
+# a live kernel, where the socket table after the interface appears holds
+# 10.64.0.1:53 and nothing on 0.0.0.0 or the public address — so the
+# open-resolver property this comment exists for is unchanged.
 listen-address=$listen${listen6:+,$listen6}
-bind-interfaces
+bind-dynamic
 
 # Never consult /etc/resolv.conf (systemd-resolved's stub) or /etc/hosts:
 # the upstreams below are the whole story.
@@ -189,6 +277,13 @@ EOF
     cat <<'EOF'
 
 cache-size=1000
+
+# The client checks its MTU by sending this resolver a query padded to a full
+# tunnel packet. dnsmasq's default limit is 1232 bytes and it ignores anything
+# longer, so every customer on a perfectly good network was told that their
+# network drops large packets. Replies stay as small as they were: their size
+# follows what the asker can accept.
+edns-packet-max=1472
 
 # Deliberately NOT set: log-queries. Enabling it would write every hostname a
 # customer looks up into the journal — exactly the record the privacy policy
@@ -254,6 +349,29 @@ ztv_mesh_ip6() {
 # --- meshd environment -----------------------------------------------------
 # $1 control url  $2 node psk  $3 node id  $4 role  $5 iface  $6 port
 # $7 mesh gateway (CIDR)  $8 nft table name
+# ztv_obfs_env <key> <listen> <wg-ports>
+#
+# The relay's environment. The key is here and nowhere else on the node —
+# never an argument, because `ps` shows arguments to every account on the box.
+ztv_obfs_env() {
+    cat <<EOF
+ZTV_OBFS_KEY=$1
+ZTV_OBFS_LISTEN=$2
+ZTV_OBFS_WG_PORTS=$3
+EOF
+}
+
+# ztv_obfs_ports <wg-port>
+#
+# What the relay is allowed to forward to: this node's own WireGuard listener
+# and the multi-hop entry range, both on loopback. Derived in one place so the
+# relay's allowlist cannot drift from the ports the node actually opens —
+# a mismatch gives a customer a tunnel that never handshakes, with the node
+# heartbeating healthy throughout.
+ztv_obfs_ports() {
+    printf '%s,52000-59999\n' "$1"
+}
+
 ztv_meshd_env() {
     cat <<EOF
 CONTROL_URL=$1
@@ -267,6 +385,7 @@ MESH_GATEWAY=$7
 MESH_NETWORK=$ZTV_CLIENT_NET
 MESH_NETWORK6=$ZTV_CLIENT_NET6
 ZTV_NFT_TABLE=$8
-POLL_INTERVAL=30
+POLL_INTERVAL=5
+${ZTV_CONTROL_PROXY:+ZTV_CONTROL_PROXY=$ZTV_CONTROL_PROXY}
 EOF
 }

@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ops_alerts
 import payments
+import referrals
 
 DB_PATH = os.environ.get("ZTV_DB_PATH", "/var/lib/0trust/0trust.db")
 
@@ -69,6 +70,7 @@ def credit(conn, inv, now: int) -> bool:
         "UPDATE accounts SET status = 'active', expires_at = ?, plan = 'paid' "
         "WHERE id = ?",
         (base + int(inv["months"]) * 30 * 86400, acc["id"]))
+    referrals.on_settled(conn, acc["id"], inv["id"], now)
     return True
 
 

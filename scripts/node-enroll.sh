@@ -55,18 +55,43 @@ set -a; source "$ENVFILE"; set +a
 : "${ZTV_PROVISION_TOKEN:?ZTV_PROVISION_TOKEN not set in $ENVFILE}"
 NODE_ROLE="${NODE_ROLE:-both}"
 WG_PORT="${WG_PORT:-51820}"
+# The obfuscation relay. 0 means this node does not run one, which is a
+# perfectly good node — the control plane simply does not offer the transport
+# to clients that land here, and they connect directly.
+OBFS_PORT="${OBFS_PORT:-0}"
 CONTROL_URL="${CONTROL_URL%/}"
 
 umask 077
 mkdir -p "$WG_DIR" "$CONF_DIR" "$STATE_DIR"
 
-# --- 1. a key that has never existed before ---------------------------------
-# Unconditionally regenerated. If /etc/wireguard is somehow NOT tmpfs, this is
-# also what stops yesterday's key living on: it is overwritten every boot.
-wg genkey > "$WG_DIR/$WG_IFACE.key"
+# --- 1. a key that has never existed before this boot -----------------------
+# On tmpfs, a key that is there was made since the last boot, so this run is a
+# software refresh: keep it, or every connected customer is cut off until they
+# reconnect by hand. If /etc/wireguard is somehow NOT tmpfs, it is overwritten
+# every time, which is what stops yesterday's key living on.
+KEEP="${ZTV_KEEP_KEY:-0}"
+grep -qE "[[:space:]]$WG_DIR[[:space:]]+tmpfs" /proc/mounts && KEEP=1
+[[ -s "$WG_DIR/$WG_IFACE.key" ]] || KEEP=0
+[[ "$KEEP" == 1 ]] || wg genkey > "$WG_DIR/$WG_IFACE.key"
 wg pubkey < "$WG_DIR/$WG_IFACE.key" > "$WG_DIR/$WG_IFACE.pub"
 chmod 600 "$WG_DIR/$WG_IFACE.key"
 PUBKEY="$(cat "$WG_DIR/$WG_IFACE.pub")"
+
+# The relay key, kept or minted fresh on the same schedule as the WireGuard key and
+# for the same reason: this box keeps nothing across a reboot. A client
+# holding the previous one is not stranded by that — the node's WireGuard key
+# changed too, so its tunnel was already dead and the next connect re-fetches
+# both.
+OBFS_KEY=""
+if [[ "$OBFS_PORT" != "0" ]]; then
+    if [[ "$OBFS_PORT" == "$WG_PORT" ]]; then
+        die "OBFS_PORT ($OBFS_PORT) is the WireGuard port — pick another"
+    fi
+    [[ "$KEEP" != 1 ]] || OBFS_KEY="$(sed -n 's/^ZTV_OBFS_KEY=//p' \
+        "$CONF_DIR/obfs.env" 2>/dev/null || true)"
+    [[ -n "$OBFS_KEY" ]] || OBFS_KEY="$(openssl rand -base64 32)" \
+        || die "could not mint an obfuscation key (is openssl installed?)"
+fi
 
 if [[ -z "$ROOT" ]] \
    && ! grep -qE "[[:space:]]/etc/wireguard[[:space:]]+tmpfs" /proc/mounts; then
@@ -107,8 +132,9 @@ if [[ -z "$HAS_V6" ]]; then
 fi
 
 # --- 3. register ------------------------------------------------------------
-REQ="$(printf '{"pubkey":"%s","public_ip":"%s","region":"%s","role":"%s","ipv6":%s,"wg_port":%s}' \
-       "$PUBKEY" "$PUBLIC_IP" "$REGION" "$NODE_ROLE" "$HAS_V6" "$WG_PORT")"
+REQ="$(printf '{"pubkey":"%s","public_ip":"%s","region":"%s","role":"%s","ipv6":%s,"wg_port":%s,"obfs_port":%s,"obfs_key":"%s"}' \
+       "$PUBKEY" "$PUBLIC_IP" "$REGION" "$NODE_ROLE" "$HAS_V6" "$WG_PORT" \
+       "$OBFS_PORT" "$OBFS_KEY")"
 
 RESP="$(curl -fsS --max-time 30 -X POST \
         -H 'Content-Type: application/json' \
@@ -132,7 +158,7 @@ print(d["node_id"], d["node_psk"], "rejoined" if d.get("rejoined") else "joined"
 [[ -n "$NODE_ID" && -n "$NODE_PSK" ]] || die "control plane returned no node id"
 
 if [[ "$REJOINED" == "rejoined" ]]; then
-    log "rejoined the mesh as $NODE_ID (fresh key after reboot)"
+    log "rejoined the mesh as $NODE_ID ($([[ "$KEEP" == 1 ]] && echo "same key" || echo "fresh key after reboot"))"
 else
     log "joined the mesh as $NODE_ID"
 fi
@@ -145,12 +171,27 @@ ztv_meshd_env "$CONTROL_URL" "$NODE_PSK" "$NODE_ID" "$NODE_ROLE" \
               > "$CONF_DIR/meshd.env"
 chmod 600 "$CONF_DIR/meshd.env"
 
+# --- 4b. the relay's environment -------------------------------------------
+# Written only when this node runs one. The file's ABSENCE is what the unit's
+# ConditionPathExists keys on, so a node with the relay turned off does not
+# get a service restart-looping on an empty key — and removing a stale file
+# from a previous configuration matters for the same reason.
+if [[ "$OBFS_PORT" != "0" ]]; then
+    ztv_obfs_env "$OBFS_KEY" "0.0.0.0:$OBFS_PORT" \
+                 "$(ztv_obfs_ports "$WG_PORT")" > "$CONF_DIR/obfs.env"
+    chmod 600 "$CONF_DIR/obfs.env"
+    log "obfuscation relay on udp/$OBFS_PORT"
+else
+    rm -f "$CONF_DIR/obfs.env"
+fi
+
 # Not a secret: the id and address this box is known by, for the installer and
 # for anyone reading the box later. The PSK stays out of it.
 cat > "$STATE_DIR/enrol.state" <<STATE
 NODE_ID=$NODE_ID
 PUBLIC_IP=$PUBLIC_IP
 WG_PORT=$WG_PORT
+OBFS_PORT=$OBFS_PORT
 REGION=$REGION
 NODE_ROLE=$NODE_ROLE
 IPV6=$HAS_V6
@@ -163,5 +204,13 @@ chmod 644 "$STATE_DIR/enrol.state"
 # the persistent-node path so the two cannot drift.
 ZTV_ROOT="$ROOT" ZTV_LIBDIR="$LIBDIR" ZTV_MESH_GATEWAY="$MESH_GATEWAY" \
     "${ZTV_RUNTIME_APPLY:-$LIBDIR/node-runtime-apply.sh}"
+
+# The relay is skipped, not queued, when obfs.env is missing as it is about to
+# start, and nothing tries again. So a boot where the first enrolment attempt
+# failed came back with working WireGuard and no relay until somebody logged
+# in. --no-block: the unit is ordered after this one, so waiting would hang.
+if [[ "$OBFS_PORT" != "0" ]]; then
+    systemctl --no-block restart 0trust-obfs.service >/dev/null 2>&1 || true
+fi
 
 log "ready — meshd starts next"

@@ -18,11 +18,12 @@ because a procedure you've never run is barely better than no procedure.
 # 1. Provision a fresh Ubuntu 24.04 VPS
 # 2. Point DNS for 0trustvpn.com at the new host (TTL <300 helps here)
 # 3. Bootstrap as usual
-git clone https://github.com/0trust/cli /opt/0trust-src
-sudo /opt/0trust-src/scripts/bootstrap.sh
+sudo git clone https://github.com/triedtrueconsulting/0trustvpn /opt/0trust-src
+sudo /opt/0trust-src/scripts/install.sh --mode production \
+     --domain 0trustvpn.com --email you@example.com
 
-# 4. Stop the API service while we restore the DB
-sudo systemctl stop 0trust-api
+# 4. Stop everything that opens the database while we restore it
+sudo systemctl stop 0trust-api 0trust-poll.timer 0trust-sweep.timer
 
 # 5. Decrypt the most recent backup — to a scratch path first.
 #    Never decrypt straight over the live database: if the archive is
@@ -39,20 +40,36 @@ sqlite3 /tmp/0trust-restore.db 'SELECT COUNT(*) FROM accounts;'
 
 sudo install -o 0trust -g 0trust -m 600 \
              /tmp/0trust-restore.db /var/lib/0trust/0trust.db
-shred -u /tmp/0trust-restore.db
+sudo rm -f /var/lib/0trust/0trust.db-wal /var/lib/0trust/0trust.db-shm
+sudo shred -u /tmp/0trust-restore.db
 
-# 6. Restore api.env (BTCPay key, node PSK, etc).
-#    Keep an encrypted copy of /etc/0trust/api.env off-host alongside the DB.
+# 6. Restore api.env (BTCPay key, node PSK, trial secret).
+#
+#    This used to say "keep an encrypted copy off-host yourself" — a manual
+#    step, forever, on the one path where manual steps fail. scripts/backup.sh
+#    now writes it beside the database on every run, encrypted to the same
+#    recipients and rotated on the same schedule, so it is in the backup set
+#    you already have. Without it the restored control plane cannot
+#    authenticate its nodes and cannot verify a payment webhook: the database
+#    comes back and the service does not.
 sudo age -d -i /root/.age/0trust-backup.key \
-              /path/to/api.env.age \
-              > /etc/0trust/api.env
-sudo chmod 600 /etc/0trust/api.env
+              -o /etc/0trust/api.env \
+              /path/to/0trust-env-<timestamp>.env.age
+sudo chown root:0trust /etc/0trust/api.env
+sudo chmod 640 /etc/0trust/api.env
 
 # 7. Start
-sudo systemctl start 0trust-api
+sudo systemctl start 0trust-api 0trust-poll.timer 0trust-sweep.timer
 sudo systemctl status 0trust-api
 curl -fsS https://0trustvpn.com/api/v1/health
 ```
+
+**What is lost:** everything since the last backup, at most about an hour if
+backups are pushed off-host. A customer who paid or signed up in that window
+has a token the restored database has never seen; settle those by hand against
+the wallet. New invoices skip any address that already holds a payment, so an
+address handed out in the lost window is not given to somebody else. A customer
+who changed region in that window has to reconnect.
 
 **Verification:** customers can log in (`0trust login <known-token>` against the new host), `/status` page loads, `/api/v1/regions` returns the three regions.
 
@@ -180,9 +197,17 @@ sudo /opt/0trust-src/btcpay/scripts/test-integration.sh
 ## What to keep off-host
 
 The minimum recovery set, age-encrypted to a key on your hardened
-workstation (NOT on any production host):
+workstation (NOT on any production host).
 
-- `/etc/0trust/api.env` (BTCPay key, NODE_API_PSK, BTCPay webhook secret)
+The first two are produced by `scripts/backup.sh` on every run and pushed
+off-site together if `ZTV_OFFSITE` is set — you do not assemble them by hand.
+The rest you keep yourself, because nothing on the server ever holds them.
+
+- `/etc/0trust/api.env` (BTCPay key, NODE_API_PSK, BTCPay webhook secret) —
+  **backed up automatically** as `0trust-env-<timestamp>.env.age`. It used to
+  be a manual step here and nothing produced it, so a restore brought the
+  database back into a control plane that could not authenticate a node or
+  verify a payment webhook.
 - Daily SQLite backup (`0trust-<ts>.db.age` — produced by `scripts/backup.sh`)
 - The xpub recovery seed (paper, 2 locations) — recovers wallet
 - BTCPay backups (per `btcpay/runbook.md`)

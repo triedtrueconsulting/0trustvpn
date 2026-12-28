@@ -1,0 +1,44 @@
+# Package description for the .rpm and the Arch package; build.sh fills in the
+# ${...} values. The .deb has its own script and does not come through here.
+name: 0trust
+arch: ${PKG_ARCH}
+version: ${VERSION}
+release: "1"
+maintainer: 0trust <0trustvpn@proton.me>
+vendor: 0trust
+homepage: https://0trustvpn.com/
+mtime: ${PKG_MTIME}
+description: |
+  Privacy-first mesh VPN client
+  0trust is a no-logs mesh VPN with multi-hop routing across three
+  jurisdictions outside the Five/Nine/Fourteen Eyes alliances (Switzerland,
+  Iceland, Romania). The client provides a CLI plus a browser-based GUI on
+  127.0.0.1:51827.
+
+contents:
+  - src: ${BIN}
+    dst: /usr/bin/0trust
+    file_info: {mode: 0755}
+  - src: installer/linux/deb/0trust.desktop
+    dst: /usr/share/applications/0trust.desktop
+    file_info: {mode: 0644}
+  - src: installer/linux/deb/0trust.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/0trust.svg
+    file_info: {mode: 0644}
+  - src: installer/linux/deb/copyright
+    dst: /usr/share/licenses/0trust/copyright
+    file_info: {mode: 0644}
+
+# The config we write has a DNS line, which wg-quick passes to resolvconf(8);
+# without that command it aborts and takes the tunnel down again.
+overrides:
+  rpm:
+    depends: [wireguard-tools]
+    # systemd-resolved ships resolvconf on Fedora. Recommended rather than
+    # required, because on RHEL 8 it is not a separate package. openSUSE's
+    # does not ship it, and one .rpm cannot name both, so download.html has
+    # openSUSE users install openresolv in the same command.
+    recommends: [systemd-resolved, iptables]
+  archlinux:
+    # systemd-resolvconf provides "openresolv" too, so this never displaces it.
+    depends: [wireguard-tools, openresolv]
