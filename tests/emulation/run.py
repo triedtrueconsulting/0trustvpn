@@ -51,6 +51,7 @@ MODULES = [
     ("funnel",       "trial signup in a real browser (skips without chromium)"),
     ("gui",          "the desktop GUI in a real browser (skips without chromium)"),
     ("install",      "installer flags and the nginx configs it renders"),
+    ("launch",       "the one-command deployment: answers, refusals, what it leaks"),
     ("site",         "website links, and copy that matches the code"),
     ("site_ui",      "the site's shared nav in a real browser, five widths"),
     ("apps",         "the Android app and Windows MSI against the live API"),

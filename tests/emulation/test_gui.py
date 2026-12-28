@@ -236,6 +236,11 @@ try:
             msg = page.inner_text("#toast").strip()
             check("without root the GUI says why, rather than doing nothing",
                   "root" in msg.lower() or "sudo" in msg.lower(), msg)
+            # The message comes first and the status follows once the window
+            # has asked again, so let "Connecting" clear before judging it.
+            page.wait_for_function(
+                "() => !document.getElementById('status-text')"
+                ".textContent.trim().startsWith('Connecting')", timeout=20000)
             check("and the status stays honest about being disconnected",
                   page.inner_text("#status-text").strip() == "Disconnected",
                   page.inner_text("#status-text"))

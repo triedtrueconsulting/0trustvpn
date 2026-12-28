@@ -132,7 +132,7 @@ every item below blocks the one under it.
 ### Pick your hosting
 
 - [ ] **Control plane host** — 1 vCPU, 2GB RAM, 20GB disk. Privacy-friendly provider (1984.hosting, Njalla, Greenhost). ~€5/mo.
-- [ ] **BTCPay host** — 2 vCPU, 4GB RAM, 40GB disk. Same provider OR a different one for blast-radius isolation. ~€8/mo.
+- [ ] **BTCPay host** (only if you want BTCPay; the default payment setup needs none) — 2 vCPU, 4GB RAM, 40GB disk. Same provider OR a different one for blast-radius isolation. ~€8/mo.
 - [ ] **Three mesh nodes** — 1 vCPU, 1GB RAM, 10GB disk each, in:
       - 🇨🇭 **Zurich, Switzerland** — try Init7, Cloudsigma Zurich, or BlackHOST
       - 🇮🇸 **Reykjavik, Iceland** — 1984.is or FlokiNET
@@ -171,6 +171,17 @@ every item below blocks the one under it.
 - [ ] Generate the age key on your hardened workstation: `age-keygen -o ~/.age/0trust-backup.key`
 - [ ] Save the **public** part (`age1...`) to `/etc/0trust/backup-recipients.txt` on the control plane (one recipient per line; you can add a co-operator's key here too for two-of-N recovery)
 - [ ] Test-encrypt a dummy file to it and decrypt it back. A backup you can't decrypt isn't a backup.
+
+---
+
+## Days 2 to 4 in one command
+
+`./scripts/launch.sh` on your own computer does Day 2 and Day 4, with backups,
+the app downloads and the end-to-end test, in about five minutes. It needs four
+servers, the domain and your wallet's public key: see the top of
+[`DEPLOY.md`](DEPLOY.md). Day 3 is only for taking payments through BTCPay; the
+default takes Bitcoin straight into your own wallet and needs no BTCPay host.
+The days below are the same work by hand.
 
 ---
 

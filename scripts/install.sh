@@ -117,6 +117,19 @@ INSTALL_DEGRADED=0
 # Set when the mesh step could not bring the WireGuard interfaces up, so the
 # closing summary describes the box that exists rather than the one intended.
 VPN_BROKEN=0
+# apt_install <package...> — quiet when it works. When it does not, dpkg's own
+# explanation is the only useful line, and it used to go to /dev/null.
+apt_install() {
+    local out
+    out="$(mktemp)"
+    if ! apt-get install -y -qq "$@" >"$out" 2>&1; then
+        tail -n 20 "$out" >&2
+        rm -f "$out"
+        die "apt could not install the packages, for the reason above"
+    fi
+    rm -f "$out"
+}
+
 # install_fail2ban_jail — our sshd jail, on the control plane and every node.
 #
 # The package alone was doing less than it looked like: install.sh added
@@ -1154,6 +1167,24 @@ preflight_host() {
         fi
     fi
 
+    # The relay is a compiled program that a git checkout does not carry. It
+    # used to be missed only when it was needed, with the box half built.
+    if [[ "$MODE" == "node" && "$OBFS_PORT" != "0" ]]; then
+        local arch
+        arch="$(dpkg --print-architecture 2>/dev/null || true)"
+        if [[ ! -x "$REPO_DIR/client/dist/0trust-obfs-linux-$arch" ]] \
+           && ! command -v go >/dev/null 2>&1; then
+            printf '%s[!] --obfs-port needs the 0trust-obfs program, and it is not here%s\n' "$RED" "$NC" >&2
+            note "scripts/launch.sh fetches it for you. By hand, from your control plane:"
+            note "  mkdir -p $REPO_DIR/client/dist"
+            note "  curl -fo $REPO_DIR/client/dist/0trust-obfs-linux-$arch \\"
+            note "    $CONTROL_URL/releases/<version>/0trust-obfs-linux-$arch"
+            note "  chmod 755 $REPO_DIR/client/dist/0trust-obfs-linux-$arch"
+            note "Or use --no-obfs: the node works without it."
+            fatal=1
+        fi
+    fi
+
     # A dry run exists to show what WOULD happen, including on a box that
     # cannot host this role. Report everything, refuse nothing: there is no
     # state to protect, and an operator rendering configs on a laptop should
@@ -1213,7 +1244,7 @@ if [[ "$MODE" == "node" ]]; then
     if [[ $DRY_RUN -eq 0 ]]; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
-        apt-get install -y -qq "${NODE_PACKAGES[@]}" >/dev/null
+        apt_install "${NODE_PACKAGES[@]}"
     fi
     ok "packages: ${NODE_PACKAGES[*]}"
 
@@ -1471,7 +1502,7 @@ PACKAGES=(nginx python3 python3-venv python3-pip sqlite3 curl jq openssl
 if [[ $DRY_RUN -eq 0 ]]; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq "${PACKAGES[@]}" >/dev/null
+    apt_install "${PACKAGES[@]}"
 fi
 ok "packages: ${PACKAGES[*]}"
 
@@ -1663,6 +1694,11 @@ elif [[ $DRY_RUN -eq 0 ]]; then
     done
     grep -q "^ZTV_TRIAL_SECRET=" "$ETC/api.env" \
         || echo "ZTV_TRIAL_SECRET=$(gen)" >> "$ETC/api.env"
+    # --wallet on a re-run used to be validated, accepted and then dropped, so
+    # adding a wallet to a running deployment looked done and was not.
+    if [[ -n "$WALLET_BTC" ]]; then
+        sed -i "s|^WALLET_BTC=.*|WALLET_BTC=$WALLET_BTC|" "$ETC/api.env"
+    fi
     ok "$ETC/api.env already present — left your values, added any missing keys"
 fi
 
@@ -2440,8 +2476,10 @@ fi
 log "Starting services"
 # ----------------------------------------------------------------------------
 if [[ $DRY_RUN -eq 0 ]]; then
-    systemctl enable --now 0trust-api.service
-    systemctl enable --now 0trust-proxy.service
+    systemctl enable 0trust-api.service 0trust-proxy.service
+    # restart, not `enable --now`: that leaves a running service alone, so a
+    # re-run to pick up new code installed it and went on running the old.
+    systemctl restart 0trust-api.service 0trust-proxy.service
     systemctl enable --now 0trust-sweep.timer
     # Harmless with any other provider — the poller exits immediately unless
     # ZTV_PAYMENT_PROVIDER=watch, so enabling it unconditionally means an
