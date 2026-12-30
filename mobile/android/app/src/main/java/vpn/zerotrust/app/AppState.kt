@@ -288,7 +288,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Turn DPI protection on or off. Applies on the NEXT connect: the
+     * Turn stealth on or off. Applies on the NEXT connect: the
      * transport is chosen when the tunnel is built, and swapping it under a
      * live one means tearing the tunnel down, which is not a thing to do to
      * somebody who tapped a switch.

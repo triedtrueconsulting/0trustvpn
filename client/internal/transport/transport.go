@@ -33,7 +33,7 @@ type Result struct {
 	Server netip.Addr
 	// Notes are lines to show the user. They exist because every "we could
 	// not do what you asked" path here has to be visible: silently
-	// connecting directly when someone turned on DPI protection would leave
+	// connecting directly when someone has stealth on would leave
 	// them believing their traffic is unrecognizable when it is not.
 	Notes []string
 }
