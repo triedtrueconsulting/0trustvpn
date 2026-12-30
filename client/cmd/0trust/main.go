@@ -681,10 +681,14 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 		fmt.Println("  run: sudo 0trust disconnect")
 		fmt.Println()
 		fmt.Println("  Most likely causes, in order:")
-		if tr.Active {
+		switch {
+		case tr.Active:
 			fmt.Println("    - this network lets neither UDP nor HTTPS through to the node.")
 			fmt.Println("      Disconnect, then try another region.")
-		} else {
+		case st.Obfuscate:
+			fmt.Println("    - this network blocks WireGuard, or UDP altogether, and this server")
+			fmt.Println("      has no stealth. Disconnect, then try another region.")
+		default:
 			fmt.Println("    - this network blocks WireGuard, or UDP altogether. Stealth gets")
 			fmt.Println("      through both: sudo 0trust connect --stealth")
 		}

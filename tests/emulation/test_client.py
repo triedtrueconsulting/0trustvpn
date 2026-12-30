@@ -157,7 +157,7 @@ try:
         check("and tells the user how to get back online",
               "0trust disconnect" in out, out)
         check("and suggests what usually causes it",
-              "UDP is blocked" in out, out)
+              "blocks WireGuard, or UDP altogether" in out, out)
 
         print("\n[3c] the kill switch is off unless asked for, and sticky once asked")
         rc, out = cli("connect", "zur")

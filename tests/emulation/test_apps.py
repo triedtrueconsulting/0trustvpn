@@ -22,7 +22,7 @@ came from something that was actually wrong in this repo:
   - Uninstalling left the tunnel service running and the device's WireGuard
     private key on disk.
 """
-import glob, json, os, re, sys, xml.etree.ElementTree as ET
+import base64, glob, json, os, re, sys, xml.etree.ElementTree as ET
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness as H
 
