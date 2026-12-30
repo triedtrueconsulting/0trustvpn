@@ -169,6 +169,14 @@
         },
         {
           "@type": "Question",
+          "name": "Is it safe against quantum computers?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "The danger today is somebody recording your traffic now and opening it years from now. In our Windows, macOS, Linux and Android apps that does not work even with a quantum computer: every tunnel also uses a key agreed with ML-KEM-768, the exchange NIST standardized for this, on top of WireGuard’s own encryption. What is not covered: proving who is who still uses today’s signatures, so somebody who already had a quantum computer could impersonate a server while you connect. Nobody is known to have one. A configuration you export for the WireGuard app on an iPhone does not have this protection, because that app cannot make the exchange. The audit pack has the details."
+          }
+        },
+        {
+          "@type": "Question",
           "name": "What about IPv6 and DNS leaks?",
           "acceptedAnswer": {
             "@type": "Answer",
@@ -508,44 +516,52 @@
   <div class="q" id="q-dpi">
     <h3 id="can-my-network-tell-i-rsquo-m-using-a-vpn">Can my network tell I&rsquo;m using a VPN?</h3>
     <p>
-      By default, yes. We run plain WireGuard, and WireGuard&rsquo;s handshake
-      is a fixed-shape packet that any deep-packet-inspection box identifies
-      on sight, whatever port it arrives on. We would rather say that than let
-      you assume otherwise &mdash; a lot of VPN marketing does not.
+      It can see that you are connected to one of our servers, and how much
+      you send. In our Windows, macOS, Linux and Android apps it cannot see
+      that the connection is WireGuard, which is what filters look for. We
+      call that <strong>stealth</strong>, and it is on unless you turn it off
+      with the switch in the app or <code>sudo 0trust connect --no-stealth</code>.
     </p>
     <p>
-      <strong>DPI protection</strong> changes it. Turn it on with
-      <code>sudo 0trust connect --obfuscate</code>, or the switch in the
-      desktop app, and each packet is sealed so what leaves your machine is
-      indistinguishable from random data. It is sticky, like the kill switch,
-      and <code>--no-obfuscate</code> turns it off.
+      It works two ways and picks by itself. The fast one is UDP with every
+      byte encrypted, so there is no pattern to match. If the network blocks
+      UDP, as some hotels and offices do, the tunnel moves to an HTTPS
+      connection on port 443, the same port as any website. That one is
+      slower. <code>0trust status</code> shows which is in use.
     </p>
     <p id="dpi-availability" hidden></p>
     <p>
-      <strong>It is off by default on purpose.</strong> Every packet takes an
-      extra hop through your machine and the server, and loses a little of its
-      payload, so you will notice the speed. If nothing is filtering your
-      connection you gain nothing by turning it on. That is the trade, and it
-      is yours to make.
+      Three things it does <em>not</em> do. It does not hide the address you
+      are connected to, so a network that keeps a list of VPN servers and has
+      ours on it can still block us. It does not get through a network that
+      opens HTTPS connections to inspect them, or that allows only sites on a
+      list. And it does not disguise how much you send, or when.
     </p>
     <p>
-      Three things it does <em>not</em> do, because the difference matters if
-      you are relying on it. It does not hide <em>that</em> you are talking to
-      one of our servers, or how much &mdash; sizes and timing are unchanged.
-      It is not an extra layer of authentication; every customer on a server
-      shares its obfuscation key, and WireGuard is still the only thing
-      protecting your traffic, exactly as when this is off. And it is still
-      UDP, so a network that blocks all outbound UDP blocks this too.
+      If a server does not offer it, the app says so and connects you
+      normally. On iPhone there is no 0trustvpn app yet, and the official
+      WireGuard app you use instead speaks plain WireGuard, so a filter can
+      recognize it. The same goes for any configuration you export as a QR
+      code. On Android 8 and 9 only the UDP way works.
+    </p>
+  </div>
+
+  <div class="q">
+    <h3 id="is-it-safe-against-quantum-computers">Is it safe against quantum computers?</h3>
+    <p>
+      The danger today is somebody recording your traffic now and opening it
+      years from now. In our Windows, macOS, Linux and Android apps that does
+      not work even with a quantum computer: every tunnel also uses a key
+      agreed with ML-KEM-768, the exchange NIST standardized for this, on top
+      of WireGuard&rsquo;s own encryption.
     </p>
     <p>
-      Not every server runs it. If you turn it on and land on one that does
-      not, the client says so and connects you normally rather than pretending.
-      The Android app has the same switch. On iPhone there is nothing to
-      switch: there is no 0trustvpn app for iOS, and the official WireGuard
-      app you use instead speaks WireGuard and only WireGuard. When we do
-      ship one it will not carry this either &mdash; the system component
-      that moves the packets there leaves us nowhere to put the relay &mdash;
-      and we would rather say that now than ship a switch that does nothing.
+      What is not covered: proving who is who still uses today&rsquo;s
+      signatures, so somebody who already had a quantum computer could
+      impersonate a server while you connect. Nobody is known to have one. A
+      configuration you export for the WireGuard app on an iPhone does not
+      have this protection, because that app cannot make the exchange. The
+      <a href="/audit">audit pack</a> has the details.
     </p>
   </div>
 
@@ -750,7 +766,7 @@
         const el = document.getElementById('dpi-availability');
         el.textContent = o.available
           ? `Right now ${o.nodes} of our servers offer it.`
-          : 'Right now none of our servers offer it, so the switch will ' +
+          : 'Right now none of our servers offer it, so the app will ' +
             'connect you normally and tell you so.';
         el.hidden = false;
       } catch (e) { /* leave the static copy alone */ }

@@ -1,32 +1,16 @@
 #!/usr/bin/env python3
 """
-The obfuscated transport, end to end, with real packets.
+The stealth transport and the post-quantum key exchange, with real packets.
 
-`--obfuscate` is a claim: that a network watching this connection cannot tell
-it is WireGuard. That claim is worth exactly as much as the code behind it,
-and someone choosing a VPN for censorship circumvention is choosing on this
-line — so nothing here is checked by reading source. The real 0trust-obfs
-binary is started, the real client relay is driven, and a real WireGuard
-handshake initiation is pushed through and read back on the other side.
-
-What is checked, and why each one:
-
-  - a node enrols with a relay and the control plane advertises it, with the
-    forwarding target naming the port the tunnel ACTUALLY terminates on. On
-    multi-hop that is the device's entry port, not 51820; getting it wrong
-    gives a customer a tunnel that never handshakes while every health check
-    stays green — the same failure shape as a node registered on the wrong
-    wg_port.
-  - a node without one advertises nothing, and the client is told to connect
-    directly rather than being handed a relay that does not exist.
-  - the bytes on the wire carry no WireGuard signature.
-  - the relay refuses every destination but the node's own loopback ports.
-    Every customer on a node holds the same relay key, so this is the only
-    thing between us and running an open proxy with a published password.
-  - a half-configured relay is refused at the control plane, because a port
-    with no key advertises an endpoint whose packets nothing can open.
+Stealth is a claim: that a network watching this connection cannot tell it is
+WireGuard, and that it gets through where UDP is blocked. Someone who needs a
+VPN to reach the internet is choosing on it, so nothing here is checked by
+reading source. The real 0trust-obfs is started, the real client relay is
+driven through a box in the middle that records or blocks what it sees, and
+the Android app's own copy of the transport is compiled and driven the same
+way.
 """
-import base64, json, os, re, socket, sqlite3, subprocess, sys, time
+import base64, json, os, re, select, socket, sqlite3, ssl, struct, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness as H
 
@@ -77,20 +61,25 @@ def mint(region="zur", role="both", uses=5):
     return token
 
 
-def provision(region, ip, wg_port=51820, obfs_port=0, obfs_key="", role="both"):
+def provision(region, ip, wg_port=51820, obfs_port=0, obfs_key="", role="both", **more):
     body = {"pubkey": k32(), "public_ip": ip, "region": region, "role": role,
-            "wg_port": wg_port, "obfs_port": obfs_port, "obfs_key": obfs_key}
+            "wg_port": wg_port, "obfs_port": obfs_port, "obfs_key": obfs_key, **more}
     return H.call("POST", "/api/v1/node/provision", body,
                   headers={"X-Provision-Token": mint(region, role)})
 
 
-def free_udp_port():
-    """Outside 52000-59999: the relay sends those to the host's own address."""
+def free_port():
+    """Free for UDP and TCP, and outside the range the relay treats as entry
+    ports."""
     while True:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        p = s.getsockname()[1]
-        s.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u, \
+                socket.socket() as t:
+            u.bind(("127.0.0.1", 0))
+            p = u.getsockname()[1]
+            try:
+                t.bind(("127.0.0.1", p))
+            except OSError:
+                continue
         if not 52000 <= p <= 59999:
             return p
 
@@ -111,6 +100,94 @@ def wg_echo(port):
     return sk
 
 
+class Middlebox:
+    """The network between a customer and a node: one port for UDP and TCP,
+    recording both, and able to drop the UDP."""
+
+    def __init__(self, to):
+        self.to, self.port = ("127.0.0.1", to), free_port()
+        self.udp_out, self.tcp_out, self.block = [], [], False
+        self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.front.bind(("127.0.0.1", self.port))
+        self.back = {}
+        self.tcp = socket.socket()
+        self.tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.tcp.bind(("127.0.0.1", self.port)); self.tcp.listen(16)
+        for f in (self._udp, self._accept):
+            threading.Thread(target=f, daemon=True).start()
+
+    def _udp(self):
+        while True:
+            d, a = self.front.recvfrom(65535)
+            if self.block:
+                continue
+            self.udp_out.append(d)
+            if a not in self.back:
+                b = self.back[a] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                b.connect(self.to)
+                threading.Thread(target=self._reply, args=(b, a), daemon=True).start()
+            self.back[a].send(d)
+
+    def _reply(self, b, a):
+        while True:
+            try:
+                d = b.recv(65535)
+            except OSError:
+                continue
+            if not self.block:
+                self.front.sendto(d, a)
+
+    def _accept(self):
+        while True:
+            c, _ = self.tcp.accept()
+            up = socket.create_connection(self.to)
+            seen = bytearray(); self.tcp_out.append(seen)
+            threading.Thread(target=self._pipe, args=(c, up, seen), daemon=True).start()
+            threading.Thread(target=self._pipe, args=(up, c, None), daemon=True).start()
+
+    @staticmethod
+    def _pipe(a, b, seen):
+        try:
+            while d := a.recv(65535):
+                if seen is not None:
+                    seen += d
+                b.sendall(d)
+        except OSError:
+            pass
+        for x in (a, b):
+            try: x.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+
+
+HANDSHAKE = b"\x01\0\0\0" + b"handshake".ljust(144, b"\0")
+
+def ask(port, msg=HANDSHAKE, tries=1, wait=6.0):
+    """Send one datagram to a relay's loopback port and return the answer."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
+        c.settimeout(wait)
+        for _ in range(tries):
+            c.sendto(msg, ("127.0.0.1", port))
+            try:
+                return c.recv(65535)
+            except OSError:
+                pass
+    return b""
+
+def tls_get(port, path, extra=""):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    with socket.create_connection(("127.0.0.1", port), 5) as raw, \
+            ctx.wrap_socket(raw) as c:
+        c.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n{extra}Connection: close\r\n\r\n".encode())
+        out = b""
+        try:
+            while d := c.recv(4096):
+                out += d
+        except (OSError, ssl.SSLError):
+            pass
+        return c.version(), out.decode(errors="replace")
+
+
 try:
     print("[1] building the two binaries the node and the client actually run")
     dist = os.path.join(TMP, "dist"); os.makedirs(dist)
@@ -122,11 +199,20 @@ try:
         check(f"{out} builds", r.returncode == 0, r.stderr[-500:])
     OBFS = os.path.join(dist, "0trust-obfs")
 
+    def helper(*a, **kw):
+        r = subprocess.run([OBFS, *a], capture_output=True, text=True, timeout=30, **kw)
+        return r.stdout.split()
+
+    PIN, CERT = helper("-new-cert", "static.example-hosting.net")
+    ZUR_EK, ZUR_SEED = helper("-new-kem")
+
     print("\n[2] the control plane advertises a relay only where one exists")
     OBFS_KEY = k32()
     st, b = provision("zur", "203.0.113.10", wg_port=51820,
-                      obfs_port=443, obfs_key=OBFS_KEY)
+                      obfs_port=443, obfs_key=OBFS_KEY, tls_pin=PIN,
+                      tls_host="static.example-hosting.net", kem_ek=ZUR_EK)
     check("a node enrols with a relay", st == 200, (st, b))
+    ZUR = b
     st, b = provision("rey", "203.0.113.20", wg_port=51820)
     check("and one without", st == 200, (st, b))
 
@@ -143,9 +229,12 @@ try:
         check("it hands over the node's key", ob["key"] == OBFS_KEY, ob)
         check("the forwarding target is the node's own loopback",
               ob["target"] == "127.0.0.1:51820", ob)
-        check("and the MTU is reduced for the 55 bytes the relay adds",
-              ob["mtu"] < j["mtu"] and j["mtu"] - ob["mtu"] >= 55,
-              f"plain {j['mtu']} vs obfuscated {ob['mtu']}")
+        check("and the MTU leaves room for what sealing adds",
+              j["mtu"] - ob["mtu"] >= 37,
+              f"plain {j['mtu']} vs stealth {ob['mtu']}")
+        check("and what the HTTPS path needs",
+              (ob["kind"], ob["tls_pin"], ob["tls_host"]) ==
+              ("relay2", PIN, "static.example-hosting.net"), ob)
 
     _, j2 = H.call("POST", "/api/v1/wg/register",
                    {"pubkey": k32(), "device_name": "phone", "region": "rey"},
@@ -173,175 +262,193 @@ try:
         ("a key that is not base64", {"obfs_port": 443, "obfs_key": "!!!!"}),
         ("a 16-byte key", {"obfs_port": 443,
                            "obfs_key": base64.b64encode(os.urandom(16)).decode()}),
+        ("a key exchange key that is not one", {"kem_ek": k32()}),
     ):
         st, b = provision("buc", "203.0.113.30", **extra)
         check(f"refused: {label}", st in (400, 422), (st, b))
 
-    print("\n[4] real packets through the real relay")
-    wg_port = free_udp_port()
-    relay_port = free_udp_port()
+    print("\n[4] real packets, and what the network sees of them")
+    wg_port, relay_port = free_port(), free_port()
     echo = wg_echo(wg_port)
+    elsewhere_port = free_port()            # a service the relay was not told about
+    elsewhere = wg_echo(elsewhere_port)
+    # A stand-in for the control plane's own HTTPS port.
+    control = socket.socket(); control.bind(("127.0.0.1", 0)); control.listen(4)
+    def control_loop():
+        while True:
+            c, _ = control.accept()
+            c.sendall(b"CONTROL:" + c.recv(100)); c.close()
+    threading.Thread(target=control_loop, daemon=True).start()
     p = subprocess.Popen(
         [OBFS, "--listen", f"127.0.0.1:{relay_port}",
-         "--wg-ports", f"{wg_port},52000-52009"],
-        env={**os.environ, "ZTV_OBFS_KEY": OBFS_KEY},
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+         "--wg-ports", f"{wg_port},52000-52009",
+         "--control", "127.0.0.1:%d" % control.getsockname()[1]],
+        env={**os.environ, "ZTV_OBFS_KEY": OBFS_KEY, "ZTV_OBFS_TLS": CERT},
+        stdout=open(os.path.join(TMP, "relay.log"), "w"), stderr=subprocess.STDOUT)
     PROCS.append(p)
-    time.sleep(1.0)
+    H_up = time.time() + 10
+    while time.time() < H_up:
+        try:
+            socket.create_connection(("127.0.0.1", relay_port), 1).close(); break
+        except OSError:
+            time.sleep(0.1)
     check("the relay is running", p.poll() is None,
-          (p.stdout.read() if p.poll() is not None else ""))
+          open(os.path.join(TMP, "relay.log")).read())
 
-    # Drive the client half through a tiny Go program that imports the very
-    # package the CLI uses — not a reimplementation of the protocol, which
-    # would only prove the test agrees with itself.
-    probe_dir, probe_pkg = H.go_probe("roundtrip", '''package main
+    # The client half, from the very package the CLI uses.
+    probe_dir, probe_pkg = H.go_probe("relay", '''package main
 
 import (
-	"encoding/hex"
+	"encoding/json"
 	"fmt"
-	"net"
-	"net/netip"
+	"io"
 	"os"
-	"time"
 
 	"github.com/0trust/cli/internal/obfs"
 )
 
 func main() {
-	key := os.Getenv("KEY")
-	server, target := os.Args[1], os.Args[2]
-	tgt := netip.MustParseAddrPort(target)
-	r, err := obfs.NewRelay(server, key, tgt)
+	var hop obfs.Hop
+	if err := json.Unmarshal([]byte(os.Args[1]), &hop); err != nil {
+		panic(err)
+	}
+	r, err := obfs.NewRelay(hop.Endpoint, hop.Port)
+	if err == nil {
+		err = r.Start()
+	}
 	if err != nil {
-		fmt.Println("ERR", err); os.Exit(1)
+		fmt.Println("ERR", err)
+		os.Exit(1)
 	}
-	if err := r.Start(); err != nil {
-		fmt.Println("ERR", err); os.Exit(1)
-	}
-	defer r.Close()
-
-	// A WireGuard handshake initiation: type 1, three reserved zero bytes.
-	msg := make([]byte, 148)
-	msg[0] = 0x01
-	copy(msg[4:], []byte("handshake"))
-
-	c, _ := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(r.Local))
-	defer c.Close()
-	c.Write(msg)
-	c.SetReadDeadline(time.Now().Add(6 * time.Second))
-	buf := make([]byte, 65535)
-	n, err := c.Read(buf)
-	if err != nil {
-		fmt.Println("NOREPLY", err); os.Exit(1)
-	}
-	psk, _ := obfs.ParseKey(key)
-	wire, _ := obfs.Pack(psk, tgt, msg)
-	fmt.Printf("REPLY %d %s\\n", n, hex.EncodeToString(buf[:9]))
-	fmt.Printf("WIRE %d %s\\n", len(wire), hex.EncodeToString(wire[:8]))
+	fmt.Println(r.Local.Port())
+	io.Copy(io.Discard, os.Stdin)
+	r.Close()
 }
 ''')
-    try:
-        pr = subprocess.run(["go", "run", probe_pkg,
-                             f"127.0.0.1:{relay_port}", f"127.0.0.1:{wg_port}"],
-                            cwd=os.path.join(H.REPO, "client"),
-                            env={**env, "KEY": OBFS_KEY},
-                            capture_output=True, text=True, timeout=300)
-        out = pr.stdout
-        check("a WireGuard handshake completes the round trip through the relay",
-              "REPLY" in out and "504f4e473a01000000" in out,
-              (pr.stdout + pr.stderr)[-400:])
-        wire_line = [l for l in out.splitlines() if l.startswith("WIRE")]
-        if wire_line:
-            size, prefix = wire_line[0].split()[1:]
-            check("the relay adds exactly the overhead the MTU is reduced by",
-                  int(size) == 148 + 55, f"{size} bytes for a 148-byte packet")
-            check("and the WireGuard type byte is gone from the wire",
-                  not prefix.startswith("01000000"),
-                  f"first 4 bytes on the wire are {prefix[:8]} — "
-                  "01000000 is what a DPI signature matches")
-    finally:
-        import shutil as _sh; _sh.rmtree(probe_dir, ignore_errors=True)
+    CLIENT = os.path.join(dist, "client-relay")
+    r = subprocess.run(["go", "build", "-o", CLIENT, probe_pkg], env=env,
+                       cwd=os.path.join(H.REPO, "client"),
+                       capture_output=True, text=True, timeout=300)
+    import shutil
+    shutil.rmtree(probe_dir, ignore_errors=True)
+    check("the client half builds", r.returncode == 0, r.stderr[-400:])
 
-    print("\n[5] the relay is not an open proxy")
-    # A second listener the relay was never told about, standing in for "any
-    # host on the internet a customer would like us to relay to".
-    elsewhere_port = free_udp_port()
-    elsewhere = wg_echo(elsewhere_port)
-    proxy_dir, proxy_pkg = H.go_probe("allowlist", '''package main
+    def client_relay(node_port, port=None, **ep):
+        """Start a client relay to a node; returns its loopback port."""
+        hop = {"endpoint": f"127.0.0.1:{node_port}", "key": OBFS_KEY,
+               "tls_pin": PIN, "tls_host": "static.example-hosting.net",
+               "port": port or wg_port, **ep}
+        q = subprocess.Popen([CLIENT, json.dumps(hop)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+        PROCS.append(q)
+        return int(q.stdout.readline())
 
-import (
-	"fmt"
-	"net"
-	"net/netip"
-	"os"
-	"time"
+    def path_of(port):
+        return ask(port, b"0trust path?", wait=1).decode()
 
-	"github.com/0trust/cli/internal/obfs"
-)
+    def settle(port, want, secs=10):
+        end = time.time() + secs
+        while time.time() < end and path_of(port) != want:
+            time.sleep(0.1)
+        return path_of(port)
 
-// send packs one datagram for dst and reports whether anything came back.
-func send(server string, psk []byte, dst netip.AddrPort) bool {
-	c, err := net.Dial("udp", server)
-	if err != nil {
-		return false
-	}
-	defer c.Close()
-	pkt, err := obfs.Pack(psk, dst, []byte("probe"))
-	if err != nil {
-		return false
-	}
-	c.Write(pkt)
-	c.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, err = c.Read(make([]byte, 65535))
-	return err == nil
-}
+    open_net = Middlebox(relay_port)
+    c1 = client_relay(open_net.port)
+    got = ask(c1)
+    check("a WireGuard handshake completes the round trip", got == b"PONG:" + HANDSHAKE,
+          got[:40])
+    check("over UDP, the fast path", settle(c1, "path:udp") == "path:udp", path_of(c1))
+    open_net.udp_out.clear()
+    for _ in range(40):
+        ask(c1)
+    wire = [d for d in open_net.udp_out if len(d) < 1000]
+    check("the network saw every packet", len(wire) >= 40, len(wire))
+    sizes = {len(d) for d in wire}
+    check("the same message is never the same size twice in a row for long",
+          len(sizes) > 15,
+          f"{sorted(sizes)} — WireGuard's handshake is always 148 bytes, and a "
+          "fixed amount on top of a fixed size is still a signature")
+    constant = [k for k in range(min(map(len, wire)))
+                if len({d[k] for d in wire}) < 8]
+    check("and no byte of it stays the same", not constant,
+          f"positions {constant} hardly vary — that is what a filter matches")
+    bulk = b"\x04\0\0\0" + os.urandom(1388)
+    open_net.udp_out.clear()
+    check("a full-size packet comes back whole", ask(c1, bulk) == b"PONG:" + bulk)
+    check("with exactly the overhead the MTU leaves room for",
+          [len(d) for d in open_net.udp_out if len(d) > 1300] == [len(bulk) + 37],
+          [len(d) for d in open_net.udp_out])
 
-func main() {
-	psk, _ := obfs.ParseKey(os.Getenv("KEY"))
-	server := os.Args[1]
-	allowed := netip.MustParseAddrPort(os.Args[2])
-	denied := netip.MustParseAddrPort(os.Args[3])
-	fmt.Printf("ALLOWED %v\\n", send(server, psk, allowed))
-	fmt.Printf("DENIED %v\\n", send(server, psk, denied))
-}
-''')
-    try:
-        pr = subprocess.run(["go", "run", proxy_pkg,
-                             f"127.0.0.1:{relay_port}",
-                             f"127.0.0.1:{wg_port}",
-                             f"127.0.0.1:{elsewhere_port}"],
-                            cwd=os.path.join(H.REPO, "client"),
-                            env={**env, "KEY": OBFS_KEY},
-                            capture_output=True, text=True, timeout=300)
-        out = pr.stdout
-        # The allowed leg must work, or the denied leg proves nothing.
-        check("the allowlisted destination answers", "ALLOWED true" in out,
-              (pr.stdout + pr.stderr)[-300:] + "\n  without this the next "
-              "check would pass on a relay that forwards nothing at all")
-        check("a destination off the allowlist is dropped in silence",
-              "DENIED false" in out,
-              (pr.stdout + pr.stderr)[-300:] + "\n  every customer holds this "
-              "key — a relay that forwards anywhere is an open proxy")
-    finally:
-        import shutil as _sh; _sh.rmtree(proxy_dir, ignore_errors=True)
-        elsewhere.close()
+    print("\n[5] a network that blocks UDP")
+    blocked = Middlebox(relay_port); blocked.block = True
+    t0 = time.time()
+    c2 = client_relay(blocked.port)
+    got = ask(c2)
+    took = time.time() - t0
+    check("the first handshake still gets through", got == b"PONG:" + HANDSHAKE, got[:40])
+    check("in under four seconds", took < 4, f"{took:.1f}s")
+    check("over HTTPS", path_of(c2) == "path:https", path_of(c2))
+    check("a full-size packet too", ask(c2, bulk) == b"PONG:" + bulk)
+    flow = bytes(blocked.tcp_out[0]) if blocked.tcp_out else b""
+    check("which opens like a browser's TLS connection",
+          flow[:3] == b"\x16\x03\x01" and b"static.example-hosting.net" in flow
+          and b"\x02h2\x08http/1.1" in flow, flow[:80])
+    check("with a post-quantum key share in it (X25519MLKEM768)",
+          struct.pack(">HH", 0x11ec, 1216) in flow, "not offered")
+    check("and nothing of what is inside", b"handshake" not in flow
+          and b"websocket" not in flow and b"sid=" not in flow)
 
-    print("\n[6] a wrong key gets nothing, and says nothing")
-    sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sk.settimeout(1.5)
+    # The laptop is carried from a network that passes UDP to one that does not.
+    check("a tunnel already up moves over when UDP stops",
+          ask(c1) == b"PONG:" + HANDSHAKE)
+    open_net.block = True
+    for _ in range(12):
+        if ask(c1, wait=1.0) and path_of(c1) == "path:https":
+            break
+    check("by itself, within a dozen seconds", path_of(c1) == "path:https", path_of(c1))
+
+    print("\n[6] strangers, probers and people with the key")
+    ver, page = tls_get(relay_port, "/")
+    check("a browser finds a small web page, over TLS 1.3",
+          ver == "TLSv1.3" and page.startswith("HTTP/1.1 200") and "It works" in page, page)
+    check("and an ordinary 404 anywhere else",
+          tls_get(relay_port, "/admin")[1].startswith("HTTP/1.1 404"))
+    up = "Upgrade: websocket\r\nX-Mode: d\r\nCookie: sid=" + "A" * 64 + "\r\n"
+    # Connection: close is already in the request, so this is a bad upgrade
+    # twice over; what matters is that it looks like the page.
+    check("a wrong password looks exactly like no password",
+          tls_get(relay_port, "/", up)[1].split("\r\n\r\n")[1] ==
+          page.split("\r\n\r\n")[1])
+    c3 = client_relay(relay_port, tls_pin=helper("-new-cert", "x")[0])
+    blocked_pin = Middlebox(relay_port); blocked_pin.block = True
+    c4 = client_relay(blocked_pin.port, tls_pin=helper("-new-cert", "x")[0])
+    check("a client refuses a certificate that is not the node's",
+          ask(c4, wait=4) == b"" and path_of(c4) == "path:", path_of(c4))
+    sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); sk.settimeout(1.5)
     sk.sendto(os.urandom(200), ("127.0.0.1", relay_port))
+    for d in open_net.udp_out[-3:]:
+        sk.sendto(d, ("127.0.0.1", relay_port))
+    # A recorded probe, which the node answered the first time.
+    fresh = Middlebox(relay_port); c5 = client_relay(fresh.port); settle(c5, "path:udp")
+    probe_pkt = max(fresh.udp_out, key=len)
+    sk.sendto(probe_pkt, ("127.0.0.1", relay_port))
     try:
-        sk.recvfrom(65535)
-        answered = True
+        answered = sk.recvfrom(65535)[0]
     except socket.timeout:
-        answered = False
+        answered = b""
     sk.close()
-    check("random bytes get no reply at all", not answered,
-          "answering an unopenable packet — even with an error — tells a "
-          "prober that something speaks here")
+    check("random bytes and replayed packets get no reply", not answered,
+          "a reply tells a prober that something speaks here")
+    # Every customer holds the relay key, so the port list is all that stands
+    # between this and an open proxy with a published password.
+    for label, box in (("UDP", relay_port), ("HTTPS", None)):
+        if box is None:
+            mb = Middlebox(relay_port); mb.block = True; box = mb.port
+        c6 = client_relay(box, port=elsewhere_port)
+        check(f"a port off the list gets nothing over {label}", ask(c6, wait=3) == b"",
+              "the relay forwards anywhere it is asked to")
 
     print("\n[7] enrolment writes the relay's environment, and removes it")
-    import shutil
     box = os.path.join(TMP, "box"); os.makedirs(box)
     root = os.path.join(box, "root")
     for d in ("etc/wireguard", "etc/0trust", "var/0trust", "etc/dnsmasq.d",
@@ -370,7 +477,7 @@ func main() {
             env={**os.environ,
                  "PATH": os.path.join(EMU, "bin") + ":" + os.environ["PATH"],
                  "STUB_LOG": os.path.join(box, "stub.log"), "STUB_STATE": root,
-                 "ZTV_ROOT": root, "ZTV_NODE_ENV": envf,
+                 "ZTV_ROOT": root, "ZTV_NODE_ENV": envf, "ZTV_RELAY_BIN": OBFS,
                  "ZTV_LIBDIR": os.path.join(root, "lib"),
                  "ZTV_PUBLIC_IP": ip, "ZTV_NODE_IPV6": "false", "HOME": box})
 
@@ -393,6 +500,19 @@ func main() {
         check("the file is root-only — the key must not be world-readable",
               oct(os.stat(obfs_env).st_mode)[-3:] == "600",
               oct(os.stat(obfs_env).st_mode))
+        ev = dict(l.split("=", 1) for l in txt.splitlines() if "=" in l)
+        c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+        row = c.execute("SELECT * FROM mesh_nodes WHERE public_ip='203.0.113.99'").fetchone()
+        check("the certificate it serves is the one it published",
+              row["tls_pin"] == ev["ZTV_OBFS_PIN"] and ev["ZTV_OBFS_TLS"], ev.get("ZTV_OBFS_PIN"))
+        men = open(os.path.join(root, "etc/0trust/meshd.env")).read()
+        seed = re.search(r"^ZTV_NODE_KEM_SEED=(.+)$", men, re.M)
+        import pq
+        box_ = pq.seal_for_node(row["kem_ek"], {"dev": "psk"})
+        r2 = subprocess.run([OBFS, "-open-psks"], input=json.dumps(box_), text=True,
+                            capture_output=True, env={"ZTV_NODE_KEM_SEED": seed.group(1) if seed else ""})
+        check("and it holds the key to what is sealed for it",
+              r2.returncode == 0 and json.loads(r2.stdout) == {"dev": "psk"}, r2.stderr)
         # The control plane must have been told the same port.
         row = [n for n in
                sqlite3.connect(DB).execute(
@@ -460,8 +580,8 @@ func main() {
     # net.ListenUDP fails first, which the relay logs per packet — and at
     # that rate the log line is the denial of service.
     relay_src = open(os.path.join(H.REPO, "client", "internal", "obfs",
-                                  "relay.go")).read()
-    m = re.search(r"^const MaxFlows = (\d+)$", relay_src, re.M)
+                                  "server.go")).read()
+    m = re.search(r"^const MaxFlows = (\d+)", relay_src, re.M)
     check("the relay declares a flow cap", m is not None,
           "without one, a single sender opens a socket and a goroutine per "
           "source port until the node runs out of file descriptors")
@@ -472,30 +592,23 @@ func main() {
           "repository controls")
     if m and n:
         check("the fd limit is comfortably above the flow cap",
-              int(n.group(1)) >= int(m.group(1)) * 2,
+              int(n.group(1)) >= int(m.group(1)) * 4,
               f"LimitNOFILE={n.group(1)} against MaxFlows={m.group(1)} — the "
               f"cap has to bind first, or ListenUDP fails and the per-packet "
               f"error log becomes the load")
 
     inst = open(os.path.join(H.REPO, "scripts", "install.sh")).read()
     check("install.sh verifies the relay is LISTENING, not merely started",
-          "ss -lunp" in inst and "NOTHING is listening" in inst,
+          "ss -lun" in inst and "NOTHING is listening" in inst,
           "systemctl start returning 0 says the unit launched, not that "
           "anything answers — bug class #16")
-    pkg = open(os.path.join(H.REPO, "client", "internal", "obfs",
-                            "shadowsocks.go")).read()
-    for phrase, why in (
-        ("It is not authentication", "the key is shared by every customer on the node"),
-        ("not protection against traffic analysis", "sizes and timing are unchanged"),
-        ("does not survive a block on UDP", "this is UDP in, UDP out"),
-    ):
-        check(f"the package states plainly: {phrase!r}", phrase in pkg, why)
+    pkg = " ".join(open(os.path.join(H.REPO, "client", "internal", "obfs",
+                                     "packet.go")).read().replace("//", "").split())
+    for phrase in ("It is not authentication",
+                   "not protection against traffic analysis"):
+        check(f"the package states plainly: {phrase!r}", phrase in pkg)
 
-    print("\n[8b] the real CLI, connecting through the real relay")
-    # Everything above tests the halves. This is the whole path a customer
-    # takes: `0trust connect --obfuscate` against a node that offers one —
-    # register, spawn the relay, rewrite the peer endpoint to loopback, write
-    # the config with the reduced MTU. None of it had ever been executed.
+    print("\n[8b] the real CLI, from connect to disconnect")
     HOME_ = os.path.join(TMP, "home"); os.makedirs(HOME_, exist_ok=True)
     WGDIR = os.path.join(TMP, "wg"); os.makedirs(WGDIR, exist_ok=True)
     CLI = os.path.join(dist, "0trust")
@@ -520,63 +633,103 @@ func main() {
         # be the SKIP-standing-in-for-a-pass shape; say which it is.
         print("      (not root — connect cannot run; the relay halves are "
               "covered above)")
-        rc, out = cli("connect", "zur", "--obfuscate")
+        rc, out = cli("connect", "zur")
         check("connect without root refuses rather than half-running",
               rc != 0 and not os.path.exists(conf), out[-300:])
     else:
-        rc, out = cli("connect", "zur")
-        check("a plain connect succeeds", rc == 0, out[-500:])
-        plain = open(conf).read()
-        check("and points straight at the node",
-              "Endpoint = 203.0.113.10:51820" in plain, plain)
-        check("with no MTU override", "MTU =" not in plain or "MTU = 1420" in plain,
-              plain)
-        check("status calls the transport direct",
-              "direct" in cli("status")[1].lower(), cli("status")[1][-400:])
+        def state_():
+            return json.load(open(os.path.join(HOME_, ".config", "0trust", "state.json")))
+        def db_psk():
+            c = sqlite3.connect(DB)
+            return c.execute("SELECT psk, psk_pq FROM devices WHERE pubkey = ?",
+                             (state_()["public_key"],)).fetchone()
+        def conf_psk():
+            m = re.search(r"PresharedKey = (\S+)", open(conf).read())
+            return m and m.group(1)
 
-        rc, out = cli("connect", "zur", "--obfuscate")
-        check("connect --obfuscate succeeds", rc == 0, out[-600:])
-        check("and says obfuscation is ON", "obfuscation ON" in out, out[-400:])
+        rc, out = cli("connect", "zur")
+        check("a plain `connect` is stealth, without being asked",
+              rc == 0 and "stealth ON" in out, out[-600:])
         ob_cfg = open(conf).read()
         m = re.search(r"Endpoint = 127\.0\.0\.1:(\d+)", ob_cfg)
-        check("the peer endpoint is now the local relay", bool(m), ob_cfg)
-        check("and the MTU dropped for the relay's overhead",
-              "MTU = 1360" in ob_cfg,
+        check("the peer endpoint is the local relay", bool(m), ob_cfg)
+        check("and the MTU leaves room for it", "MTU = 1360" in ob_cfg,
               ob_cfg + "\n  a handshake fits at any MTU, so getting this "
               "wrong brings the tunnel up healthy and drops full-size packets")
-
-        state = json.load(open(os.path.join(HOME_, ".config", "0trust", "state.json")))
-        check("state records a live relay pid", state.get("relay_pid", 0) > 0, state)
-        check("and the setting is sticky", state.get("obfuscate") is True, state)
+        check("state records a live relay", state_().get("relay_pid", 0) > 0, state_())
         if m:
-            # The relay must really be bound where the config says.
-            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            probe.settimeout(1)
-            try:
-                probe.sendto(b"x", ("127.0.0.1", int(m.group(1))))
-                bound = True
-            except OSError:
-                bound = False
-            probe.close()
-            check("something is actually listening on that loopback port", bound,
-                  "the config names a port nothing answers on")
+            check("something is listening on that loopback port",
+                  path_of(int(m.group(1))).startswith("path:"))
+        check("status does not claim a way through that it has not found",
+              "no way through" in cli("status")[1], cli("status")[1][-400:])
 
-        check("status now calls the transport obfuscated",
-              "obfuscated" in cli("status")[1].lower(), cli("status")[1][-400:])
+        psk1, agreed = db_psk()
+        check("client and control plane agreed the same pre-shared key",
+              bool(psk1) and conf_psk() == psk1, (conf_psk(), psk1))
+        check("with ML-KEM", bool(agreed), agreed)
 
-        # A node with no relay must produce a DIRECT tunnel and say so, not a
-        # config aimed at a relay that does not exist.
+        cli("disconnect")
+        rc, out = cli("connect", "zur")
+        check("a reconnect keeps that key, so it does not wait for the node",
+              rc == 0 and conf_psk() == psk1 == db_psk()[0], out[-300:])
+        st_ = state_(); st_["psk_at"] -= 8 * 86400
+        json.dump(st_, open(os.path.join(HOME_, ".config", "0trust", "state.json"), "w"))
+        rc, out = cli("connect", "zur")
+        check("and after a week it is replaced",
+              rc == 0 and conf_psk() == db_psk()[0] != psk1, out[-300:])
+
+        # A client that has lost its state must not be told "you have it".
+        st_ = state_(); st_["psk"] = k32()
+        json.dump(st_, open(os.path.join(HOME_, ".config", "0trust", "state.json"), "w"))
+        rc, out = cli("connect", "zur")
+        check("a client holding the wrong key gets a new one",
+              rc == 0 and conf_psk() == db_psk()[0], out[-300:])
+
         rc, out = cli("connect", "rey")
         check("a node with no relay connects directly and says so",
               rc == 0 and "does not run a relay" in out, out[-500:])
-        rey_cfg = open(conf).read()
         check("its config points at the node, not loopback",
-              "127.0.0.1:" not in rey_cfg, rey_cfg)
+              "127.0.0.1:" not in open(conf).read(), open(conf).read())
+        check("and status says direct", "direct" in cli("status")[1], cli("status")[1][-400:])
+
+        rc, out = cli("connect", "zur", "--no-stealth")
+        plain = open(conf).read()
+        check("--no-stealth points straight at the node",
+              rc == 0 and "Endpoint = 203.0.113.10:51820" in plain, plain)
+        rc, out = cli("connect", "zur")
+        check("and is remembered", "203.0.113.10:51820" in open(conf).read(), out[-300:])
+        rc, out = cli("connect", "zur", "--obfuscate")
+        check("the old name of the option still turns it on",
+              rc == 0 and "stealth ON" in out, out[-300:])
+        rc, out = cli("connect", "zur", "--no-steatlh")
+        check("a misspelled option is refused, not ignored",
+              rc != 0 and "--no-steatlh" in out, out[-300:])
 
         rc, out = cli("disconnect")
-        state = json.load(open(os.path.join(HOME_, ".config", "0trust", "state.json")))
         check("disconnect clears the relay from state",
-              not state.get("relay_active") and not state.get("relay_pid"), state)
+              not state_().get("relay_active") and not state_().get("relay_pid"), state_())
+
+    print("\n[8c] no pre-shared key crosses the network readable")
+    dev = k32()
+    offer_ek, offer_seed = helper("-new-kem")
+    raw = json.dumps(H.call("POST", "/api/v1/wg/register",
+                            {"pubkey": dev, "device_name": "pq", "region": "zur",
+                             "supports_psk": True, "kem_ek": offer_ek},
+                            headers={"X-Account-Token": tok}))
+    dev_psk = sqlite3.connect(DB).execute(
+        "SELECT psk FROM devices WHERE pubkey = ?", (dev,)).fetchone()[0]
+    check("not in the answer to the client", dev_psk and dev_psk not in raw, raw[-300:])
+    st, pe = H.call("GET", f"/api/v1/wg/peers?node_id={ZUR['node_id']}",
+                    headers={"X-Node-Psk": ZUR["node_psk"]})
+    check("nor in the answer to the node", st == 200 and dev_psk not in json.dumps(pe)
+          and "preshared_key" not in json.dumps(pe), str(pe)[:300])
+    r = subprocess.run([OBFS, "-open-psks"], capture_output=True, text=True,
+                       input=json.dumps(pe), env={"ZTV_NODE_KEM_SEED": ZUR_SEED})
+    check("and the node opens it with its own key",
+          r.returncode == 0 and json.loads(r.stdout).get(dev) == dev_psk, r.stderr)
+    r = subprocess.run([OBFS, "-open-psks"], capture_output=True, text=True,
+                       input=json.dumps(pe), env={"ZTV_NODE_KEM_SEED": offer_seed})
+    check("which nobody else's key does", r.returncode != 0, r.stdout)
 
     print("\n[9] the Android app's own transport, compiled and run")
     # A second implementation of a wire format is a liability: two
@@ -587,12 +740,11 @@ func main() {
     # too — so the mitigation is that the Kotlin is tested AGAINST the Go,
     # with real packets, rather than each against itself.
     #
-    # This works at all only because ObfsCrypto, ObfsRelay and AllowedIps
-    # carry no android.* references. If somebody adds one, this section stops
+    # This works at all only because these files carry no android.* references. If somebody adds one, this section stops
     # compiling and the check below says why.
     KT = os.path.join(H.REPO, "mobile", "android", "app", "src", "main",
                       "java", "vpn", "zerotrust", "app")
-    PURE = ["ObfsCrypto.kt", "ObfsRelay.kt", "AllowedIps.kt"]
+    PURE = ["ObfsCrypto.kt", "ObfsRelay.kt", "AllowedIps.kt", "PostQuantum.kt"]
     for f in PURE:
         body = open(os.path.join(KT, f)).read()
         code = "\n".join(l for l in body.splitlines()
@@ -629,7 +781,19 @@ func main() {
         ["bash", os.path.join(H.REPO, "mobile", "android", "syntax-check.sh")],
         capture_output=True, text=True, timeout=900,
         env={**os.environ, "KOTLIN_CACHE_DIR": kt_cache})
-    if not (os.path.exists(kotlinc) and os.path.exists(stdlib)):
+    # The library the app takes ML-KEM from, at the version it takes.
+    gradle = open(os.path.join(H.REPO, "mobile", "android", "app", "build.gradle.kts")).read()
+    bcv = re.search(r"org\.bouncycastle:bcprov-jdk18on:([\d.]+)", gradle).group(1)
+    bc = os.path.join(kt_cache, f"bcprov-jdk18on-{bcv}.jar")
+    for base in ("https://maven-central.storage-download.googleapis.com/maven2",
+                 "https://repo1.maven.org/maven2"):
+        if not os.path.exists(bc):
+            subprocess.run(["curl", "-fsS", "--retry", "3", "-o", bc + ".tmp", base +
+                            f"/org/bouncycastle/bcprov-jdk18on/{bcv}/bcprov-jdk18on-{bcv}.jar"])
+            if os.path.exists(bc + ".tmp"):
+                os.replace(bc + ".tmp", bc)
+    libs = stdlib + ":" + bc
+    if not all(map(os.path.exists, (kotlinc, stdlib, bc))):
         # A genuine "does not apply" only if the toolchain cannot be had at
         # all — no network, or Maven Central rate-limiting the fetch. Say so
         # specifically, and never attempt a compile that is certain to die
@@ -645,8 +809,10 @@ func main() {
         # node binary already listening from section [4].
         open(os.path.join(work, "Drive.kt"), "w").write('''
 import vpn.zerotrust.app.AllowedIps
-import vpn.zerotrust.app.ObfsCrypto
+import vpn.zerotrust.app.ControlProxy
 import vpn.zerotrust.app.ObfsRelay
+import vpn.zerotrust.app.PskOffer
+import vpn.zerotrust.app.RelayEndpoint
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -696,74 +862,63 @@ fun complement(): Boolean {
     return true
 }
 
+fun ask(port: Int, msg: ByteArray): ByteArray? {
+    val c = DatagramSocket(); c.soTimeout = 8000
+    c.send(DatagramPacket(msg, msg.size, InetAddress.getByName("127.0.0.1"), port))
+    val p = DatagramPacket(ByteArray(65535), 65535)
+    return try { c.receive(p); p.data.copyOf(p.length) } catch (t: Throwable) { null }
+}
+
 fun main(args: Array<String>) {
     println(if (complement()) "COMPLEMENT-OK" else "COMPLEMENT-BAD")
-
     val key = System.getenv("KEY")
-    val serverPort = args[0].toInt()
-    val wgPort = args[1].toInt()
-    val lo = InetAddress.getByName("127.0.0.1")
-    val target = InetSocketAddress(lo, wgPort)
+    val pin = args[3]; val wg = args[2].toInt()
+    val hs = ByteArray(148).also { it[0] = 1; "handshake".toByteArray().copyInto(it, 4) }
+    val big = ByteArray(1392) { (it * 7).toByte() }.also { it[0] = 4 }
+    val pong = "PONG:".toByteArray()
 
-    val relay = ObfsRelay("127.0.0.1", serverPort, key, target)
-    val port = relay.start()
+    // args 0: a network that passes UDP. args 1: one that does not.
+    for ((name, port) in listOf("OPEN" to args[0].toInt(), "BLOCKED" to args[1].toInt())) {
+        val r = ObfsRelay(RelayEndpoint("127.0.0.1", port, key, pin), wg)
+        val local = r.start()
+        val a = ask(local, hs)
+        println("$name handshake ${a.contentEquals(pong + hs)}")
+        println("$name full ${ask(local, big).contentEquals(pong + big)}")
+        // Larger than UDP can carry once sealed, so the send fails.
+        val c = DatagramSocket()
+        val huge = ByteArray(65500)
+        c.send(DatagramPacket(huge, huge.size, InetAddress.getByName("127.0.0.1"), local))
+        Thread.sleep(200)
+        println("$name after-failure ${ask(local, hs).contentEquals(pong + hs)}")
+        println("$name path ${r.path}")
+        r.stop()
+        println("$name stopped ${!r.isRunning}")
+    }
 
-    val msg = ByteArray(148); msg[0] = 1
-    "handshake".toByteArray().copyInto(msg, 4)
-    val c = DatagramSocket(); c.soTimeout = 8000
-    c.send(DatagramPacket(msg, msg.size, InetSocketAddress(lo, port)))
-    val buf = ByteArray(65535)
-    val reply = DatagramPacket(buf, buf.size)
-    try {
-        c.receive(reply)
-        println("REPLY " + reply.length + " " +
-                buf.copyOf(9).joinToString("") { "%02x".format(it) })
-    } catch (t: Throwable) { println("NOREPLY $t") }
+    val wrong = ObfsRelay(RelayEndpoint("127.0.0.1", args[1].toInt(), key, args[4]), wg)
+    val wl = wrong.start(); Thread.sleep(3000)
+    println("WRONGPIN ${wrong.path}"); wrong.stop()
 
-    val psk = ObfsCrypto.parseKey(key)
-    val wire = ObfsCrypto.pack(psk, target, msg)
-    println("WIRE " + wire.size + " " +
-            wire.copyOf(4).joinToString("") { "%02x".format(it) })
-    println("OVERHEAD " + ObfsCrypto.OVERHEAD)
+    ControlProxy(RelayEndpoint("127.0.0.1", args[0].toInt(), key, pin)).use { p ->
+        val s = java.net.Socket(); s.connect(p.address); s.soTimeout = 8000
+        s.getOutputStream().write("CONNECT example.com:443 HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n".toByteArray())
+        val b = ByteArray(200); var n = s.getInputStream().read(b)
+        s.getOutputStream().write("hello".toByteArray())
+        val m = s.getInputStream().read(b, n, 100)
+        println("CONTROL " + String(b, 0, n + maxOf(m, 0)).replace("\\r\\n", "|"))
+    }
 
-    // A packet the Kotlin side sealed must open on the Kotlin side too, and
-    // a wrong key must not open it.
-    val back = ObfsCrypto.unpack(psk, wire)
-    println("ROUNDTRIP " + (back.payload.contentEquals(msg) &&
-                            back.dst.port == wgPort))
-    val other = ObfsCrypto.parseKey(
-        java.util.Base64.getEncoder().encodeToString(ByteArray(32) { 7 }))
-    println("WRONGKEY " + try { ObfsCrypto.unpack(other, wire); false }
-                          catch (t: Throwable) { true })
-
-    // A datagram big enough that sealing it overflows the maximum UDP
-    // payload, so the upstream send throws — then a normal handshake right
-    // after it. DatagramPacket.length is both capacity in and size out and it
-    // PERSISTS, so a version that reset it only on the success path would
-    // truncate this second packet to whatever the failed one measured, and
-    // the tunnel would start corrupting traffic after its first hiccup
-    // instead of failing.
-    val huge = ByteArray(65500)
-    c.send(DatagramPacket(huge, huge.size, InetSocketAddress(lo, port)))
-    Thread.sleep(200)
-    val again = ByteArray(148); again[0] = 1
-    "second".toByteArray().copyInto(again, 4)
-    c.send(DatagramPacket(again, again.size, InetSocketAddress(lo, port)))
-    try {
-        c.receive(reply)
-        println("AFTERFAIL " + reply.length)
-    } catch (t: Throwable) { println("AFTERFAIL none") }
-
-    relay.stop()
-    println("STOPPED " + !relay.isRunning)
-    c.close()
+    val o = PskOffer()
+    println("OFFER " + o.publicKey)
+    println("PSK " + o.psk(readLine()!!, "device-key"))
+    println("PSKID " + PskOffer.id("abc"))
 }
 ''')
         srcs = [os.path.join(KT, f) for f in PURE] + [os.path.join(work, "Drive.kt")]
         r = subprocess.run(
             ["java", "-cp", os.path.join(kt_cache, "*"),
              "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
-             "-cp", stdlib, "-d", os.path.join(work, "out"), "-nowarn"] + srcs,
+             "-cp", libs, "-d", os.path.join(work, "out"), "-nowarn"] + srcs,
             capture_output=True, text=True, timeout=900)
         compiled = os.path.isdir(os.path.join(work, "out"))
         # Second line of defence on the same confusion. A compiler that
@@ -788,50 +943,36 @@ fun main(args: Array<String>) {
                   "\n          ".join(why[:6]) or log[-600:])
 
         if compiled:
-            # Reuse the Go relay and WireGuard stub from section [4], both
-            # still running, so this is Kotlin client -> Go node -> back.
-            rk = subprocess.run(
-                ["java", "-cp", os.path.join(work, "out") + ":" + stdlib, "DriveKt",
-                 str(relay_port), str(wg_port)],
-                capture_output=True, text=True, timeout=300,
-                env={**os.environ, "KEY": OBFS_KEY})
-            out = rk.stdout
+            shut = Middlebox(relay_port); shut.block = True
+            kt = subprocess.Popen(
+                ["java", "-cp", os.path.join(work, "out") + ":" + libs, "DriveKt",
+                 str(relay_port), str(shut.port), str(wg_port), PIN,
+                 helper("-new-cert", "x")[0]],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, env={**os.environ, "KEY": OBFS_KEY})
+            out, want_psk = "", None
+            for line in kt.stdout:
+                out += line
+                if line.startswith("OFFER "):
+                    import pq
+                    want_psk, ct = pq.new_device_psk(line.split()[1], "device-key")
+                    kt.stdin.write(ct + "\n"); kt.stdin.flush()
+            kt.wait(timeout=60)
             check("the AllowedIPs complement covers everything but the node, "
-                  "exactly", "COMPLEMENT-OK" in out,
-                  (rk.stdout + rk.stderr)[-500:] + "\n  too little excluded "
-                  "loops the tunnel; too much routes traffic outside it with "
-                  "no error anywhere")
-            check("a WireGuard handshake goes Kotlin -> Go relay -> back",
-                  "504f4e473a01000000" in out,
-                  (rk.stdout + rk.stderr)[-500:] + "\n  the two implementations "
-                  "of the packet format do not agree")
-            wire = [l for l in out.splitlines() if l.startswith("WIRE")]
-            over = [l for l in out.splitlines() if l.startswith("OVERHEAD")]
-            check("and adds exactly the overhead the Go side does",
-                  bool(wire) and int(wire[0].split()[1]) == 148 + 55,
-                  wire)
-            check("with the same Overhead constant, measured not copied",
-                  bool(over) and over[0].split()[1] == "55", over)
-            check("the WireGuard type byte is gone from the Kotlin wire too",
-                  bool(wire) and not wire[0].split()[2].startswith("01000000"),
-                  wire)
-            check("a Kotlin-sealed packet reopens as itself",
-                  "ROUNDTRIP true" in out, out[-300:])
-            check("and does not open under a different key",
-                  "WRONGKEY true" in out, out[-300:])
-            # This was first written as "a packet after a failure is not
-            # truncated" and was toothless: the only reachable send failure
-            # is an oversized datagram, and everything after one is smaller,
-            # so no length ever carried over. What the sequence DOES prove is
-            # that a failed send leaves the relay carrying traffic — a `return`
-            # in that catch instead of a continue kills the transport under a
-            # live tunnel, and the mutation for that turns this red.
-            check("a failed send does not kill the relay",
-                  "AFTERFAIL 153" in out,
-                  (rk.stdout + rk.stderr)[-500:] + "\n  the pump exited on the "
-                  "first oversized datagram and stopped carrying the tunnel")
-            check("stopping the relay really stops it",
-                  "STOPPED true" in out, out[-300:])
+                  "exactly", "COMPLEMENT-OK" in out, out[-500:])
+            for net, path in (("OPEN", "UDP"), ("BLOCKED", "HTTPS")):
+                word = "with UDP" if net == "OPEN" else "with UDP blocked"
+                for what in ("handshake", "full", "after-failure", "stopped"):
+                    check(f"{word}: {what}", f"{net} {what} true" in out, out[-900:])
+                check(f"{word}: it uses {path}", f"{net} path {path}\n" in out, out[-900:])
+            check("it refuses a certificate that is not the node's",
+                  "WRONGPIN NONE" in out, out[-500:])
+            check("the way to the control plane through a node works",
+                  "CONTROL HTTP/1.1 200 OK||CONTROL:hello" in out, out[-500:])
+            check("it agrees the same post-quantum key as the control plane",
+                  bool(want_psk) and f"PSK {want_psk}\n" in out, out[-300:])
+            check("and names a key the same way", f"PSKID {pq.key_id('abc')}\n" in out,
+                  out[-300:])
 
     print("\n[10] what the apps may and may not claim")
     # Android HAS the switch now, so "obfuscat" is no longer banned there.
@@ -863,9 +1004,9 @@ fun main(args: Array<String>) {
             if f.endswith(".swift"):
                 t = open(os.path.join(dirpath, f), encoding="utf-8",
                          errors="replace").read().lower()
-                if "dpi protection" in t:
+                if "dpi protection" in t or "stealth" in t:
                     ios_hits.append(f)
-    check("iOS promises no DPI protection, because it has none", not ios_hits,
+    check("iOS promises no stealth, because it has none", not ios_hits,
           f"{ios_hits} — WireGuardKit owns the packet path there and no relay "
           "sits in front of it; a switch would be a control that does nothing")
 

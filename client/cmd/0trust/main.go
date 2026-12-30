@@ -59,8 +59,7 @@ func main() {
 		// last time". A safety setting that silently switches itself off
 		// because the flag was not repeated is worse than not having one.
 		var killSwitch *bool
-		// Same tri-state, same reason: --obfuscate is sticky, so someone
-		// behind a filter does not lose it by forgetting the flag once.
+		// Same tri-state, same reason.
 		var obfuscate *bool
 		var mtuOverride *int
 		var mtuErr error
@@ -95,14 +94,18 @@ func main() {
 			case a == "--no-kill-switch":
 				f := false
 				killSwitch = &f
-			case a == "--obfuscate":
+			case a == "--stealth", a == "--obfuscate": // the old name still works
 				t := true
 				obfuscate = &t
-			case a == "--no-obfuscate":
+			case a == "--no-stealth", a == "--no-obfuscate":
 				f := false
 				obfuscate = &f
 			case !strings.HasPrefix(a, "--"):
 				region = a
+			default:
+				// Ignoring it would let "--no-steatlh" look like it worked.
+				fmt.Fprintf(os.Stderr, "✗ connect has no option %s. See: 0trust help\n", a)
+				os.Exit(1)
 			}
 		}
 		if mtuErr != nil {
@@ -140,8 +143,8 @@ func main() {
 		}
 		err = gui.Serve(open)
 	case "relay":
-		// Not in the help text and not meant to be typed. `0trust connect
-		// --obfuscate` re-executes this binary with it to run the transport
+		// Not in the help text and not meant to be typed. `0trust connect`
+		// re-executes this binary with it to run the stealth transport
 		// as a process that outlives connect. Documenting it as a user
 		// command would invite someone to run it by hand against a tunnel
 		// that is not expecting it.
@@ -193,9 +196,9 @@ COMMANDS
         [--no-mtu]               Go back to the published MTU
         [--kill-switch]          Block any traffic outside the tunnel (sticky)
         [--no-kill-switch]       Turn that back off
-        [--obfuscate]            Hide that this is WireGuard, at a cost in
-                                   speed (sticky). See OBFUSCATION below
-        [--no-obfuscate]         Turn that back off — the default
+        [--no-stealth]           Plain WireGuard, which any network can
+                                   recognize (sticky). See STEALTH below
+        [--stealth]              Turn stealth back on — the default
                                    region:  entry region (default: zur)
                                    --exit:  enable multi-hop; exit region
   topup [months]                 Extend the subscription — 1, 3 or 12 months
@@ -228,24 +231,18 @@ EXAMPLES
   0trust export --exit buc --name phone     QR for iOS/Android WireGuard app
   sudo 0trust gui                     graphical client
 
-OBFUSCATION
-  Off by default. On, each packet is sealed in a Shadowsocks AEAD frame
-  before it leaves your machine, so the tunnel does not have WireGuard's
-  handshake signature on the wire and deep packet inspection cannot
-  identify the protocol.
-
-  What it costs: every packet takes an extra trip through userspace at each
-  end, and 55 bytes of the payload. Expect noticeably less throughput. If
-  nobody is filtering your connection, leave it off — you gain nothing.
+STEALTH
+  On by default. Everything that leaves your machine is encrypted down to
+  the last byte, with nothing fixed for a filter to match, so deep packet
+  inspection cannot tell that it is WireGuard. Where a network blocks UDP,
+  the tunnel moves to an HTTPS connection on port 443 by itself, and moves
+  back when UDP works again. "0trust status" says which one is in use.
 
   What it does NOT do: it does not hide that you are talking to this
-  address, how much, or when. It is not authentication — every customer on
-  a node shares its relay key, and WireGuard remains the only thing
-  authenticating anyone. It is UDP in and UDP out, so a network that blocks
-  all outbound UDP blocks this too.
+  address, how much, or when. A network that opens HTTPS connections to
+  inspect them, or allows only addresses it knows, still stops it.
 
-  Not every node runs a relay. If the one you land on does not, connect
-  says so and gives you a direct tunnel rather than pretending.
+  A server without it gets you a direct tunnel, and connect says so.
 
 CONNECT / DISCONNECT / ROTATE NEED ROOT
   sudo 0trust connect`)
@@ -681,9 +678,13 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 		fmt.Println("  run: sudo 0trust disconnect")
 		fmt.Println()
 		fmt.Println("  Most likely causes, in order:")
-		fmt.Println("    - UDP is blocked on this network (hotel/corporate wifi).")
-		fmt.Println("      Disconnect, then try another region, or multi-hop, which")
-		fmt.Println("      uses a different port: sudo 0trust connect zur --exit rey")
+		if tr.Active {
+			fmt.Println("    - this network lets neither UDP nor HTTPS through to the node.")
+			fmt.Println("      Disconnect, then try another region.")
+		} else {
+			fmt.Println("    - this network blocks WireGuard, or UDP altogether. Stealth gets")
+			fmt.Println("      through both: sudo 0trust connect --stealth")
+		}
 		fmt.Println("    - the node is down — check https://0trustvpn.com/status")
 		fmt.Println("    - the subscription lapsed: 0trust status")
 		return fmt.Errorf("tunnel up but no handshake")
@@ -977,7 +978,7 @@ func cmdDisconnect() error {
 	if err == nil && (st.RelayActive || st.RelayPID > 0) {
 		transport.Stop(st)
 		_ = st.Save()
-		fmt.Println("✓ obfuscation relay stopped")
+		fmt.Println("✓ stealth relay stopped")
 	}
 	// Down even when nothing is up: a tunnel that died on its own leaves its
 	// firewall and routing rules behind, and they keep the machine offline.

@@ -589,19 +589,19 @@ private fun ProtectionCard(ui: UiState, onSetObfuscate: (Boolean) -> Unit) {
         // runs no relay, and showing only the switch would let a tick mark
         // imply the traffic is unrecognizable when it is plain WireGuard.
         SwitchRow(
-            title = "DPI protection",
+            title = "Stealth",
             hint = when {
                 ui.obfuscationActive ->
-                    "On — packets are sealed, so this does not look " +
-                    "like WireGuard. Slower."
+                    "On — a network filter cannot tell this is WireGuard, " +
+                    "and HTTPS takes over where UDP is blocked."
                 ui.obfuscate && ui.tunnel == ConnState.Connected ->
                     "Requested, but this node runs no relay — connected " +
                     "directly and identifiable as WireGuard."
                 ui.obfuscate ->
-                    "Applies on the next connect, if the node you land " +
-                    "on offers it."
+                    "Disguises the connection and gets it through networks " +
+                    "that block VPNs."
                 else ->
-                    "Off — full speed. Your network can tell this is a VPN."
+                    "Off — your network can tell this is a VPN."
             },
             checked = ui.obfuscate,
             onChange = onSetObfuscate,

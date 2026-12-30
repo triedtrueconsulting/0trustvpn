@@ -128,4 +128,8 @@ dependencies {
     // govulncheck can only match it by module version, not by symbol — read
     // its output on this file as an upper bound, not a list of reachable bugs.
     implementation("com.wireguard.android:tunnel:1.0.20260102")
+
+    // ML-KEM-768 for PostQuantum.kt. Android has none of its own; R8 drops the
+    // rest of the library.
+    implementation("org.bouncycastle:bcprov-jdk18on:1.86")
 }

@@ -3,13 +3,18 @@ package vpn.zerotrust.app
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.net.Proxy
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 // Wire types — these match the FastAPI models in api/main.py 1:1.
 // The Python API uses snake_case JSON; we keep Kotlin-idiomatic camelCase
@@ -32,6 +37,10 @@ const val SUPPORTS_PSK = true
     val region: String,
     @SerialName("exit_region") val exitRegion: String? = null,
     @SerialName("supports_psk") val supportsPsk: Boolean = SUPPORTS_PSK,
+    // An ML-KEM-768 public key, and the name of the key this phone already
+    // has. wgRegister fills in the first.
+    @SerialName("kem_ek") val kemKey: String? = null,
+    @SerialName("psk_id") val pskId: String? = null,
 )
 
 @Serializable data class WgRotateRequest(
@@ -39,6 +48,8 @@ const val SUPPORTS_PSK = true
     val region: String,
     @SerialName("exit_region") val exitRegion: String? = null,
     @SerialName("supports_psk") val supportsPsk: Boolean = SUPPORTS_PSK,
+    @SerialName("kem_ek") val kemKey: String? = null,
+    @SerialName("psk_id") val pskId: String? = null,
 )
 
 @Serializable data class WgPeer(
@@ -69,7 +80,7 @@ const val SUPPORTS_PSK = true
     // real, the privacy property multi-hop exists for is not, and the app has
     // to say so instead of printing the usual claim. The CLI already does.
     @SerialName("same_host")  val sameHost: Boolean = false,
-    // MTU for THIS config. The obfuscated transport adds 55 bytes per packet,
+    // MTU for THIS config. The relay adds bytes to every packet,
     // so the two differ and the control plane answers per response rather
     // than leaving a client to work it out. Zero means an older control plane
     // said nothing, and the app keeps wireguard-android's own default.
@@ -78,6 +89,9 @@ const val SUPPORTS_PSK = true
     // Absent means it does not — a normal state, not an error, and the app
     // must connect directly rather than failing.
     val obfuscation: ObfuscationInfo? = null,
+    // The answer to our ML-KEM offer, or that the key we named still holds.
+    @SerialName("psk_kem_ct") val pskAnswer: String? = null,
+    @SerialName("psk_held")   val pskHeld: Boolean = false,
 )
 
 /**
@@ -89,12 +103,21 @@ const val SUPPORTS_PSK = true
  */
 @Serializable data class ObfuscationInfo(
     val kind: String = "",
-    val method: String = "",
     val endpoint: String = "",
     val key: String = "",
     val target: String = "",
     val mtu: Int = 0,
-)
+    @SerialName("tls_pin")  val tlsPin: String = "",
+    @SerialName("tls_host") val tlsHost: String = "",
+) {
+    /** The relay, or null if this app cannot use it. */
+    fun relay(): RelayEndpoint? {
+        if (kind != "relay2") return null
+        val host = endpoint.substringBeforeLast(':')
+        val port = endpoint.substringAfterLast(':').toIntOrNull() ?: return null
+        return RelayEndpoint(host, port, key, tlsPin, tlsHost)
+    }
+}
 
 @Serializable data class AccountStatusResponse(
     val status: String,
@@ -145,10 +168,17 @@ const val SUPPORTS_PSK = true
  * the X-Account-Token header. There's no Bearer/OAuth — the token IS the
  * credential (by design; see audit pack §3).
  */
-class ApiClient(private val baseUrl: String, private val token: String) {
+class ApiClient(
+    private val baseUrl: String,
+    private val token: String,
+    /** Nodes to go through if the control plane cannot be reached directly. */
+    private val relays: List<RelayEndpoint> = emptyList(),
+) {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
+        // Short, because a blocked address gives no answer at all and there
+        // may be another way through.
+        .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
@@ -238,11 +268,26 @@ class ApiClient(private val baseUrl: String, private val token: String) {
         Unit
     }
 
-    /** POST /api/v1/wg/register */
-    fun wgRegister(req: WgRegisterRequest): Result<WgRegisterResponse> = runCatching {
-        val body = json.encodeToString(WgRegisterRequest.serializer(), req)
-        json.decodeFromString(post("/api/v1/wg/register", body))
-    }
+    /**
+     * POST /api/v1/wg/register, agreeing the pre-shared key with ML-KEM.
+     * [held] is the key from an earlier exchange, or empty. Returns the
+     * response with the key already in its peers, and the key.
+     */
+    fun wgRegister(req: WgRegisterRequest, held: String): Result<Pair<WgRegisterResponse, String>> =
+        runCatching {
+            val offer = PskOffer()
+            val body = json.encodeToString(WgRegisterRequest.serializer(), req.copy(
+                kemKey = offer.publicKey,
+                pskId = held.takeIf { it.isNotEmpty() }?.let { PskOffer.id(it) }))
+            val resp: WgRegisterResponse =
+                json.decodeFromString(post("/api/v1/wg/register", body))
+            val psk = when {
+                resp.pskHeld && held.isNotEmpty() -> held
+                resp.pskAnswer != null -> offer.psk(resp.pskAnswer, req.pubkey)
+                else -> return@runCatching resp to ""       // an older control plane
+            }
+            resp.copy(peers = resp.peers.map { it.copy(presharedKey = psk) }) to psk
+        }
 
     /** POST /api/v1/wg/rotate */
     fun wgRotate(req: WgRotateRequest): Result<WgRegisterResponse> = runCatching {
@@ -274,8 +319,37 @@ class ApiClient(private val baseUrl: String, private val token: String) {
         return execute(req)
     }
 
+    /**
+     * Send a request, through a node if the control plane cannot be reached.
+     *
+     * Only when nothing was sent: a request that went out may have been acted
+     * on. And only HTTPS: the node must not be able to read the token.
+     */
     private fun execute(req: Request): String {
-        client.newCall(req).execute().use { resp ->
+        val sent = AtomicBoolean(false)
+        val direct = client.newBuilder().eventListener(object : EventListener() {
+            override fun requestHeadersStart(call: Call) = sent.set(true)
+        }).build()
+        val err = try {
+            return execute(direct, req)
+        } catch (e: IOException) {
+            if (sent.get() || !req.isHttps) throw e
+            e
+        }
+        for (r in relays) ControlProxy(r).use { p ->
+            sent.set(false)
+            try {
+                return execute(direct.newBuilder()
+                    .proxy(Proxy(Proxy.Type.HTTP, p.address)).build(), req)
+            } catch (e: IOException) {
+                if (sent.get()) throw e
+            }
+        }
+        throw err
+    }
+
+    private fun execute(via: OkHttpClient, req: Request): String {
+        via.newCall(req).execute().use { resp ->
             val body = resp.body?.string() ?: ""
             if (!resp.isSuccessful) {
                 throw RuntimeException("HTTP ${resp.code}: ${body.take(200)}")

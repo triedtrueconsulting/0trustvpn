@@ -148,7 +148,7 @@ def product(pricing, trial_days):
             "Servers outside the Five, Nine and Fourteen Eyes alliances",
             "RAM-only servers that keep nothing across a reboot",
             "Payment in Bitcoin — no name, address or card",
-            "Optional obfuscation against deep packet inspection",
+            "Stealth transport that hides WireGuard from deep packet inspection",
             "Encrypted DNS over TLS with query logging off",
             "Up to 8 devices per account",
             "Published audit pack with a verifier you can run yourself",

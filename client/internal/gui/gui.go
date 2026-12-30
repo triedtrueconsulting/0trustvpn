@@ -323,6 +323,7 @@ type StateView struct {
 	// plain WireGuard is the worst outcome this feature has.
 	Obfuscate   bool   `json:"obfuscate"`
 	RelayActive bool   `json:"relay_active"`
+	Path        string `json:"path"` // "udp" or "https", empty while unknown
 	Transport   string `json:"transport"`
 }
 
@@ -383,6 +384,7 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 		KillSwitchSupported: wg.KillSwitchSupported(),
 		Obfuscate:           st.Obfuscate,
 		RelayActive:         transport.Running(st),
+		Path:                transport.Path(st),
 		Transport:           transport.Short(st),
 	}
 	if st.Token != "" {
@@ -591,7 +593,7 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		"exit_node":  resp.ExitNode,
 		"endpoint":   endpoint,
 		// What the transport actually is, and why, so the page can show a
-		// customer who asked for obfuscation and did not get it.
+		// customer who asked for stealth and did not get it.
 		"obfuscated":      tr.Active,
 		"transport_notes": tr.Notes,
 	})
@@ -1110,7 +1112,7 @@ func handleTopupStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleObfuscate flips the persisted obfuscation setting.
+// handleObfuscate flips the persisted stealth setting.
 //
 // Like the kill switch it does not touch a live tunnel: the transport is
 // chosen when the tunnel is built, and swapping it under a running

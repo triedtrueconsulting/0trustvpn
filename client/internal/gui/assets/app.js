@@ -53,28 +53,28 @@ function render() {
   // carries the one thing state cannot tell us — that the running tunnel was
   // built before the setting changed, so the change is not in force yet.
   // The toggle shows the SETTING; the hint shows what is actually running.
-  // They disagree whenever the node this tunnel landed on has no relay, and
-  // the honest thing is to show both rather than let the tick mark imply a
-  // property the traffic does not have.
+  // They disagree when the server this tunnel landed on has no relay.
   const ob = $('ob-toggle'), obLabel = $('ob-label'), obHint = $('ob-hint');
   if (ob) {
     ob.checked = !!state.obfuscate;
     obLabel.textContent = state.obfuscate ? 'on' : 'off';
     if (state.relay_active) {
       obHint.textContent =
-        'On — packets are sealed so this does not look like WireGuard. ' +
-        'Slower. It does not hide who you are connected to, or how much.';
+        (state.path === 'https'
+          ? 'On — UDP does not get through this network, so the tunnel is ' +
+            'using HTTPS, which is slower. '
+          : 'On — a network filter cannot tell this is WireGuard. ') +
+        'It does not hide which server you are connected to, or how much you send.';
     } else if (state.obfuscate && state.tunnel_up) {
       obHint.textContent =
-        'Requested, but this node runs no relay — the tunnel is connected ' +
+        'On, but this server does not offer it — the tunnel is connected ' +
         'directly and IS identifiable as WireGuard.';
     } else if (state.obfuscate) {
       obHint.textContent =
-        'Will be used on the next connect, if the node you land on offers it.';
+        'Disguises the connection and gets it through networks that block VPNs.';
     } else {
       obHint.textContent =
-        'Off — full speed. Deep packet inspection can identify this as a ' +
-        'VPN. Turn on only if your network filters WireGuard.';
+        'Off — your network can tell this is a VPN, and may block it.';
     }
     if (obPending) {
       obHint.textContent =
@@ -877,7 +877,7 @@ $('topup-close').addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------------------
-// DPI protection (obfuscation)
+// Stealth
 // ---------------------------------------------------------------------------
 
 $('ob-toggle').addEventListener('change', async (e) => {
@@ -892,7 +892,7 @@ $('ob-toggle').addEventListener('change', async (e) => {
     // tunnel is built, so flipping it under a live one would mean dropping
     // the connection of someone who clicked a checkbox.
     obPending = !!(state && state.tunnel_up);
-    toast(want ? 'DPI protection enabled' : 'DPI protection disabled');
+    toast(want ? 'Stealth on' : 'Stealth off');
   } catch (err) {
     e.target.checked = !want;
     obPending = false;

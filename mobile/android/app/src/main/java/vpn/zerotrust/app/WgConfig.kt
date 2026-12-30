@@ -59,7 +59,7 @@ data class WgConfig(
             // Normally no MTU override: wireguard-android picks 1280, which
             // is safe across every carrier network and below anything the
             // control plane would publish. Through the relay it is not a
-            // free choice — the transport adds 55 bytes and the control
+            // free choice — the transport adds bytes and the control
             // plane says what fits.
             obfs?.let { setMtu(it.mtu) }
         }.build()

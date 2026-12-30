@@ -61,7 +61,7 @@ data class UiState(
     /**
      * What the customer asked for. Rendered on the switch.
      */
-    val obfuscate: Boolean = false,
+    val obfuscate: Boolean = true,
     /**
      * Whether a relay is REALLY carrying this tunnel. Different from
      * [obfuscate] whenever the node routed to runs none, and the hint under
@@ -373,7 +373,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     private fun buildApiClient(): ApiClient {
         val token = prefs.getString(KEY_TOKEN, null) ?: ""
         val base = prefs.getString(KEY_API_BASE, null) ?: BuildConfig.DEFAULT_API_BASE
-        return ApiClient(baseUrl = base, token = token)
+        return ApiClient(baseUrl = base, token = token, relays = boot.relays())
     }
 
     companion object {
