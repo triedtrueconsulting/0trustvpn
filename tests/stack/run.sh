@@ -96,7 +96,7 @@ cat > "$WORK/site.py" <<'P'
 import http.server, socket, ssl, sys, threading
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        big = b"x" * 5_000_000 if self.path == "/big" else None
+        big = b"x" * {"/big": 5_000_000, "/huge": 400_000_000}.get(self.path, 0)
         body = big or self.client_address[0].removeprefix("::ffff:").encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -299,12 +299,66 @@ connect() { on cust "timeout 90 0trust connect $*" > "$WORK/connect.log" 2>&1 \
 
 check "before connecting, a website sees the customer" 203.0.113.100 "$(seen4)"
 for r in $NODES; do connect "$r"; through "$r" "$r"; done
-connect "--entry zur --exit rey"; through "two hops" rey
-connect "--obfuscate buc"; through "DPI protection" buc
-check "DPI protection is really on" yes \
-    "$(on cust "0trust status | grep -q 'transport.*obfuscated' && echo yes || echo no")"
-connect "--obfuscate --entry rey --exit zur"; through "DPI protection and two hops" zur
-connect "--obfuscate=false zur"; through "back to plain" zur
+connect "zur --exit rey"; through "two hops" rey
+
+step "stealth"
+# "net" routes everything between the machines, so it sees what a network
+# provider at either end would. A WireGuard packet starts with 1 to 4 and
+# three zero bytes.
+cat > "$WORK/spy.py" <<'P'
+"""Count the UDP packets passing through that are recognizably WireGuard."""
+import collections, socket, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0800))
+s.bind(("eth0", 0)); s.settimeout(1)
+seen, end = collections.Counter(), time.time() + 20
+while time.time() < end:
+    try: p = s.recv(2048)[14:]
+    except TimeoutError: continue
+    if p[9] == 17:
+        u = p[(p[0] & 15) * 4 + 8:]
+        seen["udp"] += 1
+        seen["wireguard"] += len(u) >= 32 and 1 <= u[0] <= 4 and u[1:4] == b"\0\0\0"
+print("udp" if seen["udp"] > 500 else "nothing", seen["wireguard"])
+P
+docker cp -q "$WORK/spy.py" ztv-net:/root/
+spy() { # expected, name
+    docker exec ztv-net python3 /root/spy.py > "$WORK/spy.txt" & local pid=$!
+    sleep 1; on cust "0trust disconnect" >/dev/null; connect "$3"
+    on cust "curl -s -m8 -o /dev/null http://$SITE4/big"
+    wait $pid; check "$2" "$1" "$(cat "$WORK/spy.txt")"
+}
+path() { on cust "0trust status" | sed -n 's/.*transport *//p'; }
+speed() { on cust "curl -s -m30 -o /dev/null -w '%{speed_download}' http://$SITE4/huge" \
+    | awk -v n="$1" '{printf "        %s: %.0f Mbit/s\n", n, $1 * 8 / 1e6}'; }
+spy "udp 0" "one hop: nothing on the wire is recognizable" buc
+through "stealth" buc
+check "stealth is on without being asked for" yes "$([[ "$(path)" == *"sealed UDP"* ]] && echo yes || path)"
+speed "stealth"
+spy "udp 0" "two hops: nor is anything between the nodes" "rey --exit zur"
+through "stealth and two hops" zur
+connect "--no-stealth zur"; through "plain WireGuard" zur
+check "which status calls direct" yes "$([[ "$(path)" == direct* ]] && echo yes || path)"
+speed "plain WireGuard"
+docker exec ztv-net python3 /root/spy.py > "$WORK/spy.txt" & sleep 1
+on cust "curl -s -m8 -o /dev/null http://$SITE4/big"; wait $!
+check "and is recognizable, so the check above means something" yes \
+    "$([[ "$(cut -d' ' -f2 "$WORK/spy.txt")" -gt 100 ]] && echo yes || cat "$WORK/spy.txt")"
+
+# A network that lets no UDP out, first under a live tunnel and then from the
+# start, and then one that blocks our website as well.
+connect "--stealth zur"
+on net "ip rule add from 203.0.113.100 ipproto udp blackhole pref 10"
+for _ in $(seq 20); do [[ "$(path)" == *HTTPS* ]] && break; sleep 1; done
+through "UDP cut under a live tunnel" zur
+check "it moved to HTTPS by itself" yes "$([[ "$(path)" == *HTTPS* ]] && echo yes || path)"
+speed "stealth over HTTPS"
+on cust "0trust disconnect" >/dev/null
+connect "rey --exit buc"; through "connecting where UDP is blocked, two hops" buc
+on cust "0trust disconnect" >/dev/null
+on net "ip rule add from 203.0.113.100 to 203.0.113.10 blackhole pref 11"
+connect zur; through "and where our website is blocked too" zur
+on net "ip rule del pref 10; ip rule del pref 11"
+on cust "0trust disconnect" >/dev/null; connect zur; through "back on an open network" zur
 
 step "nothing leaks"
 connect zur

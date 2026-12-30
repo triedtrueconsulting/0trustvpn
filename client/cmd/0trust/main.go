@@ -100,6 +100,9 @@ func main() {
 			case a == "--no-stealth", a == "--no-obfuscate":
 				f := false
 				obfuscate = &f
+			case a == "--entry" && i+1 < len(args):
+				region = args[i+1]
+				i++
 			case !strings.HasPrefix(a, "--"):
 				region = a
 			default:

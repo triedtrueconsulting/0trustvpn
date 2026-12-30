@@ -70,6 +70,12 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 		res.Notes = append(res.Notes, why+" — connecting directly, which is recognizable as WireGuard")
 		return res
 	}
+	if runtime.GOOS == "windows" && st.KillSwitch {
+		// WireGuard for Windows only blocks other traffic when the tunnel
+		// claims every address, and a relayed tunnel cannot. Somebody who
+		// turned the kill switch on chose it; stealth is a default.
+		return direct("the kill switch is on, and on Windows it does not work together with stealth")
+	}
 	if ob.Kind != "relay2" {
 		return direct(fmt.Sprintf("this app does not know the node's transport (%q); update it", ob.Kind))
 	}
@@ -112,10 +118,9 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 		"stealth ON — a filter cannot tell that this is WireGuard",
 		"it does not hide that you are talking to "+server.Addr().String()+", or how much")
 	if runtime.GOOS == "windows" {
-		// WireGuard for Windows only blocks other traffic when the tunnel
-		// claims every address, and a relayed tunnel cannot.
 		res.Notes = append(res.Notes,
-			"while this is on, Windows does not block traffic if the tunnel drops")
+			"while this is on, Windows does not block traffic if the tunnel drops.",
+			"To have that instead: 0trust connect --kill-switch")
 	}
 	return res
 }

@@ -454,10 +454,8 @@ somebody was interfering with Tor, and nothing would report it — the same
 reasoning that makes the node's upstream DNS fail closed rather than retry in
 cleartext (§4d of the privacy policy).
 
-**What this does not do.** It does not make WireGuard undetectable. Customer
-tunnels still run plain WireGuard to the node's public IP, and DPI identifies
-that on sight. This hides the control plane's relationship to its nodes and
-nothing else. No page may imply otherwise.
+**What this does not do.** It hides the control plane's relationship to its
+nodes and nothing else. What customers' own traffic looks like is §5.5.
 
 Auditor verification:
 
@@ -468,36 +466,46 @@ journalctl -u 0trust-meshd | grep 'control='     # Expect: "via SOCKS5 …(no di
 ss -tnp | grep meshd                             # Expect: only the SOCKS port, never the control plane
 ```
 
-### 5.5 The obfuscated transport, and what it does and does not conceal
+### 5.5 The stealth transport, and what it does and does not conceal
 
-A node may optionally run `0trust-obfs`, a relay that lets a customer's
-WireGuard traffic reach it without carrying WireGuard's signature. It is off
-by default on the node (`install.sh --mode node --obfs-port <n>`) and off by
-default in the client (`0trust connect --obfuscate`, or the GUI switch), so
-the ordinary case is unchanged from everything above.
+Every node runs `0trust-obfs` unless its operator turned it off
+(`--obfs-port 0`), and the desktop and Android apps use it unless the customer
+turned it off (`0trust connect --no-stealth`, or the switch). WireGuard runs
+inside it unchanged.
 
 **What it conceals.** WireGuard's handshake initiation is 148 bytes beginning
-`01 00 00 00`. Sealed in a Shadowsocks AEAD packet it is a random 32-byte
-salt followed by ciphertext and a tag, with no fixed bytes anywhere. A DPI
-box cannot classify the protocol.
-
-**What it does not.** Four things, each of which an auditor should confirm we
-state everywhere we mention the feature:
+`01 00 00 00`, which any filter recognizes. Two paths replace it:
 
 | | |
 | --- | --- |
-| Not authentication | Every client on a node is handed the same relay key — that is what lets the relay open their packets. It is not a secret from anyone who can buy an account. WireGuard remains the only thing authenticating a customer, with or without this. |
-| Not traffic-analysis resistance | Packet sizes, timing and volume are unchanged. A flow to this node still looks like a flow to this node, in the same shape as before. |
-| Not a UDP-block bypass | UDP in, UDP out. A network dropping all outbound UDP drops this too. |
-| Not on by default | It costs an extra userspace hop at each end and 55 bytes of payload. A customer who is not being filtered gains nothing. |
+| Sealed UDP | A 16-byte header block encrypted with AES-256, then AES-256-GCM over everything else. No constant byte and no plaintext field. Handshakes and keepalives get 24 to 423 random bytes of padding. |
+| HTTPS on TCP | Used when UDP gets no answer. TLS 1.3 with Chrome's handshake (`utls`) on desktop and the phone's own on Android, then an HTTP upgrade that carries an HMAC of the relay key. Anyone without it gets a small web page. |
+
+The certificate is self-signed, made at boot and kept in memory. Clients
+accept exactly one public key, whose SHA-256 the control plane published, so
+the lack of a public authority weakens nothing.
+
+On a two-country route the entry seals the packets again for the exit's relay
+(`exit_relay` in `/wg/forwards`), so the link between two of our servers is
+not recognizable either. The exception is a customer who connects as plain
+WireGuard: their packets are forwarded as they are.
+
+**What it does not.** An auditor should confirm we say so wherever we mention
+the feature:
+
+| | |
+| --- | --- |
+| Not authentication | Every client on a node is handed the same relay key. It is not a secret from anyone who can open an account. WireGuard remains the only thing authenticating a customer. |
+| Not traffic-analysis resistance | Which address, how much and when are all visible. Only small packets are padded. |
+| Not a way around a blocked address | Nor through a network that opens HTTPS to inspect it, or allows only a list of sites. |
+| Not on every client | The official WireGuard app, used on iPhones and for exported configurations, speaks plain WireGuard. |
 
 **What it logs: nothing.** The relay writes no file. Its unit is
-`ProtectSystem=strict` with no `ReadWritePaths`, so it has nowhere to write
-even if it tried, and this is deliberate — the only thing it could usefully
-record is which addresses talked to it, which is the log §3.3 says we do not
-keep. A packet that fails to authenticate is dropped in silence and counted
-nowhere: answering it, even with an error, would tell an unauthenticated
-prober that something speaks on that port.
+`ProtectSystem=strict` with no `ReadWritePaths`, and the only thing it could
+usefully record is which addresses talked to it, which is the log §3.3 says we
+do not keep. A UDP packet that fails to authenticate, or repeats a recorded
+one, is dropped in silence and counted nowhere, and the web server's error log
+is discarded.
 
 **Privilege.** The relay is a separate unit from meshd, running as a
 `DynamicUser` with `CAP_NET_BIND_SERVICE` and nothing else. meshd holds
@@ -505,93 +513,88 @@ prober that something speaks on that port.
 an unauthenticated stranger sent to a public port. Those two facts must not
 share a process.
 
-**The open-relay question, which an auditor should press on.** A stock
-Shadowsocks server forwards to whatever destination the packet names. Ours
-holds an allowlist of the node's own loopback WireGuard ports and forwards
-nowhere else; hostname destinations (SOCKS5 ATYP 3) are rejected outright, so
-it never performs a lookup for anybody; and `NewServer` refuses to start on an
-empty allowlist or one naming a non-loopback address. Without that, a key
-every customer holds would make this an open proxy sourced from our node's
-address.
+**The open-relay question, which an auditor should press on.** A packet names
+a port and nothing else, and the relay carries it only if the port is on the
+node's own list. Entry ports lead to the exit meshd wrote down for them. The
+one other destination is the control plane's HTTPS port, for customers whose
+network blocks it: the address is fixed on the command line, the connection is
+cut after a minute or 4 MB, and the customer's TLS to the control plane runs
+inside, so the node cannot read the account token.
 
 ```bash
 # On a node, with the relay enabled:
 systemctl show 0trust-obfs -p CapabilityBoundingSet   # Expect: CAP_NET_BIND_SERVICE only
 systemctl show 0trust-obfs -p ReadWritePaths          # Expect: empty
 grep ZTV_OBFS_WG_PORTS /etc/0trust/obfs.env           # Expect: this node's ports only
-ss -lunp | grep 0trust-obfs                           # Expect: it is actually listening
+ss -lunp | grep 0trust-obfs; ss -ltnp | grep 0trust-obfs   # Expect: both listening
+curl -k https://<node>/                               # Expect: "It works"
 ```
 
-The end-to-end behaviour is exercised by `tests/emulation/test_obfs.py`,
-which starts the real binary, pushes a real handshake initiation through the
-real client relay, and confirms both that it arrives and that the bytes on
-the wire do not begin `01 00 00 00`. The open-relay guard is checked by
-sending a packet naming a destination the relay was not told about and
-confirming nothing comes back — after first confirming that the allowlisted
-destination does answer, so the check cannot pass on a relay that forwards
-nothing at all.
+`tests/emulation/test_obfs.py` starts the real binary, puts a recorder between
+it and a real client, and checks that no byte position stays constant, that
+the handshake's length varies, that a tunnel survives UDP being cut, that
+strangers and replayed packets learn nothing, and that a port off the list is
+refused over both paths. `tests/stack/run.sh` watches the wire between six
+machines with kernel WireGuard and counts recognizable WireGuard packets. It
+expects none with stealth on, and first proves it can see them with it off.
 
 ---
 
 ### 5.6 Cryptography, and what a quantum computer would do to it
 
-Stated plainly because it is the question a careful customer asks and the
-answer is not reassuring: **0trust is not post-quantum secure.**
-
-What is in use:
+The threat today is **harvest now, decrypt later**: somebody records traffic
+at a node's uplink and opens it when a large enough quantum computer exists.
+**Traffic from the desktop and Android apps is protected against that.
+Impersonation by somebody who already has such a computer is not prevented,
+and nothing in the product claims it is.**
 
 | Layer | Primitive | Against a quantum adversary |
 |---|---|---|
-| WireGuard handshake | Curve25519 ECDH | broken by Shor's algorithm |
-| WireGuard data | ChaCha20-Poly1305 | sound — 256-bit symmetric |
-| Device keypair | X25519 (`crypto/ecdh`) | broken by Shor |
-| Obfuscation relay | AES-256-GCM | sound |
+| WireGuard handshake | X25519 **and a pre-shared key** | the curve falls, the pre-shared key does not |
+| Pre-shared key agreement | ML-KEM-768 (FIPS 203) | sound |
+| WireGuard data | ChaCha20-Poly1305 | sound, 256-bit symmetric |
+| Stealth relay, UDP | AES-256-GCM | sound |
+| Stealth relay, HTTPS | TLS 1.3, X25519MLKEM768 on desktop | a disguise; WireGuard inside is what protects |
+| Who is who: WireGuard keys, TLS certificates | X25519, ECDSA | broken by Shor, but only by an attacker present at the time |
 | Release / canary / support keys | Ed25519 | broken by Shor |
 | Backup encryption (`age`) | X25519 | broken by Shor |
 | Payment addresses | secp256k1 (BIP84) | broken by Shor |
-| TLS to the control plane | TLS 1.2/1.3, no curve pinned | whatever OpenSSL negotiates; on Ubuntu 24.04 that is classical |
 
-The symmetric half is fine: Grover's algorithm gives at best a square-root
-speedup, so a 256-bit key retains roughly 128-bit security. Every key
-exchange and signature above is classical, and that is where the exposure
-is.
+**How it works.** WireGuard mixes a 32-byte pre-shared key into every
+handshake, so a recording stays closed while that key is out of reach. Sending
+it over HTTPS would only move the problem to that connection's key exchange,
+so it is never sent. The client sends an ML-KEM-768 public key with its
+registration, the control plane answers with a ciphertext, and both derive the
+key (HKDF-SHA256, bound to the device's public key). The exit node gets its
+devices' keys in a box sealed to an ML-KEM key it made at boot. Clients keep a
+key for a week and then agree a new one.
 
-The threat this creates is **harvest now, decrypt later**: an adversary who
-can record traffic at a node's uplink today — the adversary §2.5 and §5.3 are
-written around — stores the ciphertext and decrypts it when a
-cryptographically relevant quantum computer exists. WireGuard's forward
-secrecy does not help, because every one of its two-minute rekeys is another
-Curve25519 exchange.
+The code is `client/internal/pq`, `api/pq.py` and `PostQuantum.kt`. None of
+them implements the algorithm: Go's standard library, `cryptography` (OpenSSL)
+and Bouncy Castle do.
 
-**What we do about it: WireGuard's per-peer pre-shared key.** The control
-plane generates 32 bytes per device (`devices.psk`, from
-`secrets.token_bytes`, the same thing `wg genpsk` produces) and hands the
-same value to the client and to the exit node. WireGuard mixes it into the
-handshake, so recovering the Curve25519 private keys is no longer sufficient:
-an attacker needs the curve break *and* the PSK, and the PSK is never
-derivable from recorded traffic because it never appears in it.
+**What is left.**
 
-What that is not: real post-quantum security. The PSK reaches the client over
-TLS, which is itself classical, so an adversary who recorded the registration
-response *and* breaks TLS has both halves. It raises the cost from one break
-to two and removes the traffic-only path entirely. Genuine PQ protection
-needs a hybrid KEM — ML-KEM-768 alongside X25519 — which means Rosenpass in
-front of WireGuard or waiting for upstream, and is not what this is.
+- The official WireGuard app cannot make the exchange. A configuration
+  exported for a phone carries its pre-shared key through classical TLS or a
+  QR code. Somebody who recorded that download and later breaks its key
+  exchange has it.
+- The control plane knows every device's pre-shared key (`devices.psk`). That
+  is what lets it configure nodes. It does not know private keys, so the
+  database alone opens nothing.
+- Encrypted backups use `age` with X25519. A stolen backup file and a quantum
+  computer together would reveal the pre-shared keys in it.
 
-The PSK is **per device and opt-in from the client side**, for a reason worth
-recording: WireGuard refuses the handshake outright when one side has a PSK
-and the other does not. There is no graceful degradation. So the node is told
-to expect one only after the client has declared it writes one
-(`supports_psk` on register and rotate), and a client that downgrades has its
-stored key cleared on the next registration. Configuring a PSK for a client
-that ignores it would produce a tunnel that comes up, reports success and
-passes nothing — worse than no PSK, and unattributable.
+The key is **per device and only for clients that declare support**, because
+WireGuard refuses the handshake outright when one side has a key and the other
+does not. A client that downgrades has its stored key cleared on the next
+registration.
 
-Checked by `test_routing.py` [7b], which asserts that both ends receive the
-same key, that each device gets its own, that a reconnect does not change it,
-that rotation carries it through to the new exit, and that a downgrade clears
-it on the node side. Each of those goes red under a mutation that breaks the
-agreement between the two ends.
+Checked by `test_obfs.py` [8b] and [8c]: the real CLI and the control plane
+end up with the same key, it appears in no response to a client or a node, the
+right node opens its box and another's key does not, and the Android code
+derives the same key from the same answer. `test_routing.py` [7b] covers
+rotation, reconnects and downgrades.
 
 ---
 

@@ -690,9 +690,6 @@ collect_node() {
     ask NODE_ROLE "Role" "${NODE_ROLE:-both}" v_role \
 "both = accepts customers and exits their traffic. Leave it unless you are
      deliberately splitting entry from exit."
-    # Offer 443, not the 51820 the flag defaults to. Recommending one value
-    # in the help text and defaulting to another is how an operator ends up
-    # taking the default and getting the thing the text told them not to.
     [[ $WG_PORT_GIVEN -eq 1 ]] || ask WG_PORT "WireGuard UDP port" "$WG_PORT" v_port \
 "Only for phones using the plain WireGuard app, so leave 443 for the next
      question."
@@ -1381,7 +1378,7 @@ ENV
 
     if [[ "$OBFS_PORT" != "0" ]]; then
         systemctl restart 0trust-obfs.service \
-            || die "the obfuscation relay would not start — journalctl -u 0trust-obfs"
+            || die "the stealth relay would not start — journalctl -u 0trust-obfs"
     fi
 
     # ------------------------------------------------------------------
@@ -1407,7 +1404,7 @@ ENV
     # Same standard as wg0 above, and for the same reason: `systemctl start`
     # returning 0 says the unit was launched, not that anything is listening.
     # A relay the control plane advertises and nothing answers on gives every
-    # customer who turns obfuscation on a tunnel that never handshakes.
+    # customer a tunnel that never handshakes.
     if [[ "$OBFS_PORT" != "0" ]]; then
         for _p in "udp ss -lunp" "tcp ss -ltnp"; do
             if ${_p#* } 2>/dev/null | grep -q ":$OBFS_PORT\b"; then

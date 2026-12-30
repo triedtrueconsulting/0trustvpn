@@ -180,10 +180,14 @@ try:
 
     # And the other direction: what the app sends has to be what the API reads.
     req_fields = serial_names(kotlin_class("WgRegisterRequest"))
+    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+    kem_ek = base64.b64encode(MLKEM768PrivateKey.generate().public_key()
+                              .public_bytes_raw()).decode()
     st, _ = H.call("POST", "/api/v1/wg/register", headers=hdr,
                    body={k: {"pubkey": H.genkey(), "device_name": "shape-test",
                              "region": "zur", "exit_region": None,
-                             "supports_psk": True}[k]
+                             "supports_psk": True, "psk_id": "x" * 24,
+                             "kem_ek": kem_ek}[k]
                          for k in req_fields})
     check("a body built from WgRegisterRequest's own field names is accepted",
           st == 200, f"HTTP {st} — the request type names fields the API does not")

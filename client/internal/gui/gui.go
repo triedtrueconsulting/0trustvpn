@@ -317,6 +317,8 @@ type StateView struct {
 	// would draw it "off" whatever the real setting is.
 	KillSwitch          bool `json:"kill_switch"`
 	KillSwitchSupported bool `json:"kill_switch_supported"`
+	// Windows can do one of the two. See transport.Apply.
+	KillSwitchOrStealth bool `json:"kill_switch_or_stealth"`
 	// Obfuscate is the SETTING; RelayActive is the FACT. They differ
 	// whenever the node the customer landed on runs no relay, and the page
 	// must render the fact — someone reading "obfuscated" while sending
@@ -382,6 +384,7 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 
 		KillSwitch:          st.KillSwitch,
 		KillSwitchSupported: wg.KillSwitchSupported(),
+		KillSwitchOrStealth: runtime.GOOS == "windows",
 		Obfuscate:           st.Obfuscate,
 		RelayActive:         transport.Running(st),
 		Path:                transport.Path(st),

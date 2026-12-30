@@ -164,7 +164,7 @@
           "name": "Is there a kill switch?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "On Linux and Windows, yes. sudo 0trust connect --kill-switch blocks any traffic that is not going through the tunnel, so if the tunnel drops your connection stops rather than silently falling back to your normal one. The desktop app has a toggle for the same setting. It is sticky — you do not have to repeat the flag — and --no-kill-switch turns it off. It blocks your local network too : printers, NAS boxes and casting to a TV will stop working while it is on. That is what a strict kill switch means, and we would rather say so than surprise you. On Windows the official WireGuard service does this itself whenever the tunnel carries all traffic, which ours does, so it is already on. On macOS we do not have one. wg-quick there drives pf rather than iptables, and we would rather ship nothing than ship a setting that looks enabled and is not. The client tells you if you ask for it on a platform where it does nothing."
+            "text": "On Linux and Windows, yes. sudo 0trust connect --kill-switch blocks any traffic that is not going through the tunnel, so if the tunnel drops your connection stops rather than silently falling back to your normal one. The desktop app has a toggle for the same setting. It is sticky — you do not have to repeat the flag — and --no-kill-switch turns it off. It blocks your local network too : printers, NAS boxes and casting to a TV will stop working while it is on. That is what a strict kill switch means, and we would rather say so than surprise you. On Windows you choose: the kill switch or stealth . The official WireGuard service does the blocking there, and it cannot while stealth is in use. Stealth is what you get unless you turn the kill switch on. On macOS we do not have one. wg-quick there drives pf rather than iptables, and we would rather ship nothing than ship a setting that looks enabled and is not. The client tells you if you ask for it on a platform where it does nothing."
           }
         },
         {
@@ -504,8 +504,10 @@
       strict kill switch means, and we would rather say so than surprise you.
     </p>
     <p>
-      On Windows the official WireGuard service does this itself whenever the
-      tunnel carries all traffic, which ours does, so it is already on.
+      On Windows you choose: the kill switch or <a href="#q-dpi">stealth</a>.
+      The official WireGuard service does the blocking there, and it cannot
+      while stealth is in use. Stealth is what you get unless you turn the
+      kill switch on.
       <strong>On macOS we do not have one.</strong> wg-quick there drives pf
       rather than iptables, and we would rather ship nothing than ship a
       setting that looks enabled and is not. The client tells you if you ask

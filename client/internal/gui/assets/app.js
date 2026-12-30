@@ -67,8 +67,11 @@ function render() {
         'It does not hide which server you are connected to, or how much you send.';
     } else if (state.obfuscate && state.tunnel_up) {
       obHint.textContent =
-        'On, but this server does not offer it — the tunnel is connected ' +
-        'directly and IS identifiable as WireGuard.';
+        (state.kill_switch && state.kill_switch_or_stealth
+          ? 'On, but your kill switch is too, and on Windows the two do not ' +
+            'work together. The kill switch won: '
+          : 'On, but this server does not offer it: ') +
+        'the tunnel is connected directly and IS identifiable as WireGuard.';
     } else if (state.obfuscate) {
       obHint.textContent =
         'Disguises the connection and gets it through networks that block VPNs.';
@@ -93,7 +96,8 @@ function render() {
         'Not available on this platform — wg-quick here drives pf, not iptables.';
     } else if (state.kill_switch) {
       ksHint.textContent =
-        'Traffic outside the tunnel is blocked, including your local network.';
+        'Traffic outside the tunnel is blocked, including your local network.' +
+        (state.kill_switch_or_stealth ? ' Stealth is not used while this is on.' : '');
     } else {
       ksHint.textContent =
         'If the tunnel drops, traffic falls back to your normal connection.';

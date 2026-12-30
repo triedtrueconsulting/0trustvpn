@@ -152,8 +152,7 @@ sudo bash /opt/0trust-src/scripts/deploy-vps.sh node \
      --token-file /root/.ztv-token
 ```
 
-Optional: `--wg-port 443` blends with QUIC in netflow. `--obfs-port <n>` runs
-the DPI-protection relay, which is off by default and opt-in on both ends.
+The stealth relay is on, on port 443. `--obfs-port 0` turns it off.
 
 ### 2.3 There is nothing to add to the dashboard
 

@@ -11,7 +11,7 @@ work. It takes about five minutes once the servers and the domain exist.
    One main server (2 GB of memory) anywhere, and one node (1 GB) each in
    Zurich, Reykjavik and Bucharest. The nodes must be **KVM**: LXC and OpenVZ
    servers cannot run WireGuard. If the provider has its own firewall, open
-   TCP 22, 80 and 443 on the main server, and TCP 22, UDP 443, UDP 8443 and
+   TCP 22, 80 and 443 on the main server, and TCP 22, TCP and UDP 443, UDP 51820 and
    UDP 52000-59999 on the nodes.
 2. **The domain**, with two DNS records of type A, `@` and `www`, holding the
    main server's address.
@@ -346,66 +346,65 @@ files, so they all reported faithfully on code that was out of date.
 
 ### What the node does about being noticed
 
-Be precise about this, because it is the area where VPN marketing lies most.
-**By default 0trust runs plain WireGuard. That is not obfuscated, and
-deep packet inspection identifies it.** WireGuard's handshake is a fixed-size
-packet with a constant type byte in a known position; any DPI box worth the
-name fingerprints it in one packet, and a national firewall will block it.
+Every node runs `0trust-obfs`, the stealth relay, on port 443 over UDP and
+TCP. The apps use it by default. It has two ways through:
 
-A node can optionally run the obfuscated transport, and then customers who
-turn it on are not identifiable that way:
+- **Sealed UDP**, the fast one. Every byte is ciphertext, no field is constant
+  and handshakes are padded to random lengths, so deep packet inspection has
+  nothing to match.
+- **HTTPS**, for networks that block UDP. A TLS 1.3 connection with Chrome's
+  handshake, to a machine that shows strangers a small web page. The app
+  switches to it by itself, and back when UDP works again.
 
-```bash
-sudo ./scripts/install.sh --mode node ... --obfs-port 443
-```
+A two-country route is sealed again between the two nodes, so your hosting
+providers do not see WireGuard either. The same connection also reaches the
+control plane, end to end encrypted, for a customer whose network blocks the
+website; that needs one earlier connect, because that is where the app learns
+the node's address.
 
-That starts `0trust-obfs`, a small relay that terminates a Shadowsocks AEAD
-UDP session and hands the WireGuard datagrams inside to the node's own
-loopback tunnel port. On the wire the customer's traffic is a random salt and
-ciphertext — nothing fixed to write a signature against. `--obfs-port 0` (the
-default) leaves it off; the control plane then advertises no relay for this
-node and clients that land here connect directly.
+`--obfs-port 0` turns the relay off. Clients that land on such a node connect
+as plain WireGuard, which a filter recognizes in one packet, and say so.
 
-Four things this is NOT, all of which have to stay said:
+What it does not do, all of which has to stay said:
 
-- **Not the default, and not free.** Every packet takes an extra trip through
-  userspace at each end and loses 55 bytes of payload. The control plane
-  publishes a reduced MTU with the relay's details so clients set it
-  correctly; a customer who is not being filtered should leave it off.
-- **Not authentication.** Every customer on a node is handed the same relay
-  key — that is what lets the relay open their packets. WireGuard remains the
-  only thing authenticating anyone, exactly as when the relay is off.
-- **Not traffic-analysis resistance.** Packet sizes, timing and volume are
-  unchanged, and a flow to this node still looks like a flow to this node.
-- **Not a way through a UDP block.** It is UDP in and UDP out. A network that
-  drops all outbound UDP drops this too. Carrying the same frames over TCP is
-  a different mode and is not implemented.
-- **Not on every client.** The CLI, the desktop GUI and the Android app have
-  the switch. iOS does not: WireGuardKit owns the packet path in the tunnel
-  extension and leaves nowhere to put a local relay, so the app ignores the
-  relay this node advertises and connects directly.
+- **Not authentication.** Every customer on a node holds the same relay key.
+  WireGuard inside is the only thing that says who anybody is.
+- **Not traffic-analysis resistance.** An observer sees which address a
+  customer talks to, how much and when. Only small packets are padded.
+- **Not protection against a blocked address.** A network that has the node's
+  address on a list blocks it whatever it speaks. A new server is the answer.
+- **Not a way through a network that inspects HTTPS** with its own
+  certificate, or that only allows sites on a list. The app refuses to talk
+  to anything but the node's own certificate.
+- **Not on every client.** The desktop apps and Android have it. The official
+  WireGuard app, which is what an iPhone or an exported QR code uses, speaks
+  plain WireGuard on `--wg-port`. On Android 8 and 9 there is no TLS 1.3, so
+  only sealed UDP works.
+- **On Windows it costs one protection.** WireGuard for Windows blocks all
+  traffic outside the tunnel when it claims every address. With stealth on it
+  cannot claim the node's own address, so that block does not apply. A
+  customer who turns the kill switch on gets it, and a direct tunnel.
 
 The relay runs as its own unprivileged unit, not inside meshd. It parses bytes
 an unauthenticated stranger sent to a public port, and meshd holds
-CAP_NET_ADMIN over WireGuard, nftables and routing — those two facts do not
-belong in one process. It will only forward to the node's own loopback
-WireGuard ports: an unrestricted Shadowsocks server is a general-purpose
-proxy, and one with a key every customer holds is an open proxy.
+CAP_NET_ADMIN over WireGuard, nftables and routing. It forwards only to the
+node's own WireGuard ports, to the exits meshd named, and to the control
+plane: with a key every customer holds, anything more is an open proxy.
 
 What the node does regardless:
 
 | | |
 | --- | --- |
-| `--wg-port 443` | Recommended. UDP 443 is where QUIC lives, so at the netflow level — ports and volumes, no payload — the tunnel looks like ordinary web traffic instead of announcing itself on 51820, WireGuard's registered port. It does not survive DPI, which reads the handshake — that is what `--obfs-port` is for. It does survive naive port blocking, which is what most restrictive networks actually do. Note the two cannot share a port: pick `--wg-port 443 --obfs-port 8443`, or the reverse, and the installer and the control plane both refuse the collision. |
-| Silence to strangers | WireGuard does not reply to a packet it cannot authenticate — no banner, no error, nothing. A UDP scan of the node cannot distinguish the tunnel port from a closed one. This is WireGuard's design, not ours. |
-| Jittered check-in | meshd polls the control plane over its own outbound HTTPS. That used to be every 30.00 seconds forever, which is a shape visible in netflow at the hosting provider without reading a byte. It now varies (`ZTV_POLL_JITTER`, default ±35%). |
-| Nothing branded on the wire | The node sets no hostname of its own and serves nothing on any other port. Its firewall allows ssh, the tunnel port, and the multi-hop range; everything else is dropped, not rejected. |
-| Constant tunnel chatter | Clients get `PersistentKeepalive = 25`, so tunnel traffic does not idle in a pattern that mirrors what you are doing. Traffic-analysis resistance beyond that is a research problem and we do not claim it. |
+| `--stealth-host <name>` | The name clients ask for in the TLS handshake. By default the name your hosting provider already gives the address, if it points back at it and does not say VPN. Otherwise none. |
+| `--wg-port` | Plain WireGuard, for phones without our app. 51820 by default. Leave 443 to the relay; the installer and the control plane refuse the same port for both. |
+| Silence to strangers | Neither WireGuard nor sealed UDP replies to a packet it cannot open, or to a recorded one sent again. |
+| Jittered check-in | meshd polls the control plane over its own outbound HTTPS, at an interval that varies (`ZTV_POLL_JITTER`, default ±35%), so there is no metronome in netflow. |
+| Nothing branded on the wire | The node sets no hostname of its own, and its certificate is self-signed and names nobody. Its firewall drops everything but ssh, the ports above and the multi-hop range. |
 
 ```bash
 sudo ./scripts/install.sh --mode node \
      --control-url https://0trustvpn.com \
-     --region zur --role both --wg-port 443 \
+     --region zur --role both \
      --provision-token ztvp-...
 ```
 

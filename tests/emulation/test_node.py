@@ -439,26 +439,18 @@ try:
           and row[0]["endpoint"] == "203.0.113.201:443",
           row[0]["endpoint"] if row else "no row")
 
-    # The claim discipline: nothing may say the tunnel is hidden.
-    deploy = open(os.path.join(H.REPO, "docs", "DEPLOY.md")).read().lower()
-    check("the docs say plainly that DPI identifies the DEFAULT transport",
-          "deep packet" in deploy and "not obfuscated" in deploy
-          and "by default" in deploy,
-          "a VPN implying stealth it does not have is the worst claim to get "
-          "wrong — people route real risk through it. Obfuscation is now real "
-          "but OPT-IN and per-node, so the unqualified sentence would be as "
-          "wrong in the other direction.")
-    # Obfuscation exists now, so the docs may say so — but every one of its
-    # four limits has to be stated in the same breath. A reader who takes
-    # this for censorship circumvention and gets only three of them is the
-    # person this discipline is for.
+    # Stealth is what some people choose a VPN for, so every one of its limits
+    # is stated where it is described.
+    deploy = " ".join(open(os.path.join(H.REPO, "docs", "DEPLOY.md")).read().lower().split())
     for phrase, why in (
         ("not authentication", "every customer on a node holds the same relay key"),
-        ("not traffic-analysis resistance", "sizes, timing and volume are unchanged"),
-        ("not a way through a udp block", "it is UDP in and UDP out"),
-        ("not the default", "it costs throughput and most people gain nothing"),
+        ("not traffic-analysis resistance", "which address, how much and when are visible"),
+        ("not protection against a blocked address", "an address on a list is blocked"),
+        ("a network that inspects https", "the app accepts only the node's certificate"),
+        ("not on every client", "the official WireGuard app speaks plain WireGuard"),
+        ("on windows it costs one protection", "the tunnel cannot claim the node's address"),
     ):
-        check(f"and that obfuscation is {phrase}", phrase in deploy, why)
+        check(f"the docs say it is {phrase}", phrase in deploy, why)
 
     for page in ("index.html", "help.html", "privacy.html"):
         txt = open(os.path.join(H.REPO, "web", page)).read().lower()
