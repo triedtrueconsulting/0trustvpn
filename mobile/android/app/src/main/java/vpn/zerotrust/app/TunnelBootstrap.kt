@@ -151,7 +151,7 @@ class TunnelBootstrap(private val prefs: SharedPreferences) {
     }
 
     /**
-     * The pre-shared key from an earlier exchange, for a week. A new one
+     * The pre-shared key from an earlier exchange, if recent. A new one
      * costs a wait at the next connect, until the node has heard of it.
      */
     private fun heldPsk(): String {
