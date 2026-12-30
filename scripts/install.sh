@@ -56,10 +56,14 @@
 #   --region <code>          (node) zur | rey | buc
 #   --role entry|exit|both   (node) default both
 #   --wg-port <port>         (node) default 51820
-#   --obfs-port <port>       (node) run the obfuscated transport relay on this
-#                            UDP port. 443 blends with QUIC in netflow. Default
-#                            0 = off; the node is fine without it and clients
-#                            that land there simply connect directly.
+#   --obfs-port <port>       (node) the stealth relay, UDP and TCP. Default 443,
+#                            the port every network lets out. 0 = off, and
+#                            clients then connect as plain WireGuard, which
+#                            filters recognize.
+#   --stealth-host <name>    (node) the name clients ask for on the relay's
+#                            HTTPS side. Anyone on the path can read it, and it
+#                            should lead to this box. Default: the name your
+#                            provider gave the address.
 #   --swap <size>            (test/production) make a swapfile, e.g. 4G.
 #                            REFUSED on a node: swap can page the WireGuard
 #                            private key to persistent disk, which is the one
@@ -299,7 +303,7 @@ harden_sshd() {
 # ZTV_PROVISION_TOKEN lets cloud-init and CI pass the token without it
 # appearing in argv. A --provision-token flag still wins over it.
 CONTROL_URL="" PROVISION_TOKEN="${ZTV_PROVISION_TOKEN:-}" REGION="" NODE_ROLE="both" WG_PORT="51820"
-OBFS_PORT="0" WG_PORT_GIVEN=0
+OBFS_PORT="443" OBFS_PORT_GIVEN=0 WG_PORT_GIVEN=0 STEALTH_HOST=""
 # An age PUBLIC key (age1…) to encrypt hourly backups to. Empty leaves the
 # backup timer installed and disabled, which is what it has always been.
 BACKUP_RECIPIENT=""
@@ -361,8 +365,9 @@ while [[ $# -gt 0 ]]; do
         --region) REGION="${2:-}"; shift 2 ;;
         --role) NODE_ROLE="${2:-}"; shift 2 ;;
         --wg-port) WG_PORT="${2:-}"; WG_PORT_GIVEN=1; shift 2 ;;
-        --obfs-port) OBFS_PORT="${2:-}"; shift 2 ;;
-        --no-obfs) OBFS_PORT=0; shift ;;
+        --obfs-port) OBFS_PORT="${2:-}"; OBFS_PORT_GIVEN=1; shift 2 ;;
+        --no-obfs) OBFS_PORT=0; OBFS_PORT_GIVEN=1; shift ;;
+        --stealth-host) STEALTH_HOST="${2:-}"; shift 2 ;;
         --swap) SWAP_SIZE="${2:-}"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         --refresh-node-files) REFRESH_NODE_FILES=1; shift ;;
@@ -688,22 +693,17 @@ collect_node() {
     # Offer 443, not the 51820 the flag defaults to. Recommending one value
     # in the help text and defaulting to another is how an operator ends up
     # taking the default and getting the thing the text told them not to.
-    local _wgdflt="$WG_PORT"
-    [[ $WG_PORT_GIVEN -eq 0 ]] && _wgdflt=443
-    ask WG_PORT "WireGuard UDP port" "$_wgdflt" v_port \
-"443 is recommended: UDP 443 is where QUIC lives, so at the flow level this
-     looks like ordinary web traffic rather than announcing itself on 51820.
-     It does NOT defeat deep packet inspection — that is the next question."
-    if [[ "$OBFS_PORT" == "0" ]]; then
-        local _ob _dflt=8443
-        [[ "$WG_PORT" != "443" ]] && _dflt=443
-        ask _ob "DPI-protection relay port (0 = off)" "$_dflt" v_obfs_port \
-"Lets customers turn on obfuscation, which removes WireGuard's signature so
-     deep packet inspection cannot identify the tunnel. Off by default for
-     them either way; this just makes it available on this node. Costs a
-     little throughput only for customers who switch it on. Cannot be the
-     same port as WireGuard above."
-        OBFS_PORT="$_ob"
+    [[ $WG_PORT_GIVEN -eq 1 ]] || ask WG_PORT "WireGuard UDP port" "$WG_PORT" v_port \
+"Only for phones using the plain WireGuard app, so leave 443 for the next
+     question."
+    if [[ $OBFS_PORT_GIVEN -eq 0 ]]; then
+        local _ob _dflt=443
+        [[ "$WG_PORT" != "443" ]] || _dflt=8443
+        ask _ob "Stealth relay port, UDP and TCP (0 = off)" "$_dflt" v_obfs_port \
+"What the apps use. It hides from filters that this is WireGuard, and it
+     answers HTTPS for networks that block everything else. 443 is the port
+     every network lets out. Cannot be the same port as WireGuard above."
+        OBFS_PORT="$_ob" OBFS_PORT_GIVEN=1
     fi
     ask_yn DO_FIREWALL "Configure the firewall (ufw + fail2ban)" y
     ask_yn DO_SSH "Disable ssh password login" y \
@@ -744,8 +744,8 @@ confirm_plan() {
         printf '    control plane %s\n' "$CONTROL_URL"
         printf '    region/role   %s / %s\n' "$REGION" "$NODE_ROLE"
         printf '    wireguard     udp %s\n' "$WG_PORT"
-        printf '    DPI relay     %s\n' \
-               "$([[ "$OBFS_PORT" != "0" ]] && echo "udp $OBFS_PORT" || echo "off")"
+        printf '    stealth relay %s\n' \
+               "$([[ "$OBFS_PORT" != "0" ]] && echo "udp and tcp $OBFS_PORT" || echo "off")"
         printf '    disk          tmpfs — keys and node id are RAM only\n'
         ;;
       test)
@@ -791,6 +791,13 @@ if [[ "$MODE" == "node" ]]; then
     case "$NODE_ROLE" in entry|exit|both) ;; *) die "--role must be entry|exit|both" ;; esac
     [[ "$WG_PORT" =~ ^[0-9]+$ ]] && (( WG_PORT >= 1 && WG_PORT <= 65535 )) \
         || die "--wg-port must be 1-65535"
+    if [[ $OBFS_PORT_GIVEN -eq 0 && "$OBFS_PORT" == "$WG_PORT" ]]; then
+        OBFS_PORT=8443
+        note "WireGuard has port 443, so the stealth relay gets 8443. Networks that
+       only let web traffic out will block that: --wg-port 51820 is better."
+    fi
+    [[ -z "$STEALTH_HOST" || "$STEALTH_HOST" =~ ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$ ]] \
+        || die "--stealth-host must be a host name"
     [[ "$OBFS_PORT" =~ ^[0-9]+$ ]] && [[ "$OBFS_PORT" -ge 0 && "$OBFS_PORT" -le 65535 ]] \
         || die "--obfs-port must be 0-65535"
     # Both ends check this. The control plane refuses the pair too, because a
@@ -917,8 +924,8 @@ if [[ $DRY_RUN -eq 0 ]]; then
 "no 0trust-obfs binary for linux/$OBFS_ARCH and no Go toolchain to build one.
    Either install golang-go and re-run, or build it elsewhere and drop it at
      client/dist/0trust-obfs-linux-$OBFS_ARCH
-   Or re-run with --no-obfs: the node works fine without the relay, and
-   clients that land here simply connect directly."
+   Or re-run with --no-obfs. Clients then connect as plain WireGuard, which
+   filters recognize."
         install -m 0755 "$OBFS_BIN" /usr/local/bin/0trust-obfs
         install -m 0644 "$REPO_DIR/systemd/0trust-obfs.service" \
                 /etc/systemd/system/0trust-obfs.service
@@ -930,7 +937,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
         && { systemctl enable 0trust-obfs.service >/dev/null 2>&1 || true; }
 fi
 ok "0trust-node-enroll.service, 0trust-meshd.service"
-[[ "$OBFS_PORT" != "0" ]] && ok "0trust-obfs.service (udp/$OBFS_PORT)"
+[[ "$OBFS_PORT" != "0" ]] && ok "0trust-obfs.service (port $OBFS_PORT)"
 # A trailing `[[ ... ]] && cmd` is the function's return value, so with obfs
 # off this returned 1 and `set -e` aborted the install at the call site —
 # silently, with no message, immediately after the files were copied. The
@@ -990,6 +997,7 @@ if [[ $REFRESH_NODE_FILES -eq 1 ]]; then
             # shellcheck source=scripts/node-runtime.sh
             source "$REPO_DIR/scripts/node-runtime.sh"
             ztv_ufw_open_forwarding
+            [[ "$OBFS_PORT" == "0" ]] || ufw allow "$OBFS_PORT/tcp" >/dev/null
             ufw reload >/dev/null || die "ufw would not reload — run: ufw reload"
         fi
         log "Restarting enrolment and meshd"
@@ -1174,13 +1182,14 @@ preflight_host() {
         arch="$(dpkg --print-architecture 2>/dev/null || true)"
         if [[ ! -x "$REPO_DIR/client/dist/0trust-obfs-linux-$arch" ]] \
            && ! command -v go >/dev/null 2>&1; then
-            printf '%s[!] --obfs-port needs the 0trust-obfs program, and it is not here%s\n' "$RED" "$NC" >&2
+            printf '%s[!] the stealth relay needs the 0trust-obfs program, and it is not here%s\n' "$RED" "$NC" >&2
             note "scripts/launch.sh fetches it for you. By hand, from your control plane:"
             note "  mkdir -p $REPO_DIR/client/dist"
             note "  curl -fo $REPO_DIR/client/dist/0trust-obfs-linux-$arch \\"
             note "    $CONTROL_URL/releases/<version>/0trust-obfs-linux-$arch"
             note "  chmod 755 $REPO_DIR/client/dist/0trust-obfs-linux-$arch"
-            note "Or use --no-obfs: the node works without it."
+            note "Or, slower but by itself: apt-get install golang-go, and run this again."
+            note "--no-obfs does without, and customers' tunnels are then recognizable as WireGuard."
             fatal=1
         fi
     fi
@@ -1313,6 +1322,7 @@ REGION=$REGION
 NODE_ROLE=$NODE_ROLE
 WG_PORT=$WG_PORT
 OBFS_PORT=$OBFS_PORT
+STEALTH_HOST=$STEALTH_HOST
 ZTV_PROVISION_TOKEN=$PROVISION_TOKEN
 ENV
         chmod 600 "$ETC_NODE"
@@ -1333,7 +1343,7 @@ ENV
         ufw allow 22/tcp comment 'ssh' >/dev/null
         ufw allow "$WG_PORT/udp" comment '0trust wireguard' >/dev/null
         [[ "$OBFS_PORT" != "0" ]] \
-            && ufw allow "$OBFS_PORT/udp" comment '0trust obfuscation' >/dev/null
+            && { ufw allow "$OBFS_PORT/udp"; ufw allow "$OBFS_PORT/tcp"; } >/dev/null
         ufw allow in on wg0 >/dev/null 2>&1 || true
         # No `ufw allow 53`: the resolver binds the mesh gateway only. An open
         # resolver on a public address is a DNS-amplification abuse report
@@ -1345,7 +1355,7 @@ ENV
         ufw --force enable >/dev/null
         ufw reload >/dev/null
     fi
-    ok "ufw: 22, $WG_PORT/udp$([[ "$NODE_ROLE" != exit ]] && echo ', 52000-59999/udp')"
+    ok "ufw: 22, $WG_PORT/udp$([[ "$OBFS_PORT" != 0 ]] && echo ", $OBFS_PORT")$([[ "$NODE_ROLE" != exit ]] && echo ', 52000-59999/udp')"
 
     # ------------------------------------------------------------------
     log "Joining the mesh"
@@ -1399,13 +1409,15 @@ ENV
     # A relay the control plane advertises and nothing answers on gives every
     # customer who turns obfuscation on a tunnel that never handshakes.
     if [[ "$OBFS_PORT" != "0" ]]; then
-        if ss -lunp 2>/dev/null | grep -q ":$OBFS_PORT\b"; then
-            ok "the obfuscation relay is listening on udp/$OBFS_PORT"
-        else
-            note "NOTHING is listening on udp/$OBFS_PORT — the control plane will
-       advertise obfuscation to clients and they will not connect.
+        for _p in "udp ss -lunp" "tcp ss -ltnp"; do
+            if ${_p#* } 2>/dev/null | grep -q ":$OBFS_PORT\b"; then
+                ok "the stealth relay is listening on ${_p%% *}/$OBFS_PORT"
+            else
+                note "NOTHING is listening on ${_p%% *}/$OBFS_PORT — the control plane will
+       send clients there and they will not connect that way.
        Check: journalctl -u 0trust-obfs"
-        fi
+            fi
+        done
     fi
     if curl -fsS --max-time 15 "$CONTROL_URL/api/v1/regions" 2>/dev/null \
          | grep -q "\"$REGION\""; then
@@ -1421,9 +1433,9 @@ ENV
 
     region     $REGION ($NODE_ROLE)
     endpoint   $PUBLIC_IP:$WG_PORT
-    obfs       $([[ "$OBFS_PORT" == "0" ]] \
+    stealth    $([[ "$OBFS_PORT" == "0" ]] \
                   && echo 'off — clients here connect as plain WireGuard' \
-                  || echo "udp/$OBFS_PORT — clients may opt in to DPI protection")
+                  || echo "port $OBFS_PORT, sealed UDP and HTTPS")
     disk       tmpfs — the WireGuard key and node PSK are RAM only
     on reboot  0trust-node-enroll generates a new key and rejoins as $NODE_ID
 

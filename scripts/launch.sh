@@ -38,8 +38,8 @@
 #                               in ~/.0trust-keys
 #   CLOUDFLARE=no               yes if Cloudflare proxies the domain
 #   ADMIN_ALLOW=                an address allowed to open /admin directly
-#   WG_PORT=443  OBFS_PORT=8443 the node's ports; OBFS_PORT=0 turns the
-#                               DPI-protection relay off
+#   OBFS_PORT=443               the stealth relay's port on the nodes, 0 = off
+#   WG_PORT=51820               plain WireGuard's, for phones without the app
 #
 # The same directory holds the ssh key made for this, the dashboard login and
 # a log per server. Back it up, and keep it off the servers.
@@ -84,7 +84,7 @@ mkdir -p "$DIR/logs"; chmod 700 "$DIR"
 # Answers
 # ---------------------------------------------------------------------------
 DOMAIN="" EMAIL="" CONTROL="" NODE_ZUR="" NODE_REY="" NODE_BUC=""
-WALLET_BTC="" BACKUP_KEY="" CLOUDFLARE=no ADMIN_ALLOW="" WG_PORT=443 OBFS_PORT=8443
+WALLET_BTC="" BACKUP_KEY="" CLOUDFLARE=no ADMIN_ALLOW="" WG_PORT=51820 OBFS_PORT=443
 
 # Read, not sourced: this is a list of answers, not a program.
 read_conf() {
@@ -516,7 +516,7 @@ curl -fsS --max-time 120 -o "$f.new" "$URL"
 echo "$SUM  $f.new" | sha256sum -c --quiet
 chmod 755 "$f.new"; mv "$f.new" "$f"
 SH
-        then die "could not fetch the DPI-protection relay for $r. OBFS_PORT=0 in $CONF does without it."; fi
+        then die "could not fetch the stealth relay for $r. OBFS_PORT=0 in $CONF does without it."; fi
     fi
 
     # An enrolled node keeps its token and its key, so customers stay

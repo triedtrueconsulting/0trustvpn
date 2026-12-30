@@ -101,6 +101,16 @@ ENTRY_PORTS = "52000-59999"
 # in place does not keep a stale table around forever.
 LEGACY_NFT_TABLES = ("0trust_forward",)
 
+# This node's ML-KEM secret, made in memory at enrolment. With it the control
+# plane sends pre-shared keys sealed, and the relay program opens them: Python's
+# standard library has no ML-KEM.
+KEM_SEED = os.environ.get("ZTV_NODE_KEM_SEED", "").strip()
+RELAY_BIN = os.environ.get("ZTV_RELAY_BIN", "/usr/local/bin/0trust-obfs")
+
+# Where the relay on this node learns which exit each entry port leads to.
+# Empty when the node runs none.
+HOPS_FILE = os.environ.get("ZTV_HOPS_FILE", "").strip()
+
 log = logging.getLogger("meshd")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -234,7 +244,30 @@ def fetch_peers() -> list[dict]:
     # node_id is required: the manifest is scoped to the calling node, and a
     # node authenticating with the shared PSK cannot be identified from the
     # credential alone.
-    return _get(f"/api/v1/wg/peers?node_id={NODE_ID}")["peers"]
+    return unseal_psks(_get(f"/api/v1/wg/peers?node_id={NODE_ID}"))
+
+
+def unseal_psks(answer: dict) -> list[dict]:
+    """
+    The peers, each with its pre-shared key put back.
+
+    Raises if the box does not open. Carrying on without the keys would write
+    every peer with no PresharedKey, and WireGuard would then refuse every
+    customer on this node; an error leaves the peers it already has in place.
+    """
+    peers = answer["peers"]
+    if not answer.get("psk_box"):
+        return peers
+    r = subprocess.run(
+        [RELAY_BIN, "-open-psks"], capture_output=True, text=True, timeout=10,
+        input=json.dumps({k: answer[k] for k in ("psk_kem_ct", "psk_box")}),
+        env={"ZTV_NODE_KEM_SEED": KEM_SEED},
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"could not open the sealed keys: {r.stderr.strip()}")
+    psks = json.loads(r.stdout) or {}
+    return [{**p, "preshared_key": psks[p["public_key"]]}
+            if p["public_key"] in psks else p for p in peers]
 
 
 def _is_wg_key(v: str) -> bool:
@@ -599,6 +632,33 @@ def reconcile_forwards(forwards: list[dict]) -> None:
         os.unlink(tmp)
 
 
+def write_hops(forwards: list[dict]) -> None:
+    """
+    Tell this node's relay where each entry port leads.
+
+    The nftables rules above forward a packet as it is, which between two of
+    our nodes means plain WireGuard for anyone watching. The relay seals it
+    again for the exit's relay instead. The file names our own nodes and
+    nothing about a customer, and it lives in /run, which is memory.
+    """
+    if not HOPS_FILE:
+        return
+    hops = {}
+    for f in forwards:
+        relay = f.get("exit_relay")
+        if relay:
+            hops[str(int(f["entry_port"]))] = {
+                "endpoint": relay["endpoint"], "key": relay["key"],
+                "tls_pin": relay.get("tls_pin", ""),
+                "tls_host": relay.get("tls_host", ""),
+                "port": int(relay["target"].rsplit(":", 1)[1]),
+            }
+    tmp = Path(HOPS_FILE + ".tmp")
+    tmp.write_text(json.dumps(hops))
+    tmp.chmod(0o644)            # the relay runs as another, unprivileged user
+    tmp.replace(HOPS_FILE)
+
+
 # ----------------------------------------------------------------------------
 # MAIN LOOP
 # ----------------------------------------------------------------------------
@@ -618,9 +678,12 @@ def do_exit_sync(state: dict) -> None:
 
 def do_entry_sync(state: dict) -> None:
     forwards = fetch_forwards()
-    h = hash(tuple(sorted((f["entry_port"], f["exit_endpoint"]) for f in forwards)))
+    h = hash(tuple(sorted((f["entry_port"], f["exit_endpoint"],
+                           json.dumps(f.get("exit_relay"), sort_keys=True))
+                          for f in forwards)))
     if h != state.get("forwards_hash"):
         reconcile_forwards(forwards)
+        write_hops(forwards)
         state["forwards_hash"] = h
 
 

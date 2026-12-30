@@ -2,389 +2,559 @@ package obfs
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/base64"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/json"
+	"io"
 	"net"
-	"net/netip"
+	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
 
-// wgStub stands in for the node's WireGuard listener: it echoes every
-// datagram back with a marker, from the loopback port the relay is allowed
-// to reach.
-func wgStub(t *testing.T) (netip.AddrPort, func()) {
+// listenLocal takes a free port outside the multi-hop entry range, which the
+// server treats differently.
+func listenLocal(t testing.TB) *net.UDPConn {
 	t.Helper()
-	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	if err != nil {
-		t.Fatalf("wg stub: %v", err)
-	}
-	// The kernel can hand out a port in the multi-hop range, which the server
-	// sends to the host's own address instead of loopback.
-	if p := c.LocalAddr().(*net.UDPAddr).Port; p >= entryPortMin && p <= entryPortMax {
+	for {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := c.LocalAddr().(*net.UDPAddr).Port; p < entryPortMin || p > entryPortMax {
+			return c
+		}
 		defer c.Close()
-		return wgStub(t)
 	}
+}
+
+// wgStub stands in for a WireGuard listener: it answers every datagram with
+// "pong:" in front.
+func wgStub(t testing.TB) uint16 {
+	t.Helper()
+	c := listenLocal(t)
+	t.Cleanup(func() { c.Close() })
 	go func() {
-		buf := make([]byte, 65535)
+		b := make([]byte, 65535)
 		for {
-			n, from, err := c.ReadFromUDP(buf)
+			n, from, err := c.ReadFromUDPAddrPort(b[5:])
 			if err != nil {
 				return
 			}
-			c.WriteToUDP(append([]byte("echo:"), buf[:n]...), from)
+			copy(b, "pong:")
+			c.WriteToUDPAddrPort(b[:5+n], from)
 		}
 	}()
-	return c.LocalAddr().(*net.UDPAddr).AddrPort(), func() { c.Close() }
+	return c.LocalAddr().(*net.UDPAddr).AddrPort().Port()
 }
 
-func testKey(t *testing.T) string {
+type node struct {
+	srv *Server
+	ep  Endpoint
+	udp *net.UDPConn
+}
+
+// newNode starts a relay on one loopback port, over UDP, HTTPS or both.
+func newNode(t testing.TB, udp, https bool, hops, control string, ports ...uint16) *node {
 	t.Helper()
-	k, err := NewKey()
+	key, _ := NewKey()
+	srv, err := NewServer(key, ports, time.Minute, hops)
 	if err != nil {
-		t.Fatalf("keygen: %v", err)
+		t.Fatal(err)
 	}
-	return k
-}
-
-// TestPackUnpackRoundTrip is the crypto layer on its own.
-func TestPackUnpackRoundTrip(t *testing.T) {
-	k := testKey(t)
-	psk, _ := ParseKey(k)
-	dst := netip.MustParseAddrPort("127.0.0.1:51820")
-
-	for _, size := range []int{0, 1, 148, 1420, 9000} {
-		payload := make([]byte, size)
-		rand.Read(payload)
-		pkt, err := Pack(psk, dst, payload)
+	t.Cleanup(func() { srv.Close() })
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &node{srv: srv, ep: Endpoint{Addr: l.Addr().String(), Key: key, Host: "vps12.example.net"}}
+	if https {
+		pin, blob, err := NewCertificate(n.ep.Host)
 		if err != nil {
-			t.Fatalf("pack %d: %v", size, err)
-		}
-		if got := len(pkt) - len(payload); got != Overhead {
-			t.Fatalf("size %d: overhead is %d, Overhead says %d", size, got, Overhead)
-		}
-		gotDst, gotPayload, err := Unpack(psk, pkt)
-		if err != nil {
-			t.Fatalf("unpack %d: %v", size, err)
-		}
-		if gotDst != dst {
-			t.Fatalf("size %d: dst %v, want %v", size, gotDst, dst)
-		}
-		if !bytes.Equal(gotPayload, payload) {
-			t.Fatalf("size %d: payload did not survive", size)
-		}
-	}
-}
-
-// TestNoFixedBytesOnTheWire is the whole point of the package: two seals of
-// the SAME plaintext under the SAME key must share no structure, or a DPI
-// box has something to match on.
-func TestNoFixedBytesOnTheWire(t *testing.T) {
-	psk, _ := ParseKey(testKey(t))
-	dst := netip.MustParseAddrPort("127.0.0.1:51820")
-
-	// A real WireGuard handshake initiation: type 1, three reserved zero
-	// bytes, then 144 bytes of key material. Those first four bytes are what
-	// a signature matches, so they are the ones that must not survive.
-	wgInit := make([]byte, 148)
-	wgInit[0] = 0x01
-	rand.Read(wgInit[4:])
-
-	a, err := Pack(psk, dst, wgInit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := Pack(psk, dst, wgInit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(a) != len(b) {
-		t.Fatalf("same input sealed to different lengths")
-	}
-	for i := range a {
-		if a[i] == b[i] {
-			// One byte in 256 collides by chance; a RUN of them is
-			// structure. Check no four consecutive bytes agree.
-			if i >= 3 && a[i-1] == b[i-1] && a[i-2] == b[i-2] && a[i-3] == b[i-3] {
-				t.Fatalf("four identical bytes at offset %d across two seals "+
-					"of the same plaintext — that is a signature", i-3)
-			}
-		}
-	}
-	if bytes.Contains(a, wgInit[:16]) {
-		t.Fatalf("the WireGuard handshake prefix appears verbatim in the sealed packet")
-	}
-}
-
-// TestWrongKeyIsRejected — a packet must not open under a different key.
-func TestWrongKeyIsRejected(t *testing.T) {
-	good, _ := ParseKey(testKey(t))
-	bad, _ := ParseKey(testKey(t))
-	pkt, err := Pack(good, netip.MustParseAddrPort("127.0.0.1:51820"), []byte("hello"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := Unpack(bad, pkt); err == nil {
-		t.Fatal("a packet opened under the wrong key")
-	}
-	// And a flipped bit in the ciphertext must not open under the right one.
-	pkt[len(pkt)-20] ^= 0x01
-	if _, _, err := Unpack(good, pkt); err == nil {
-		t.Fatal("a tampered packet authenticated")
-	}
-}
-
-// TestShortPacketsDoNotPanic — a public UDP port receives scanner noise.
-func TestShortPacketsDoNotPanic(t *testing.T) {
-	psk, _ := ParseKey(testKey(t))
-	for n := 0; n < SaltLen+tagLen+4; n++ {
-		junk := make([]byte, n)
-		rand.Read(junk)
-		if _, _, err := Unpack(psk, junk); err == nil {
-			t.Fatalf("%d bytes of junk was accepted", n)
-		}
-	}
-}
-
-// TestHostnameDestinationsRefused — the relay must never resolve for anyone.
-func TestHostnameDestinationsRefused(t *testing.T) {
-	psk, _ := ParseKey(testKey(t))
-	salt := make([]byte, SaltLen)
-	rand.Read(salt)
-	aead, err := sessionAEAD(psk, salt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// ATYP=3, one-byte length, "x", port.
-	plain := []byte{atypDomain, 1, 'x', 0x01, 0xbb}
-	pkt := aead.Seal(append([]byte{}, salt...), make([]byte, aead.NonceSize()), plain, nil)
-	if _, _, err := Unpack(psk, pkt); err == nil {
-		t.Fatal("a hostname destination was accepted")
-	}
-}
-
-// TestEndToEnd runs the real thing: client relay -> server -> WireGuard stub
-// and back, over actual sockets.
-func TestEndToEnd(t *testing.T) {
-	wgAddr, stop := wgStub(t)
-	defer stop()
-
-	key := testKey(t)
-	srv, err := NewServer(key, []netip.AddrPort{wgAddr}, time.Minute)
-	if err != nil {
-		t.Fatalf("server: %v", err)
-	}
-	defer srv.Close()
-	// Bind the server on an ephemeral port and learn which one.
-	sc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	srvAddr := sc.LocalAddr().String()
-	sc.Close()
-	go srv.ListenAndServe(srvAddr)
-	time.Sleep(100 * time.Millisecond)
-
-	rl, err := NewRelay(srvAddr, key, wgAddr)
-	if err != nil {
-		t.Fatalf("relay: %v", err)
-	}
-	if err := rl.Start(); err != nil {
-		t.Fatalf("relay start: %v", err)
-	}
-	defer rl.Close()
-
-	// Talk to the relay exactly as WireGuard would.
-	client, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(rl.Local))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-
-	msg := []byte("wireguard-datagram")
-	if _, err := client.Write(msg); err != nil {
-		t.Fatal(err)
-	}
-	client.SetReadDeadline(time.Now().Add(5 * time.Second))
-	buf := make([]byte, 65535)
-	n, err := client.Read(buf)
-	if err != nil {
-		t.Fatalf("no reply came back through the relay: %v", err)
-	}
-	if want := append([]byte("echo:"), msg...); !bytes.Equal(buf[:n], want) {
-		t.Fatalf("got %q, want %q", buf[:n], want)
-	}
-}
-
-// TestServerRefusesDestinationsOffTheAllowlist is the open-relay guard. A
-// customer holds the same key as everyone else on the node, so this is the
-// only thing between us and running an open proxy.
-func TestServerRefusesDestinationsOffTheAllowlist(t *testing.T) {
-	wgAddr, stopWG := wgStub(t)
-	defer stopWG()
-	// A second listener, NOT on the allowlist, standing in for "any host on
-	// the internet the customer would like us to relay to".
-	elsewhere, stopElse := wgStub(t)
-	defer stopElse()
-
-	key := testKey(t)
-	srv, err := NewServer(key, []netip.AddrPort{wgAddr}, time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	sc, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	srvAddr := sc.LocalAddr().String()
-	sc.Close()
-	go srv.ListenAndServe(srvAddr)
-	time.Sleep(100 * time.Millisecond)
-
-	psk, _ := ParseKey(key)
-	conn, err := net.Dial("udp", srvAddr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	// The allowed destination works — proving the test can tell the two apart.
-	ok, _ := Pack(psk, wgAddr, []byte("allowed"))
-	conn.Write(ok)
-	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Read(make([]byte, 65535)); err != nil {
-		t.Fatalf("the allowed destination did not answer, so this test proves nothing: %v", err)
-	}
-
-	// The other one must be dropped in silence.
-	bad, _ := Pack(psk, elsewhere, []byte("relay-this-for-me"))
-	conn.Write(bad)
-	conn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
-	if n, err := conn.Read(make([]byte, 65535)); err == nil {
-		t.Fatalf("the relay forwarded to a destination off the allowlist "+
-			"(%d bytes came back) — that is an open proxy", n)
-	}
-}
-
-// TestServerRefusesNonLoopbackAllowlist — a misconfigured node must fail to
-// start rather than come up as a relay to the internet.
-func TestServerRefusesNonLoopbackAllowlist(t *testing.T) {
-	if _, err := NewServer(testKey(t),
-		[]netip.AddrPort{netip.MustParseAddrPort("8.8.8.8:53")}, time.Minute); err == nil {
-		t.Fatal("a non-loopback destination was accepted into the allowlist")
-	}
-	if _, err := NewServer(testKey(t), nil, time.Minute); err == nil {
-		t.Fatal("an empty allowlist was accepted")
-	}
-}
-
-// TestKeySizeIsEnforced — a short key must be refused, not padded.
-func TestKeySizeIsEnforced(t *testing.T) {
-	short := base64.StdEncoding.EncodeToString(make([]byte, 16))
-	if _, err := ParseKey(short); err == nil {
-		t.Fatal("a 16-byte key was accepted for aes-256-gcm")
-	}
-	if _, err := ParseKey("not base64 at all !!"); err == nil {
-		t.Fatal("a non-base64 key was accepted")
-	}
-}
-
-// TestFlowTableIsBounded — the relay must refuse new flows past its cap
-// rather than opening a socket and a goroutine for each one.
-//
-// The reaper evicts what is idle, which bounds the STEADY state and not the
-// peak: its own comment names running out of file descriptors as the failure
-// mode, and a sender doing thousands of packets a second from distinct source
-// ports reaches that well inside one 30-second tick. Every customer on a node
-// holds the same pre-shared key, so producing a valid packet is not a high
-// bar, and the source address is not verified before the flow is created — a
-// spoofed one costs a socket just the same.
-func TestFlowTableIsBounded(t *testing.T) {
-	wgAddr, stopWG := wgStub(t)
-	defer stopWG()
-
-	key := testKey(t)
-	srv, err := NewServer(key, []netip.AddrPort{wgAddr}, time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-
-	// A small cap, so the test exercises the boundary rather than the
-	// machine's file-descriptor limit.
-	srv.maxFlows = 8
-
-	sc, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	srvAddr := sc.LocalAddr().String()
-	sc.Close()
-	go srv.ListenAndServe(srvAddr)
-	time.Sleep(100 * time.Millisecond)
-
-	psk, _ := ParseKey(key)
-	pkt, err := Pack(psk, wgAddr, []byte("hello"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Each socket is a distinct source port, which is a distinct flow.
-	var conns []*net.UDPConn
-	defer func() {
-		for _, c := range conns {
-			c.Close()
-		}
-	}()
-	ra, _ := net.ResolveUDPAddr("udp", srvAddr)
-	for i := 0; i < srv.maxFlows*4; i++ {
-		c, err := net.DialUDP("udp", nil, ra)
-		if err != nil {
-			t.Fatalf("could not open source socket %d: %v", i, err)
-		}
-		conns = append(conns, c)
-		if _, err := c.Write(pkt); err != nil {
-			t.Fatalf("write %d: %v", i, err)
-		}
-	}
-	// The server reads and forwards asynchronously.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		srv.mu.Lock()
-		n := len(srv.flows)
-		srv.mu.Unlock()
-		if n >= srv.maxFlows {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	srv.mu.Lock()
-	live, refused := len(srv.flows), srv.refused
-	srv.mu.Unlock()
-
-	if live > srv.maxFlows {
-		t.Fatalf("flow table holds %d flows with a cap of %d — one sender "+
-			"opened a socket and a goroutine per source port", live, srv.maxFlows)
-	}
-	if live != srv.maxFlows {
-		t.Fatalf("flow table holds %d of a possible %d — the sender should "+
-			"have filled it, so this test is not exercising the cap", live, srv.maxFlows)
-	}
-	if refused == 0 {
-		t.Fatal("nothing was refused, so the cap was never reached and the " +
-			"check above passed for the wrong reason")
-	}
-
-	// The flows that DID get in still work: refusing new ones must not break
-	// the customers already on the node.
-	// More than one try, because the burst above can overflow a socket buffer
-	// and UDP is allowed to lose this packet too.
-	for try := 0; try < 5; try++ {
-		if _, err = conns[0].Write(pkt); err != nil {
 			t.Fatal(err)
 		}
-		conns[0].SetReadDeadline(time.Now().Add(time.Second))
-		if _, err = conns[0].Read(make([]byte, 65535)); err == nil {
-			break
+		cert, err := ParseCertificate(blob)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.ep.Pin = pin
+		go srv.serveHTTPS(l, cert, control)
+	} else {
+		l.Close()
+	}
+	a, _ := net.ResolveUDPAddr("udp4", n.ep.Addr)
+	c, err := net.ListenUDP("udp4", a)
+	if err != nil {
+		t.Skip("port taken for UDP")
+	}
+	n.udp = c
+	t.Cleanup(func() { c.Close() })
+	if udp {
+		srv.mu.Lock()
+		srv.conns = append(srv.conns, c)
+		srv.mu.Unlock()
+		go srv.read(c)
+	}
+	return n
+}
+
+func dial(t testing.TB, ep Endpoint, port uint16) (*Relay, *net.UDPConn) {
+	t.Helper()
+	r, err := NewRelay(ep, port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	c, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(r.Local))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return r, c
+}
+
+func handshake() []byte {
+	m := make([]byte, 148)
+	m[0] = 1
+	return m
+}
+
+func ask(t testing.TB, c *net.UDPConn, msg []byte, wait time.Duration) bool {
+	t.Helper()
+	c.Write(msg)
+	c.SetReadDeadline(time.Now().Add(wait))
+	b := make([]byte, 65535)
+	n, err := c.Read(b)
+	return err == nil && bytes.Equal(b[:n], append([]byte("pong:"), msg...))
+}
+
+func waitPath(t testing.TB, r *Relay, want string, wait time.Duration) {
+	t.Helper()
+	for end := time.Now().Add(wait); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if r.Path() == want {
+			return
 		}
 	}
-	if err != nil {
-		t.Fatalf("an established flow stopped working once the table filled: %v", err)
+	t.Fatalf("path is %q, want %q", r.Path(), want)
+}
+
+func TestSealOpen(t *testing.T) {
+	k, _ := NewKey()
+	key, _ := ParseKey(k)
+	s := newSealer(key, 7, toNode)
+	hdr, body := headerCipher(key, toNode), bodyCipher(key, 7, toNode)
+	for _, n := range []int{0, 1, 32, 148, 1392, 9000} {
+		msg := bytes.Repeat([]byte{4}, n)
+		buf := make([]byte, Headroom+n+512)
+		copy(buf[Headroom:], msg)
+		pkt := s.seal(buf, n, typeData, 51820, 0)
+		if len(pkt) != n+Overhead {
+			t.Errorf("%d bytes became %d, want %d", n, len(pkt), n+Overhead)
+		}
+		sid, ctr, ok := readHeader(hdr, pkt)
+		if !ok || sid != 7 {
+			t.Fatal("header did not survive")
+		}
+		damaged := append([]byte(nil), pkt...)
+		damaged[len(damaged)-1] ^= 1
+		typ, port, got, err := openBody(body, ctr, pkt)
+		if err != nil || typ != typeData || port != 51820 || !bytes.Equal(got, msg) {
+			t.Fatalf("%d bytes did not survive: %v", n, err)
+		}
+		if _, _, _, err := openBody(body, ctr, damaged); err == nil {
+			t.Error("a changed packet opened")
+		}
+	}
+	for n := range Overhead {
+		if _, _, ok := readHeader(hdr, make([]byte, n)); ok {
+			t.Errorf("%d bytes is too short to be a packet", n)
+		}
 	}
 }
+
+// The claim is that nothing on the wire can be matched. Every byte position
+// must vary across packets of the same handshake message, both ways, and so
+// must the length.
+func TestNothingConstantOnTheWire(t *testing.T) {
+	k, _ := NewKey()
+	key, _ := ParseKey(k)
+	for _, dir := range []string{toNode, toClient} {
+		s := newSealer(key, newSessionID(), dir)
+		seen := make([]map[byte]bool, 148+Overhead)
+		for i := range seen {
+			seen[i] = map[byte]bool{}
+		}
+		sizes := map[int]bool{}
+		for range 400 {
+			buf := make([]byte, Headroom+148+512)
+			copy(buf[Headroom:], handshake())
+			pkt := s.seal(buf, 148, typeData, 51820, padFor(handshake()))
+			sizes[len(pkt)] = true
+			for i := range seen {
+				seen[i][pkt[i]] = true
+			}
+		}
+		for i, v := range seen {
+			if len(v) < 100 {
+				t.Errorf("byte %d takes only %d values in 400 packets", i, len(v))
+			}
+		}
+		if len(sizes) < 100 {
+			t.Errorf("a handshake has only %d lengths on the wire", len(sizes))
+		}
+	}
+}
+
+func TestDirectionsAndSessionsDiffer(t *testing.T) {
+	k, _ := NewKey()
+	key, _ := ParseKey(k)
+	a, b := newSealer(key, 1, toNode), newSealer(key, 1, toClient)
+	a.ctr.Store(5)
+	b.ctr.Store(5)
+	mk := func(s *sealer) []byte { return s.seal(make([]byte, Headroom+32+16), 32, 0, 0, 0) }
+	if bytes.Equal(mk(a)[:hdrLen], mk(b)[:hdrLen]) {
+		t.Error("the two directions share a header block")
+	}
+}
+
+func TestUDP(t *testing.T) {
+	wg := wgStub(t)
+	n := newNode(t, true, true, "", "", wg)
+	r, c := dial(t, n.ep, wg)
+	if !ask(t, c, handshake(), 2*time.Second) {
+		t.Fatal("no answer over UDP")
+	}
+	waitPath(t, r, "udp", time.Second)
+	if got := QueryPath(r.Local.String()); got != "udp" {
+		t.Errorf("the relay says its path is %q", got)
+	}
+	big := bytes.Repeat([]byte{4}, fullPacket)
+	if !ask(t, c, big, 2*time.Second) {
+		t.Error("a full-size packet was lost")
+	}
+}
+
+// A network that drops UDP: the first handshake still has to be answered well
+// inside WireGuard's own five-second retry.
+func TestBlockedUDPUsesHTTPS(t *testing.T) {
+	wg := wgStub(t)
+	n := newNode(t, false, true, "", "", wg)
+	r, c := dial(t, n.ep, wg)
+	start := time.Now()
+	if !ask(t, c, handshake(), 4*time.Second) {
+		t.Fatal("no answer with UDP blocked")
+	}
+	t.Logf("first answer after %v", time.Since(start).Round(time.Millisecond))
+	waitPath(t, r, "https", time.Second)
+	if !ask(t, c, bytes.Repeat([]byte{4}, fullPacket), 2*time.Second) {
+		t.Error("a full-size packet was lost")
+	}
+}
+
+// UDP that worked and then stops, as when a laptop changes network.
+func TestUDPDiesMidway(t *testing.T) {
+	wg := wgStub(t)
+	n := newNode(t, true, true, "", "", wg)
+	r, c := dial(t, n.ep, wg)
+	if !ask(t, c, handshake(), 2*time.Second) {
+		t.Fatal("no answer over UDP")
+	}
+	waitPath(t, r, "udp", time.Second)
+	n.udp.Close()
+	msg := bytes.Repeat([]byte{4}, 600)
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); {
+		if ask(t, c, msg, 500*time.Millisecond) {
+			waitPath(t, r, "https", time.Second)
+			return
+		}
+	}
+	t.Fatal("never recovered")
+}
+
+func TestWrongCertificateIsRefused(t *testing.T) {
+	wg := wgStub(t)
+	n := newNode(t, false, true, "", "", wg)
+	ep := n.ep
+	ep.Pin, _, _ = NewCertificate("other")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := dialUpgraded(ctx, ep, modeDatagrams, 0); err == nil {
+		t.Fatal("accepted somebody else's certificate")
+	}
+	ep = n.ep
+	ep.Key, _ = NewKey()
+	if _, _, err := dialUpgraded(ctx, ep, modeDatagrams, 0); err == nil {
+		t.Fatal("the node upgraded a client with the wrong key")
+	}
+}
+
+// Someone who connects to see what this is finds a small web server.
+func TestProberSeesAWebServer(t *testing.T) {
+	n := newNode(t, false, true, "", "", wgStub(t))
+	var st tls.ConnectionState
+	hc := http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	for path, want := range map[string]int{"/": 200, "/admin": 404} {
+		req, _ := http.NewRequest("GET", "https://"+n.ep.Addr+path, nil)
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Cookie", "sid=AAAA")
+		req.Header.Set("X-Mode", "d")
+		resp, err := hc.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		st = *resp.TLS
+		if resp.StatusCode != want {
+			t.Errorf("%s: %d, want %d", path, resp.StatusCode, want)
+		}
+		if bytes.Contains(bytes.ToLower(body), []byte("vpn")) || bytes.Contains(body, []byte("0trust")) {
+			t.Errorf("%s names the product", path)
+		}
+	}
+	if st.Version != tls.VersionTLS13 {
+		t.Error("not TLS 1.3")
+	}
+	if st.CurveID != tls.X25519MLKEM768 {
+		t.Errorf("key exchange is %v, want the post-quantum hybrid", st.CurveID)
+	}
+	// Below 1.3 the certificate would cross in clear.
+	if c, err := tls.Dial("tcp", n.ep.Addr, &tls.Config{InsecureSkipVerify: true, MaxVersion: tls.VersionTLS12}); err == nil {
+		c.Close()
+		t.Error("answered TLS 1.2")
+	}
+}
+
+// What the client's own first message says to somebody watching.
+func TestClientHello(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	for _, host := range []string{"vps12.example.net", ""} {
+		got := make(chan *tls.ClientHelloInfo, 1)
+		go func() {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			tls.Server(c, &tls.Config{GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+				got <- h
+				return nil, io.EOF
+			}}).Handshake()
+			c.Close()
+		}()
+		k, _ := NewKey()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		dialUpgraded(ctx, Endpoint{Addr: l.Addr().String(), Key: k, Pin: "x", Host: host}, modeDatagrams, 0)
+		cancel()
+		h := <-got
+		if h.ServerName != host {
+			t.Errorf("asks for %q, want %q", h.ServerName, host)
+		}
+		pq := false
+		for _, c := range h.SupportedCurves {
+			pq = pq || c == tls.X25519MLKEM768
+		}
+		if !pq {
+			t.Error("does not offer the post-quantum key exchange")
+		}
+		if len(h.SupportedProtos) == 0 || h.SupportedProtos[0] != "h2" {
+			t.Errorf("offers %v, unlike a browser", h.SupportedProtos)
+		}
+	}
+}
+
+func TestRelayIsNotAnOpenProxy(t *testing.T) {
+	wg, other := wgStub(t), wgStub(t)
+	n := newNode(t, true, true, "", "", wg)
+	_, c := dial(t, n.ep, wg)
+	if !ask(t, c, handshake(), 2*time.Second) {
+		t.Fatal("the allowed port does not answer, so the next check would prove nothing")
+	}
+	_, c = dial(t, n.ep, other)
+	if ask(t, c, handshake(), 3*time.Second) {
+		t.Fatal("forwarded to a port that is not on the list")
+	}
+	if _, err := NewServer(n.ep.Key, nil, 0, ""); err == nil {
+		t.Error("ran with no allowlist")
+	}
+}
+
+// Silence to noise, and to a real packet played back by somebody else.
+func TestProbesCannotBeReplayed(t *testing.T) {
+	wg := wgStub(t)
+	n := newNode(t, true, false, "", "", wg)
+	key, _ := ParseKey(n.ep.Key)
+	probe := func(when time.Time) []byte {
+		buf := make([]byte, Headroom+fullPacket+tagLen)
+		binary.BigEndian.PutUint64(buf[Headroom:], uint64(when.Unix()))
+		return newSealer(key, newSessionID(), toNode).seal(buf, probeLen, typeProbe, wg, fullPacket-probeLen)
+	}
+	answered := func(pkt []byte) bool {
+		c, _ := net.Dial("udp4", n.ep.Addr)
+		defer c.Close()
+		c.Write(pkt)
+		c.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+		_, err := c.Read(make([]byte, 4096))
+		return err == nil
+	}
+	pkt := probe(time.Now())
+	if !answered(pkt) {
+		t.Fatal("a real probe got no answer")
+	}
+	if answered(pkt) {
+		t.Error("a replayed probe was answered")
+	}
+	// After the session has been forgotten.
+	n.srv.mu.Lock()
+	n.srv.sessions = map[uint64]*session{}
+	n.srv.mu.Unlock()
+	if answered(pkt) {
+		t.Error("a replayed probe was answered once its session was gone")
+	}
+	if answered(probe(time.Now().Add(-time.Hour))) {
+		t.Error("an hour-old probe was answered")
+	}
+	if answered(bytes.Repeat([]byte{7}, 1400)) {
+		t.Error("noise was answered")
+	}
+}
+
+// Two countries: the entry node seals the packet again for the exit.
+func TestTwoHops(t *testing.T) {
+	wg := wgStub(t)
+	exit := newNode(t, true, true, "", "", wg)
+	const entryPort = 52007
+	file := filepath.Join(t.TempDir(), "hops.json")
+	raw, _ := json.Marshal(map[uint16]Hop{entryPort: {Endpoint: exit.ep, Port: wg}})
+	os.WriteFile(file, raw, 0o600)
+	entry := newNode(t, true, true, file, "", entryPort)
+	_, c := dial(t, entry.ep, entryPort)
+	if !ask(t, c, handshake(), 4*time.Second) {
+		t.Fatal("no answer through two nodes")
+	}
+	if !ask(t, c, bytes.Repeat([]byte{4}, fullPacket), 2*time.Second) {
+		t.Error("a full-size packet was lost")
+	}
+}
+
+func TestControlOnly(t *testing.T) {
+	l, _ := net.Listen("tcp4", "127.0.0.1:0")
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { io.Copy(c, c); c.Close() }()
+		}
+	}()
+	n := newNode(t, false, true, "", l.Addr().String(), wgStub(t))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := DialControl(ctx, n.ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write([]byte("hello"))
+	b := make([]byte, 5)
+	if _, err := io.ReadFull(c, b); err != nil || string(b) != "hello" {
+		t.Fatalf("%q %v", b, err)
+	}
+	off := newNode(t, false, true, "", "", wgStub(t))
+	if _, err := DialControl(ctx, off.ep); err == nil {
+		t.Error("a node with no control address opened a stream")
+	}
+}
+
+func TestFlowsAreBounded(t *testing.T) {
+	wg := wgStub(t)
+	n := newNode(t, true, false, "", "", wg)
+	n.srv.mu.Lock()
+	n.srv.maxFlows = 2
+	n.srv.mu.Unlock()
+	_, a := dial(t, n.ep, wg)
+	_, b := dial(t, n.ep, wg)
+	if !ask(t, a, handshake(), 2*time.Second) || !ask(t, b, handshake(), 2*time.Second) {
+		t.Fatal("under the cap, and refused")
+	}
+	_, c := dial(t, n.ep, wg)
+	if ask(t, c, handshake(), time.Second) {
+		t.Error("over the cap, and served")
+	}
+	if !ask(t, a, handshake(), 2*time.Second) {
+		t.Error("the cap cut off an existing customer")
+	}
+	if n.srv.refused.Load() == 0 {
+		t.Error("refusals are not counted")
+	}
+}
+
+func TestKeySizeIsEnforced(t *testing.T) {
+	for _, k := range []string{"", "!!!!", "AAAA", "QUFBQUFBQUFBQUFBQUFBQQ=="} {
+		if _, err := ParseKey(k); err == nil {
+			t.Errorf("accepted %q", k)
+		}
+	}
+}
+
+func BenchmarkSeal(b *testing.B) {
+	k, _ := NewKey()
+	key, _ := ParseKey(k)
+	s := newSealer(key, 7, toNode)
+	buf := make([]byte, Headroom+fullPacket+tagLen)
+	b.SetBytes(fullPacket)
+	for b.Loop() {
+		s.seal(buf, fullPacket, typeData, 51820, 0)
+	}
+}
+
+func throughput(b *testing.B, udp bool) {
+	sink := listenLocal(b)
+	defer sink.Close()
+	sink.SetReadBuffer(8 << 20)
+	wg := sink.LocalAddr().(*net.UDPAddr).AddrPort().Port()
+	n := newNode(b, udp, true, "", "", wg)
+	r, c := dial(b, n.ep, wg)
+	c.Write(handshake())
+	want := "https"
+	if udp {
+		want = "udp"
+	}
+	waitPath(b, r, want, 5*time.Second)
+	got := make(chan int)
+	go func() {
+		buf, total := make([]byte, 65535), 0
+		for {
+			sink.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			m, _, err := sink.ReadFrom(buf)
+			if err != nil {
+				got <- total
+				return
+			}
+			total += m
+		}
+	}()
+	msg := bytes.Repeat([]byte{4}, fullPacket)
+	start := time.Now()
+	for time.Since(start) < 2*time.Second {
+		c.Write(msg)
+	}
+	d := time.Since(start)
+	b.ReportMetric(float64(<-got)*8/d.Seconds()/1e6, "Mbit/s")
+	b.ReportMetric(0, "ns/op")
+}
+
+func BenchmarkThroughputUDP(b *testing.B)   { throughput(b, true) }
+func BenchmarkThroughputHTTPS(b *testing.B) { throughput(b, false) }

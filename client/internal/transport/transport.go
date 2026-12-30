@@ -51,6 +51,7 @@ type Result struct {
 // The caller must Save() the state afterwards.
 func Apply(st *config.State, resp *api.RegisterResp) Result {
 	Stop(st)
+	st.KeepPSK(resp.PSK, resp.PostQuantum)
 
 	res := Result{MTU: resp.MTU}
 	if !st.Obfuscate {
@@ -58,44 +59,35 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 	}
 	if resp.Obfuscation == nil {
 		res.Notes = append(res.Notes,
-			"obfuscation requested, but this node does not run a relay",
+			"stealth is on, but this node does not run a relay",
 			"connecting directly — the tunnel is encrypted as always, but on",
 			"the wire it is recognizably WireGuard")
 		return res
 	}
 
 	ob := resp.Obfuscation
-	if ob.Kind != "shadowsocks" {
-		res.Notes = append(res.Notes, fmt.Sprintf(
-			"this node offers an obfuscation kind this client does not "+
-				"implement (%q) — connecting directly", ob.Kind))
+	direct := func(why string) Result {
+		res.Notes = append(res.Notes, why+" — connecting directly, which is recognizable as WireGuard")
 		return res
+	}
+	if ob.Kind != "relay2" {
+		return direct(fmt.Sprintf("this app does not know the node's transport (%q); update it", ob.Kind))
 	}
 	tgt, err := netip.ParseAddrPort(ob.Target)
 	if err != nil {
-		res.Notes = append(res.Notes, fmt.Sprintf(
-			"the node published an unusable relay target (%q) — connecting directly",
-			ob.Target))
-		return res
+		return direct(fmt.Sprintf("the node published an unusable relay target (%q)", ob.Target))
 	}
-	server, err := netip.ParseAddrPort(ob.Endpoint)
+	server, err := netip.ParseAddrPort(ob.Addr)
 	if err != nil || !server.Addr().Is4() {
-		res.Notes = append(res.Notes, fmt.Sprintf(
-			"the node published an unusable relay address (%q) — connecting directly",
-			ob.Endpoint))
-		return res
+		return direct(fmt.Sprintf("the node published an unusable relay address (%q)", ob.Addr))
 	}
 	port, err := obfs.FreeLoopbackPort()
 	if err != nil {
-		res.Notes = append(res.Notes, fmt.Sprintf(
-			"no free loopback port for the relay (%v) — connecting directly", err))
-		return res
+		return direct(fmt.Sprintf("no free loopback port for the relay (%v)", err))
 	}
-	pid, err := obfs.Spawn(port, ob.Endpoint, tgt.String(), ob.Key)
+	pid, err := obfs.Spawn(port, obfs.Hop{Endpoint: ob.Endpoint, Port: tgt.Port()})
 	if err != nil {
-		res.Notes = append(res.Notes, fmt.Sprintf(
-			"could not start the relay (%v) — connecting directly", err))
-		return res
+		return direct(fmt.Sprintf("could not start the relay (%v)", err))
 	}
 
 	local := fmt.Sprintf("127.0.0.1:%d", port)
@@ -105,7 +97,10 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 		resp.Peers[i].Endpoint = local
 	}
 	st.RelayActive, st.RelayPID = true, pid
-	st.RelayLocal, st.RelayServer = local, ob.Endpoint
+	st.RelayLocal, st.RelayServer = local, ob.Addr
+	if ob.Pin != "" {
+		st.KeepRelay(ob.Endpoint)
+	}
 
 	res.Active = true
 	res.Server = server.Addr()
@@ -114,9 +109,8 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 		res.MTU = resp.MTU
 	}
 	res.Notes = append(res.Notes,
-		fmt.Sprintf("obfuscation ON — %s via %s", ob.Method, ob.Endpoint),
-		"the handshake is sealed, so DPI cannot identify this as WireGuard",
-		"it does not hide that you are talking to this address, or how much")
+		"stealth ON — a filter cannot tell that this is WireGuard",
+		"it does not hide that you are talking to "+server.Addr().String()+", or how much")
 	if runtime.GOOS == "windows" {
 		// WireGuard for Windows only blocks other traffic when the tunnel
 		// claims every address, and a relayed tunnel cannot.
@@ -168,31 +162,52 @@ func Running(st *config.State) bool {
 	return st.RelayActive && obfs.Running(st.RelayPID)
 }
 
+// Path is how the packets are travelling right now: "udp", "https", or ""
+// while the relay is still looking for a way through.
+func Path(st *config.State) string {
+	if !Running(st) {
+		return ""
+	}
+	return obfs.QueryPath(st.RelayLocal)
+}
+
 // Describe is the one-line transport summary every surface shows.
 //
-// It reads the live process, never the setting. "The customer asked for
-// obfuscation" and "the traffic is obfuscated" are different facts, and
-// showing the first where the second belongs is the one mistake this feature
-// must not make.
+// It asks the live process, never the setting. "The customer asked for
+// stealth" and "the traffic is disguised" are different facts, and showing
+// the first where the second belongs is the one mistake this feature must not
+// make.
 func Describe(st *config.State) string {
 	switch {
 	case Running(st):
-		return "obfuscated (shadowsocks via " + st.RelayServer + ")"
+		switch Path(st) {
+		case "udp":
+			return "stealth, over sealed UDP (" + st.RelayServer + ")"
+		case "https":
+			return "stealth, over HTTPS because UDP does not get through here (" + st.RelayServer + ")"
+		}
+		return "stealth, but no way through to " + st.RelayServer + " yet"
 	case st.RelayActive:
-		return "obfuscation was ON but the relay is not running — " +
+		return "stealth was ON but the relay is not running — " +
 			"the tunnel cannot be carrying traffic"
 	case st.Obfuscate:
-		return "direct (obfuscation is on, but this node offers no relay)"
+		return "direct (stealth is on, but this node offers no relay)"
 	default:
 		return "direct"
 	}
 }
 
-// Short is Describe in one or two words, for a status field with no room.
+// Short is Describe in a few words, for a status field with no room.
 func Short(st *config.State) string {
 	switch {
 	case Running(st):
-		return "obfuscated"
+		switch Path(st) {
+		case "udp":
+			return "stealth"
+		case "https":
+			return "stealth over HTTPS"
+		}
+		return "stealth, searching"
 	case st.RelayActive:
 		return "relay stopped"
 	case st.Obfuscate:

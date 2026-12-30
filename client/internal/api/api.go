@@ -3,13 +3,20 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/0trust/cli/internal/obfs"
+	"github.com/0trust/cli/internal/pq"
 )
 
 // The largest response this API produces is a device list — 8 devices of a
@@ -28,19 +35,66 @@ type Client struct {
 // before that is stuck on the old route: the next request used it, waited the
 // full timeout and failed, so changing region right after connecting did not
 // work.
-var Transport = func() http.RoundTripper {
+var Transport http.RoundTripper = func() http.RoundTripper {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.DisableKeepAlives = true
+	// Short, because a blocked address gives no answer at all and there may
+	// be another way through. See viaRelays.
+	t.DialContext = (&net.Dialer{Timeout: 6 * time.Second}).DialContext
+	t.TLSHandshakeTimeout = 6 * time.Second
 	return t
 }()
 
-func New(baseURL, token string) *Client {
+// viaRelays tries the control plane directly, and if that connection cannot
+// be made, through a node. Some networks block a VPN's website long before
+// they find its servers, and without the website there is no connecting.
+type viaRelays struct{ relays []obfs.Endpoint }
+
+func (v viaRelays) RoundTrip(req *http.Request) (*http.Response, error) {
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }}
+	resp, err := Transport.RoundTrip(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	// Once a request has gone out it may have been acted on, and asking again
+	// could open a second invoice. And only HTTPS goes through a node: the
+	// node must not be able to read the account token.
+	if err == nil || sent.Load() || req.URL.Scheme != "https" {
+		return resp, err
+	}
+	for _, ep := range v.relays {
+		if req.Context().Err() != nil {
+			break
+		}
+		again := req.Clone(req.Context())
+		if req.GetBody != nil {
+			body, berr := req.GetBody()
+			if berr != nil {
+				break
+			}
+			again.Body = body
+		}
+		t := Transport.(*http.Transport).Clone()
+		t.Proxy = nil
+		t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+			return obfs.DialControl(ctx, ep)
+		}
+		if r, rerr := t.RoundTrip(again); rerr == nil {
+			return r, nil
+		}
+	}
+	return nil, err
+}
+
+// New makes a client. relays are nodes to go through if the control plane
+// cannot be reached directly.
+func New(baseURL, token string, relays ...obfs.Endpoint) *Client {
 	return &Client{
 		BaseURL: baseURL,
 		Token:   token,
 		HTTP: &http.Client{
-			Timeout:   20 * time.Second,
-			Transport: Transport,
+			Timeout:   30 * time.Second,
+			Transport: viaRelays{relays},
 		},
 	}
 }
@@ -170,20 +224,22 @@ type Status struct {
 }
 
 type RegisterReq struct {
+	// HeldPSK is the key from an earlier exchange, to reuse it. It is never
+	// sent, only a hash that names it.
+	HeldPSK string `json:"-"`
+
 	Pubkey     string `json:"pubkey"`
 	DeviceName string `json:"device_name"`
 	Region     string `json:"region"`
 	ExitRegion string `json:"exit_region,omitempty"`
-	// Set by Register, not by the caller. See supportsPSK.
-	SupportsPSK bool `json:"supports_psk"`
+	pskFields
 }
 
 type RotateReq struct {
 	Pubkey     string `json:"pubkey"`
 	Region     string `json:"region"`
 	ExitRegion string `json:"exit_region,omitempty"`
-	// Set by Rotate, not by the caller. See supportsPSK.
-	SupportsPSK bool `json:"supports_psk"`
+	pskFields
 }
 
 // supportsPSK says whether THIS build writes PresharedKey into the WireGuard
@@ -198,6 +254,46 @@ type RotateReq struct {
 // the reason this is not their decision: that is precisely how rotate once
 // shipped configs without the kill switch.
 const supportsPSK = true
+
+// pskFields is the post-quantum half of a register or rotate, filled in by
+// Register and Rotate and never by a caller.
+type pskFields struct {
+	SupportsPSK bool   `json:"supports_psk"`
+	KEMKey      string `json:"kem_ek,omitempty"` // ML-KEM-768 public key
+	PSKID       string `json:"psk_id,omitempty"` // the key this device already has
+}
+
+// agree sends a request with an ML-KEM offer and puts the resulting key where
+// the config is built from. held may be "".
+func (c *Client) agree(path, pubkey, held string, f *pskFields, body any) (*RegisterResp, error) {
+	offer, err := pq.NewOffer()
+	if err != nil {
+		return nil, err
+	}
+	f.SupportsPSK, f.KEMKey = supportsPSK, offer.Public()
+	if held != "" {
+		f.PSKID = pq.KeyID(held)
+	}
+	var r RegisterResp
+	if err := c.do("POST", path, body, &r); err != nil {
+		return nil, err
+	}
+	switch {
+	case r.PSKHeld && held != "":
+		r.PSK = held
+	case r.PSKAnswer != "":
+		if r.PSK, err = offer.PSK(r.PSKAnswer, pubkey); err != nil {
+			return nil, err
+		}
+	default:
+		return &r, nil // an older control plane
+	}
+	r.PostQuantum = true
+	for i := range r.Peers {
+		r.Peers[i].PresharedKey = r.PSK
+	}
+	return &r, nil
+}
 
 type Peer struct {
 	ID                  string   `json:"id"`
@@ -239,18 +335,24 @@ type RegisterResp struct {
 	// relay. Its presence is a capability, not an instruction: whether to
 	// use it is the customer's choice, made locally, with no round trip.
 	Obfuscation *Obfuscation `json:"obfuscation"`
+
+	// The answer to the ML-KEM offer, or that the key named in the request is
+	// still the right one.
+	PSKAnswer string `json:"psk_kem_ct"`
+	PSKHeld   bool   `json:"psk_held"`
+	// Worked out here, not received.
+	PSK         string `json:"-"`
+	PostQuantum bool   `json:"-"`
 }
 
 // Obfuscation describes a node's relay. Nil means that node does not run
 // one — which is a normal state, not an error, and must not stop a client
 // connecting directly.
 type Obfuscation struct {
-	Kind     string `json:"kind"`     // "shadowsocks"
-	Method   string `json:"method"`   // "aes-256-gcm"
-	Endpoint string `json:"endpoint"` // where the relay listens, host:port
-	Key      string `json:"key"`      // base64, 32 bytes; shared per node
-	Target   string `json:"target"`   // what the relay forwards to, on its loopback
-	MTU      int    `json:"mtu"`      // interface MTU to use with this transport
+	Kind string `json:"kind"` // "relay2"
+	obfs.Endpoint
+	Target string `json:"target"` // what the relay forwards to, on its loopback
+	MTU    int    `json:"mtu"`    // interface MTU to use with this transport
 }
 
 // --- Calls ---
@@ -275,16 +377,12 @@ func deviceName(name string) string {
 }
 
 func (c *Client) Register(req RegisterReq) (*RegisterResp, error) {
-	req.SupportsPSK = supportsPSK
 	req.DeviceName = deviceName(req.DeviceName)
-	var r RegisterResp
-	return &r, c.do("POST", "/api/v1/wg/register", req, &r)
+	return c.agree("/api/v1/wg/register", req.Pubkey, req.HeldPSK, &req.pskFields, &req)
 }
 
 func (c *Client) Rotate(req RotateReq) (*RegisterResp, error) {
-	req.SupportsPSK = supportsPSK
-	var r RegisterResp
-	return &r, c.do("POST", "/api/v1/wg/rotate", req, &r)
+	return c.agree("/api/v1/wg/rotate", req.Pubkey, "", &req.pskFields, &req)
 }
 
 // Notice is a message waiting for this account. There is no email address on

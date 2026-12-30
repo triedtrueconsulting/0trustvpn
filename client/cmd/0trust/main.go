@@ -352,7 +352,7 @@ func cmdStatus() error {
 		return nil
 	}
 
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 	s, err := c.Status()
 	if err != nil {
 		return err
@@ -429,7 +429,7 @@ func cmdNotices(args []string) error {
 	if st.Token == "" {
 		return fmt.Errorf("not logged in — run: 0trust login")
 	}
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 	notices, err := c.Notices()
 	if err != nil {
 		return err
@@ -563,12 +563,13 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 		fmt.Printf("→ requesting peers for region %q\n", region)
 	}
 
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 	resp, err := c.Register(api.RegisterReq{
 		Pubkey:     st.PublicKey,
 		DeviceName: st.DeviceName,
 		Region:     region,
 		ExitRegion: exitRegion,
+		HeldPSK:    st.HeldPSK(),
 	})
 	if err != nil {
 		// Including a 409. Registering a known device succeeds, so a conflict
@@ -757,7 +758,7 @@ func cmdRotate() error {
 
 	fmt.Printf("→ rotating hop-pair (%s → %s)\n", st.EntryRegion, st.ExitRegion)
 
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 	resp, err := c.Rotate(api.RotateReq{
 		Pubkey:     st.PublicKey,
 		Region:     st.EntryRegion,
@@ -880,7 +881,7 @@ func cmdDevices() error {
 	if st.Token == "" {
 		return fmt.Errorf("not logged in — run: 0trust login")
 	}
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 	devices, err := c.Devices()
 	if err != nil {
 		return err
@@ -935,7 +936,7 @@ func cmdRemoveDevice(args []string) error {
 		}
 		target = st.PublicKey
 	}
-	if err := api.New(st.APIBase, st.Token).DeleteDevice(target); err != nil {
+	if err := api.New(st.APIBase, st.Token, st.Relays...).DeleteDevice(target); err != nil {
 		return err
 	}
 	fmt.Printf("✓ removed %s\n", target)

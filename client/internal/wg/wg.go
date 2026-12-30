@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/0trust/cli/internal/api"
+	"github.com/0trust/cli/internal/obfs"
 )
 
 const ifname = "0trust0"
@@ -63,7 +64,7 @@ type buildOpts struct {
 // relay's packets are treated exactly like WireGuard's own: they take the
 // ordinary route instead of the tunnel's, and the kill switch lets them out.
 // Linux only.
-const RelayMark = 51880
+const RelayMark = obfs.Mark
 
 // WithRelay marks this tunnel as reached through a local relay that talks to
 // the node at addr.
@@ -114,7 +115,7 @@ func onlyIPv4(cidrs []string) []string {
 //
 // This is not a tuning knob. wg-quick's derivation assumes the tunnel's
 // packets go straight onto the path, and that stops being true the moment
-// the obfuscation relay wraps each datagram in 55 more bytes: the derived
+// the obfuscation relay wraps each datagram in more bytes: the derived
 // MTU then produces outer packets larger than the path carries, which the
 // network drops. The handshake is small enough to fit either way, so the
 // tunnel comes up and looks healthy while full-size packets vanish. The

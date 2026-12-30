@@ -388,7 +388,7 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 	if st.Token != "" {
 		view.Token = config.MaskToken(st.Token)
 		// Best-effort status fetch; don't fail the whole call if API is down
-		c := api.New(st.APIBase, st.Token)
+		c := api.New(st.APIBase, st.Token, st.Relays...)
 		if s := cachedStatus(c, r.URL.Query().Get("refresh") == "1"); s != nil {
 			view.Status = s.Status
 			view.ExpiresAt = s.ExpiresAt
@@ -531,10 +531,11 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 	resp, err := c.Register(api.RegisterReq{
 		Pubkey: st.PublicKey, DeviceName: st.DeviceName,
 		Region: body.Region, ExitRegion: body.ExitRegion,
+		HeldPSK: st.HeldPSK(),
 	})
 	if err != nil {
 		writeErr(w, 502, err.Error())
@@ -644,7 +645,7 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 	resp, err := c.Rotate(api.RotateReq{
 		Pubkey: st.PublicKey, Region: st.EntryRegion, ExitRegion: st.ExitRegion,
 	})
@@ -737,7 +738,7 @@ func handleDevices(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	devices, err := api.New(st.APIBase, st.Token).Devices()
+	devices, err := api.New(st.APIBase, st.Token, st.Relays...).Devices()
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -771,7 +772,7 @@ func handleNotices(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	notices, err := api.New(st.APIBase, st.Token).Notices()
+	notices, err := api.New(st.APIBase, st.Token, st.Relays...).Notices()
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -805,7 +806,7 @@ func handleNoticeRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	if err := api.New(st.APIBase, st.Token).MarkNoticeRead(req.ID); err != nil {
+	if err := api.New(st.APIBase, st.Token, st.Relays...).MarkNoticeRead(req.ID); err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -837,7 +838,7 @@ func handleRemoveDevice(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	if err := api.New(st.APIBase, st.Token).DeleteDevice(req.Pubkey); err != nil {
+	if err := api.New(st.APIBase, st.Token, st.Relays...).DeleteDevice(req.Pubkey); err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -1054,7 +1055,7 @@ func handleTopup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not logged in")
 		return
 	}
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 	inv, err := c.Topup(api.TopupReq{Months: body.Months, Currency: body.Currency})
 	if err != nil {
 		writeErr(w, 502, err.Error())
@@ -1093,7 +1094,7 @@ func handleTopupStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not logged in")
 		return
 	}
-	s, err := api.New(st.APIBase, st.Token).PaymentStatus(id)
+	s, err := api.New(st.APIBase, st.Token, st.Relays...).PaymentStatus(id)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
