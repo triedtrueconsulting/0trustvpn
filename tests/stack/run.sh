@@ -137,7 +137,9 @@ on net "ip addr add $SITE4/32 dev eth0; ip -6 addr add $SITE6/128 dev eth0
         net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.eth0.send_redirects=0
     systemd-run -q --unit site python3 /root/site.py
     systemd-run -q --unit chain python3 /root/chain.py
-    systemd-run -q --unit pebble /root/pebble -config /root/pebble.json
+    # Left alone it refuses one request in twenty, to try the client's retry,
+    # and certbot retries only once.
+    systemd-run -q --unit pebble -E PEBBLE_WFE_NONCEREJECT=0 /root/pebble -config /root/pebble.json
     sleep 3; systemctl is-active site chain pebble" || die "the pretend internet did not start"
 docker cp -q "$WORK/ca.crt" ztv-net:/usr/local/share/ca-certificates/lab.crt
 on net "update-ca-certificates >/dev/null 2>&1; curl -fsS https://acme.test:15000/roots/0" \
