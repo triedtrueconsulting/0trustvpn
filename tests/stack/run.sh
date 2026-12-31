@@ -331,7 +331,7 @@ spy() { # expected, name
     on cust "curl -s -m8 -o /dev/null http://$SITE4/big"
     wait $pid; check "$2" "$1" "$(cat "$WORK/spy.txt")"
 }
-path() { on cust "0trust status" | sed -n 's/.*transport *//p'; }
+path() { on cust "0trust status" | sed -n 's/.*transport *: *//p'; }
 speed() { on cust "curl -s -m30 -o /dev/null -w '%{speed_download}' http://$SITE4/huge" \
     | awk -v n="$1" '{printf "        %s: %.0f Mbit/s\n", n, $1 * 8 / 1e6}'; }
 spy "udp 0" "one hop: nothing on the wire is recognizable" buc
