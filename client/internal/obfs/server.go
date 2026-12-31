@@ -3,7 +3,6 @@ package obfs
 import (
 	"context"
 	"crypto/cipher"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +37,7 @@ type Server struct {
 	idle     time.Duration
 	maxFlows int
 	hops     *hopTable
+	started  int64      // unix nanoseconds
 	self     netip.Addr // this host's outbound address
 
 	hdr cipher.Block
@@ -45,9 +45,9 @@ type Server struct {
 	mu       sync.RWMutex
 	sessions map[uint64]*session // UDP, by session id
 	flows    map[*flow]struct{}
-	probes   map[uint64]time.Time // session ids answered lately
+	past     map[uint64]pastSession // the last packet of sessions now closed
 	conns    []*net.UDPConn
-	tcp      net.Listener
+	tcp      []net.Listener
 	done     chan struct{}
 	once     sync.Once
 
@@ -105,11 +105,11 @@ func NewServer(keyB64 string, ports []uint16, idle time.Duration, hopsFile strin
 	if idle <= 0 {
 		idle = 3 * time.Minute
 	}
-	s := &Server{key: key, allowed: set, idle: idle, maxFlows: MaxFlows,
+	s := &Server{key: key, started: time.Now().UnixNano(), allowed: set, idle: idle, maxFlows: MaxFlows,
 		hops: &hopTable{path: hopsFile}, self: outboundAddr(),
 		hdr:      headerCipher(key, toNode),
 		sessions: map[uint64]*session{}, flows: map[*flow]struct{}{},
-		probes: map[uint64]time.Time{}, done: make(chan struct{})}
+		past: map[uint64]pastSession{}, done: make(chan struct{})}
 	go s.reap()
 	return s, nil
 }
@@ -181,10 +181,7 @@ func (s *Server) read(conn *net.UDPConn) error {
 			continue
 		}
 		if ss == nil {
-			if typ == typeProbe && !s.freshProbe(sid, payload) {
-				continue
-			}
-			if !s.allowed[port] {
+			if !s.allowed[port] || !s.fresh(sid, ctr) {
 				continue
 			}
 			if ss = s.newSession(sid, body); ss == nil {
@@ -204,6 +201,9 @@ func (s *Server) read(conn *net.UDPConn) error {
 			}
 		}
 		ss.mu.Unlock()
+		if !newer && ctr+replaySlack < ss.top() {
+			continue // far too late to be a packet that was overtaken
+		}
 		switch typ {
 		case typeProbe:
 			if newer {
@@ -217,30 +217,50 @@ func (s *Server) read(conn *net.UDPConn) error {
 }
 
 const (
-	probeWindow = 5 * time.Minute
-	maxProbes   = 1 << 16
+	// How far a client's clock may be off. One that is further off gets no
+	// answer over UDP and uses HTTPS.
+	freshWindow = 5 * time.Minute
+	maxPast     = 1 << 16
+
+	// The counter follows the clock in nanoseconds, so this is seconds.
+	replaySlack = uint64(10 * time.Second)
 )
 
-// freshProbe decides whether to answer a session nobody has heard from. A
-// probe is the one thing this relay answers by itself, so a recorded one must
-// not work again: it has to be recent, and its session new. A client whose
-// clock is wrong gets no answer here and uses HTTPS.
-func (s *Server) freshProbe(sid uint64, payload []byte) bool {
-	if len(payload) < probeLen {
-		return false
+type pastSession struct {
+	ctr   uint64
+	until time.Time
+}
+
+func (ss *session) top() uint64 {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return ss.max
+}
+
+// forget drops a session and keeps what is needed to refuse a replay of it.
+// s.mu is held.
+func (s *Server) forget(id uint64, ss *session) {
+	delete(s.sessions, id)
+	if len(s.past) < maxPast {
+		s.past[id] = pastSession{ss.top(), time.Now().Add(2*freshWindow + time.Minute)}
 	}
+}
+
+// fresh decides whether a packet may open a session. Somebody who recorded a
+// customer's packets and sends them again must get nothing out of the node:
+// no answer, and nothing passed on to WireGuard either, which does answer
+// some things when it is busy. So the packet has to be recent, and later than
+// anything this session sent before, and than this program's own start, since
+// it remembers no session from before that.
+func (s *Server) fresh(sid, ctr uint64) bool {
 	now := time.Now()
-	d := now.Sub(time.Unix(int64(binary.BigEndian.Uint64(payload)), 0))
-	if d > probeWindow || d < -probeWindow {
+	if d := now.Sub(time.Unix(0, int64(ctr))); d > freshWindow || d < -freshWindow || int64(ctr) < s.started {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, seen := s.probes[sid]; seen || len(s.probes) >= maxProbes {
-		return false
-	}
-	s.probes[sid] = now.Add(2*probeWindow + time.Minute)
-	return true
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, seen := s.past[sid]
+	return !seen || ctr > p.ctr
 }
 
 func (s *Server) newSession(sid uint64, body cipher.AEAD) *session {
@@ -357,7 +377,7 @@ func (s *Server) forward(f *flow, port uint16, buf []byte, n int) {
 func (f *flow) hopLink(port uint16, hop Hop) *Link {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.link != nil && f.port == port && f.hop == hop {
+	if f.link != nil && f.port == port && f.hop.Endpoint == hop.Endpoint && f.hop.Port == hop.Port {
 		return f.link
 	}
 	select {
@@ -369,7 +389,7 @@ func (f *flow) hopLink(port uint16, hop Hop) *Link {
 		go f.link.Close()
 		f.link = nil
 	}
-	l, err := NewLink(hop.Endpoint, hop.Port, 0, func(buf []byte, n int) {
+	l, err := NewLink(hop, 0, func(buf []byte, n int) {
 		f.seen.Store(time.Now().UnixNano())
 		f.reply(buf, n)
 	})
@@ -399,12 +419,12 @@ func (s *Server) reap() {
 		for id, ss := range s.sessions {
 			if ss.seen.Load() < cutoff {
 				old = append(old, ss)
-				delete(s.sessions, id)
+				s.forget(id, ss)
 			}
 		}
-		for id, until := range s.probes {
-			if now.After(until) {
-				delete(s.probes, id)
+		for id, p := range s.past {
+			if now.After(p.until) {
+				delete(s.past, id)
 			}
 		}
 		live := len(s.flows)
@@ -435,8 +455,8 @@ func (s *Server) Close() error {
 		for _, c := range conns {
 			c.Close()
 		}
-		if tcp != nil {
-			tcp.Close()
+		for _, l := range tcp {
+			l.Close()
 		}
 		for _, f := range fl {
 			f.close()
@@ -447,10 +467,15 @@ func (s *Server) Close() error {
 
 // --- two-country routes ---
 
-// Hop is the exit side of one two-country route.
+// Hop is where a Link leads: one node, and WireGuard's port on it.
 type Hop struct {
 	Endpoint
-	Port uint16 `json:"port"` // WireGuard's, on the exit
+	Port uint16 `json:"port"`
+	// The same node at other addresses, for when this one is blocked. Same
+	// key; the certificate is each address's own.
+	Others []Endpoint `json:"others,omitempty"`
+	// Max is maximum stealth: HTTPS only, and every packet the same size.
+	Max bool `json:"max,omitempty"`
 }
 
 // hopTable is the file meshd keeps: entry port to exit. It holds no customer:

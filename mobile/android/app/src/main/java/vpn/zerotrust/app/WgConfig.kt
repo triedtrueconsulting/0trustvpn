@@ -37,12 +37,12 @@ data class WgConfig(
      * A live relay this config routes through.
      *
      * @param loopbackPort where the relay is listening; the peer's Endpoint.
-     * @param nodeIp       the node's real address, which must be kept OUT of
+     * @param nodeIps      the node's real addresses, which must be kept OUT of
      *                     the tunnel's routes or the relay's own packets loop
      *                     back into it.
      * @param mtu          reduced by the relay's per-packet overhead.
      */
-    data class ObfsRoute(val loopbackPort: Int, val nodeIp: String, val mtu: Int)
+    data class ObfsRoute(val loopbackPort: Int, val nodeIps: List<String>, val mtu: Int)
 
     /**
      * Convert to wireguard-android's Config object. This is what gets passed
@@ -80,7 +80,7 @@ data class WgConfig(
                     // tunnel dies in a loop that looks like a broken network.
                     // See AllowedIps for why the arithmetic is tested rather
                     // than eyeballed.
-                    parseAllowedIPs(AllowedIps.forRelay(obfs.nodeIp).joinToString(", "))
+                    parseAllowedIPs(AllowedIps.forRelay(obfs.nodeIps).joinToString(", "))
                 } else if (p.allowedIps.isNotEmpty()) {
                     parseAllowedIPs(p.allowedIps.joinToString(", "))
                 } else {

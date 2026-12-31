@@ -8,7 +8,8 @@ The emulation suite drives the client against stub `wg` and `wg-quick`
 commands, so what the platform's own WireGuard does with our config is exactly
 what it cannot see. This opens real tunnels: the real control plane, the real
 client binary, WireGuard as the platform ships it, and two throwaway userspace
-nodes (wgpeer/) on this machine. Each node answers inside the tunnel with its
+nodes (wgpeer/) on this machine, one of which later gets the real stealth relay.
+Each node answers inside the tunnel with its
 own name, so "changed region" means the traffic moved, not that a command
 exited 0.
 
@@ -25,7 +26,7 @@ CLIENT = os.path.abspath(sys.argv[1])
 WG = r"C:\Program Files\WireGuard\wg.exe" if WINDOWS else "wg"
 NODES = {"zur": 51901, "rey": 51902}
 failed = []
-STALL = 240
+STALL = 420
 
 
 def check(name, ok, detail=""):
@@ -140,6 +141,39 @@ peer_bin = os.path.join(tmp, "wgpeer.exe" if WINDOWS else "wgpeer")
 subprocess.run(["go", "build", "-o", peer_bin, "."], cwd=os.path.join(HERE, "wgpeer"),
                check=True, env={**os.environ, "CGO_ENABLED": "0"})
 
+obfs_bin = os.path.join(tmp, "0trust-obfs.exe" if WINDOWS else "0trust-obfs")
+subprocess.run(["go", "build", "-o", obfs_bin, "./cmd/0trust-obfs"],
+               cwd=os.path.join(H.REPO, "client"), check=True,
+               env={**os.environ, "CGO_ENABLED": "0"})
+
+
+def start_relay():
+    """Give the first node a stealth relay, as enrolling one does."""
+    def helper(*args):
+        return subprocess.run([obfs_bin, *args], text=True, capture_output=True,
+                              check=True).stdout.split()
+    key, (pin, cert) = helper("-genkey")[0], helper("-new-cert", "static.example.net")
+    peers.append(subprocess.Popen(
+        [obfs_bin, "-listen", "127.0.0.1:51943", "-wg-ports", str(NODES["zur"]),
+         "-control", H.API.split("/")[2]],
+        env={**os.environ, "ZTV_OBFS_KEY": key, "ZTV_OBFS_TLS": cert}))
+    c = sqlite3.connect(db)
+    c.execute("UPDATE mesh_nodes SET obfs_port=51943, obfs_key=?, tls_pin=?,"
+              " tls_host='static.example.net' WHERE id='zur'", (key, pin))
+    c.commit(); c.close()
+    time.sleep(1)
+
+
+def dns_rules():
+    """On Windows, the resolver our rule sends every lookup to."""
+    if not WINDOWS:
+        return ""
+    return subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         "(Get-DnsClientNrptRule | Where-Object Comment -eq '0trust').NameServers -join ' '"],
+        text=True, capture_output=True, timeout=60).stdout.strip()
+
+
 watchdog = threading.Timer(STALL, stalled)
 watchdog.daemon = True
 watchdog.start()
@@ -183,12 +217,26 @@ try:
     got = who_answers()
     check("and traffic moved to the second node", got == "rey", f"answered by {got!r}")
 
+    start_relay()
+    for flag, carrier in (("--stealth", "sealed UDP"), ("--max-stealth", "HTTPS")):
+        code, out = client("connect", "zur", flag)
+        check(f"connects with {flag}", code == 0, f"exit {code}")
+        got = who_answers()
+        check("and traffic reaches the node", got == "zur", f"answered by {got!r}")
+        code, out = client("status")
+        check(f"over {carrier}", carrier in out, out)
+        if WINDOWS:
+            rules = dns_rules()
+            check("and Windows asks only the tunnel for names", "10.64.0.1" in rules, repr(rules))
+
     code, out = client("disconnect")
     check("disconnects", code == 0, f"exit {code}")
     time.sleep(2)
     check("and no tunnel is left", interfaces() == [], str(interfaces()))
     check("and the node no longer answers", who_answers() == "")
     after = dns_settings()
+    rules = dns_rules()
+    check("and no rule for name lookups is left", rules == "", repr(rules))
     check("and the DNS settings are back as they were", after == DNS_BEFORE,
           f"{DNS_BEFORE} became {after}")
     code, out = client("status")

@@ -109,15 +109,25 @@ const val SUPPORTS_PSK = true
     val mtu: Int = 0,
     @SerialName("tls_pin")  val tlsPin: String = "",
     @SerialName("tls_host") val tlsHost: String = "",
+    val others: List<RelayAddress> = emptyList(),
 ) {
-    /** The relay, or null if this app cannot use it. */
-    fun relay(): RelayEndpoint? {
-        if (kind != "relay2") return null
-        val host = endpoint.substringBeforeLast(':')
-        val port = endpoint.substringAfterLast(':').toIntOrNull() ?: return null
-        return RelayEndpoint(host, port, key, tlsPin, tlsHost)
+    /** The relay, best address first. Empty if this app cannot use it. */
+    fun relays(): List<RelayEndpoint> {
+        if (kind != "relay2") return emptyList()
+        return (listOf(RelayAddress(endpoint, tlsPin, tlsHost)) + others).mapNotNull { a ->
+            val port = a.endpoint.substringAfterLast(':').toIntOrNull()
+                ?: return@mapNotNull null
+            RelayEndpoint(a.endpoint.substringBeforeLast(':'), port, key, a.tlsPin, a.tlsHost)
+        }
     }
 }
+
+/** The same relay at another address, for when the first is blocked. */
+@Serializable data class RelayAddress(
+    val endpoint: String = "",
+    @SerialName("tls_pin")  val tlsPin: String = "",
+    @SerialName("tls_host") val tlsHost: String = "",
+)
 
 @Serializable data class AccountStatusResponse(
     val status: String,
@@ -173,7 +183,15 @@ class ApiClient(
     private val token: String,
     /** Nodes to go through if the control plane cannot be reached directly. */
     private val relays: List<RelayEndpoint> = emptyList(),
+    private val route: Route = Route.DIRECT_FIRST,
 ) {
+    /**
+     * Connecting directly shows the network our name, in the DNS lookup and in
+     * the TLS greeting, unless the tunnel is up and it all goes inside. So
+     * with stealth on and no tunnel, a node used before comes first, and with
+     * maximum stealth nothing else is tried once there is one.
+     */
+    enum class Route { DIRECT_FIRST, NODE_FIRST, NODE_ONLY }
 
     private val client = OkHttpClient.Builder()
         // Short, because a blocked address gives no answer at all and there
@@ -320,23 +338,29 @@ class ApiClient(
     }
 
     /**
-     * Send a request, through a node if the control plane cannot be reached.
+     * Send a request directly or through a node, whichever [route] says is
+     * first, and the other way if that does not connect.
      *
      * Only when nothing was sent: a request that went out may have been acted
-     * on. And only HTTPS: the node must not be able to read the token.
+     * on. And through a node only HTTPS: the node must not be able to read the token.
      */
     private fun execute(req: Request): String {
         val sent = AtomicBoolean(false)
         val direct = client.newBuilder().eventListener(object : EventListener() {
             override fun requestHeadersStart(call: Call) = sent.set(true)
         }).build()
-        val err = try {
-            return execute(direct, req)
+        var err: IOException? = null
+        fun directly(): String? = try {
+            execute(direct, req)
         } catch (e: IOException) {
-            if (sent.get() || !req.isHttps) throw e
-            e
+            if (sent.get()) throw e
+            err = e
+            null
         }
-        for (r in relays) ControlProxy(r).use { p ->
+        val nodes = if (req.isHttps) relays else emptyList()
+        val nodeFirst = route != Route.DIRECT_FIRST && nodes.isNotEmpty()
+        if (!nodeFirst) directly()?.let { return it }
+        for (r in if (nodeFirst) nodes.take(2) else nodes) ControlProxy(r).use { p ->
             sent.set(false)
             try {
                 return execute(direct.newBuilder()
@@ -345,7 +369,12 @@ class ApiClient(
                 if (sent.get()) throw e
             }
         }
-        throw err
+        if (nodeFirst && route == Route.NODE_FIRST) {
+            sent.set(false)
+            directly()?.let { return it }
+        }
+        throw err ?: IOException("No server you used before answers, and with maximum " +
+            "stealth on the app does not contact us directly.")
     }
 
     private fun execute(via: OkHttpClient, req: Request): String {

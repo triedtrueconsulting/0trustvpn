@@ -26,7 +26,7 @@ func cmdRelay(args []string) error {
 	if err := json.Unmarshal([]byte(os.Getenv(obfs.RelayEnv)), &hop); err != nil {
 		return fmt.Errorf("relay: %s: %w", obfs.RelayEnv, err)
 	}
-	r, err := obfs.NewRelay(hop.Endpoint, hop.Port)
+	r, err := obfs.NewRelay(hop)
 	if err != nil {
 		return err
 	}

@@ -479,11 +479,33 @@ inside it unchanged.
 | | |
 | --- | --- |
 | Sealed UDP | A 16-byte header block encrypted with AES-256, then AES-256-GCM over everything else. No constant byte and no plaintext field. Handshakes and keepalives get 24 to 423 random bytes of padding. |
-| HTTPS on TCP | Used when UDP gets no answer. TLS 1.3 with Chrome's handshake (`utls`) on desktop and the phone's own on Android, then an HTTP upgrade that carries an HMAC of the relay key. Anyone without it gets a small web page. |
+| HTTPS on TCP | Used when UDP gets no answer, or loses at least 8% of a download for 15 seconds. TLS 1.3 with Chrome's handshake (`utls`) on desktop and the phone's own on Android, then an HTTP upgrade that carries an HMAC of the relay key. Anyone without it gets what a newly installed nginx answers. |
 
-The certificate is self-signed, made at boot and kept in memory. Clients
-accept exactly one public key, whose SHA-256 the control plane published, so
-the lack of a public authority weakens nothing.
+With **maximum stealth**, which a customer has to turn on, only HTTPS is used,
+every packet is padded to one size, and the client refuses a node without a
+relay instead of connecting directly.
+
+The certificate's key is made at boot and kept in memory. Clients accept
+exactly one public key per address, whose SHA-256 the control plane published,
+so nothing rests on a public authority. The certificate is self-signed unless
+the operator gave the node a name that leads to it (`--stealth-host`). Then the
+node gets one from Let's Encrypt for the same key, and the name appears in the
+public certificate logs. Let's Encrypt learns the node's name and address and
+nothing about customers.
+
+A node can have spare addresses (`--extra-ip`). The control plane tells an
+account two of them and the main one, always the same three, so one account
+cannot collect the list. Which two follows from the account id and is not
+stored.
+
+A recorded UDP packet sent again gets no answer, after a restart of the relay
+too: every packet carries a counter that follows the clock, and the node
+refuses to open a session with one that is more than five minutes off or older
+than its own start.
+
+With stealth on, the client reaches the control plane through a node it
+already knows before it tries directly. **The first contact is always direct**,
+so the customer's network can see our name in that lookup and TLS handshake.
 
 On a two-country route the entry seals the packets again for the exit's relay
 (`exit_relay` in `/wg/forwards`), so the link between two of our servers is
@@ -496,7 +518,8 @@ the feature:
 | | |
 | --- | --- |
 | Not authentication | Every client on a node is handed the same relay key. It is not a secret from anyone who can open an account. WireGuard remains the only thing authenticating a customer. |
-| Not traffic-analysis resistance | Which address, how much and when are all visible. Only small packets are padded. |
+| Not traffic-analysis resistance | Which address, how much and when are all visible. By default only small packets are padded; maximum stealth hides sizes, not volume or timing. |
+| Not a perfect nginx | The answers are nginx's, the TLS handshake is that of Go's library. A scanner that fingerprints TLS servers can tell the two apart. |
 | Not a way around a blocked address | Nor through a network that opens HTTPS to inspect it, or allows only a list of sites. |
 | Not on every client | The official WireGuard app, used on iPhones and for exported configurations, speaks plain WireGuard. |
 
@@ -527,16 +550,19 @@ systemctl show 0trust-obfs -p CapabilityBoundingSet   # Expect: CAP_NET_BIND_SER
 systemctl show 0trust-obfs -p ReadWritePaths          # Expect: empty
 grep ZTV_OBFS_WG_PORTS /etc/0trust/obfs.env           # Expect: this node's ports only
 ss -lunp | grep 0trust-obfs; ss -ltnp | grep 0trust-obfs   # Expect: both listening
-curl -k https://<node>/                               # Expect: "It works"
+curl -k https://<node>/                               # Expect: "Welcome to nginx!"
 ```
 
 `tests/emulation/test_obfs.py` starts the real binary, puts a recorder between
 it and a real client, and checks that no byte position stays constant, that
-the handshake's length varies, that a tunnel survives UDP being cut, that
+the handshake's length varies, that a tunnel survives UDP being cut or losing
+packets, that a client moves on from an address that does not answer, that
 strangers and replayed packets learn nothing, and that a port off the list is
 refused over both paths. `tests/stack/run.sh` watches the wire between six
 machines with kernel WireGuard and counts recognizable WireGuard packets. It
-expects none with stealth on, and first proves it can see them with it off.
+expects none with stealth on, and first proves it can see them with it off. It
+also watches the customer's own connection while connecting and browsing, and
+expects no name lookup and no mention of us on it.
 
 ---
 

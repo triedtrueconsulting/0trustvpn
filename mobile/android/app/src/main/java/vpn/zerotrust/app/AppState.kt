@@ -62,6 +62,7 @@ data class UiState(
      * What the customer asked for. Rendered on the switch.
      */
     val obfuscate: Boolean = true,
+    val maxStealth: Boolean = false,
     /**
      * Whether a relay is REALLY carrying this tunnel. Different from
      * [obfuscate] whenever the node routed to runs none, and the hint under
@@ -118,7 +119,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     private val prefs = encryptedPrefs(app)
     private val boot = TunnelBootstrap(prefs)
-    private var api: ApiClient = buildApiClient()
+    /** Made for each use: the right way to our service changes as the tunnel comes and goes. */
+    private val api: ApiClient get() = boot.api()
 
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
@@ -128,6 +130,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             apiBase = prefs.getString(KEY_API_BASE, null) ?: BuildConfig.DEFAULT_API_BASE,
             thisDevicePubkey = boot.publicKey(),
             obfuscate = boot.obfuscate(),
+            maxStealth = boot.maxStealth(),
             // Not restored from a preference: whether a relay is running is a
             // fact about this process, and after a restart there is none.
             obfuscationActive = ObfsRelayHolder.isRunning,
@@ -159,7 +162,6 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
         _ui.value = _ui.value.copy(loading = true, error = null)
         prefs.edit().putString(KEY_TOKEN, cleaned).apply()
-        api = buildApiClient()
 
         val result = withContext(Dispatchers.IO) { api.accountStatus() }
         result.fold(
@@ -192,7 +194,6 @@ class AppState(app: Application) : AndroidViewModel(app) {
         ZeroTrustVpnService.disconnect(getApplication())
         prefs.edit().clear().apply()
         _ui.value = UiState(apiBase = BuildConfig.DEFAULT_API_BASE)
-        api = buildApiClient()
     }
 
     // ---------------------------------------------------------------
@@ -295,7 +296,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
      */
     fun setObfuscate(on: Boolean) {
         boot.setObfuscate(on)
-        _ui.value = _ui.value.copy(obfuscate = on)
+        _ui.value = _ui.value.copy(obfuscate = on, maxStealth = boot.maxStealth())
+    }
+
+    fun setMaxStealth(on: Boolean) {
+        boot.setMaxStealth(on)
+        _ui.value = _ui.value.copy(maxStealth = boot.maxStealth())
     }
 
     fun selectExit(code: String?) {
@@ -331,7 +337,6 @@ class AppState(app: Application) : AndroidViewModel(app) {
         prefs.edit().apply {
             if (base.isEmpty()) remove(KEY_API_BASE) else putString(KEY_API_BASE, base)
         }.apply()
-        api = buildApiClient()
         _ui.value = _ui.value.copy(apiBase = effective, error = null)
         if (_ui.value.loggedIn) refreshAccount()
     }
@@ -364,16 +369,6 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     fun setError(msg: String?) {
         _ui.value = _ui.value.copy(error = msg)
-    }
-
-    // ---------------------------------------------------------------
-    // Internal: API client wiring
-    // ---------------------------------------------------------------
-
-    private fun buildApiClient(): ApiClient {
-        val token = prefs.getString(KEY_TOKEN, null) ?: ""
-        val base = prefs.getString(KEY_API_BASE, null) ?: BuildConfig.DEFAULT_API_BASE
-        return ApiClient(baseUrl = base, token = token, relays = boot.relays())
     }
 
     companion object {

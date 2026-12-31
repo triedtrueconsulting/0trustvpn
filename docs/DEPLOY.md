@@ -352,15 +352,24 @@ TCP. The apps use it by default. It has two ways through:
 - **Sealed UDP**, the fast one. Every byte is ciphertext, no field is constant
   and handshakes are padded to random lengths, so deep packet inspection has
   nothing to match.
-- **HTTPS**, for networks that block UDP. A TLS 1.3 connection with Chrome's
-  handshake, to a machine that shows strangers a small web page. The app
-  switches to it by itself, and back when UDP works again.
+- **HTTPS**, for networks that block UDP or slow it down. A TLS 1.3 connection
+  with Chrome's handshake, to a machine that shows strangers a freshly
+  installed nginx. The app switches to it by itself when UDP gets no answer, or
+  when at least 8% of what it downloads goes missing for 15 seconds, and back
+  when UDP works again. Losses on the way up are not measured.
+
+**Maximum stealth** is a switch in the apps (`0trust connect --max-stealth`),
+off by default. It uses only HTTPS, pads every packet to the same size, never
+falls back to a direct tunnel, and refuses to connect to a node without a
+relay. It costs data: a small packet takes as much as a large one.
 
 A two-country route is sealed again between the two nodes, so your hosting
 providers do not see WireGuard either. The same connection also reaches the
-control plane, end to end encrypted, for a customer whose network blocks the
-website; that needs one earlier connect, because that is where the app learns
-the node's address.
+control plane, end to end encrypted. With stealth on the app goes that way
+first, so the customer's network does not see our name being looked up either.
+That needs one earlier connect, because that is where the app learns the
+node's address: **the very first contact is always direct and shows our
+name.** Only maximum stealth never goes direct after that.
 
 `--obfs-port 0` turns the relay off. Clients that land on such a node connect
 as plain WireGuard, which a filter recognizes in one packet, and say so.
@@ -370,7 +379,12 @@ What it does not do, all of which has to stay said:
 - **Not authentication.** Every customer on a node holds the same relay key.
   WireGuard inside is the only thing that says who anybody is.
 - **Not traffic-analysis resistance.** An observer sees which address a
-  customer talks to, how much and when. Only small packets are padded.
+  customer talks to, how much and when. By default only small packets are
+  padded. Maximum stealth hides packet sizes, and not how much or when.
+- **Not a perfect imitation of nginx.** The page, headers and errors are
+  nginx's. The TLS handshake is Go's, and a scanner that compares TLS
+  libraries can tell. It learns that this is an unusual web server, not that
+  it is a VPN.
 - **Not protection against a blocked address.** A network that has the node's
   address on a list blocks it whatever it speaks. A new server is the answer.
 - **Not a way through a network that inspects HTTPS** with its own
@@ -383,7 +397,9 @@ What it does not do, all of which has to stay said:
 - **On Windows it costs one protection.** WireGuard for Windows blocks all
   traffic outside the tunnel when it claims every address. With stealth on it
   cannot claim the node's own address, so that block does not apply. A
-  customer who turns the kill switch on gets it, and a direct tunnel.
+  customer who turns the kill switch on gets it, and a direct tunnel. Name
+  lookups are covered either way: with stealth on, a Windows policy rule sends
+  every one of them to the tunnel's resolver until the customer disconnects.
 
 The relay runs as its own unprivileged unit, not inside meshd. It parses bytes
 an unauthenticated stranger sent to a public port, and meshd holds
@@ -395,11 +411,12 @@ What the node does regardless:
 
 | | |
 | --- | --- |
-| `--stealth-host <name>` | The name clients ask for in the TLS handshake. By default the name your hosting provider already gives the address, if it points back at it and does not say VPN. Otherwise none. |
+| `--stealth-host <name>` | The name clients ask for in the TLS handshake. By default the name your hosting provider already gives the address, if it points back at it and does not say VPN. Otherwise none. A name of your own that leads to the node also gets a public certificate from Let's Encrypt, so a stranger finds an ordinary website. Certificates are published in open logs, so choose names that say nothing and that nothing connects to each other. |
+| `--extra-ip <address>` | Spare addresses rented for the same server. Stealth customers are sent to these and plain WireGuard stays on the main one, which is the one that gets noticed. An account is told two of them and the main one, never the whole list, starts with a different one each day, and moves on by itself when one does not answer. To replace a blocked address, run the installer again with the new list. With `launch.sh`, set `SPARE_ZUR` and `NAME_ZUR`, and the same for `REY` and `BUC`. |
 | `--wg-port` | Plain WireGuard, for phones without our app. 51820 by default. Leave 443 to the relay; the installer and the control plane refuse the same port for both. |
 | Silence to strangers | Neither WireGuard nor sealed UDP replies to a packet it cannot open, or to a recorded one sent again. |
 | Jittered check-in | meshd polls the control plane over its own outbound HTTPS, at an interval that varies (`ZTV_POLL_JITTER`, default ±35%), so there is no metronome in netflow. |
-| Nothing branded on the wire | The node sets no hostname of its own, and its certificate is self-signed and names nobody. Its firewall drops everything but ssh, the ports above and the multi-hop range. |
+| Nothing branded on the wire | The node sets no hostname of its own, and its certificate names only what `--stealth-host` says. Without a name of your own it is self-signed. Its firewall drops everything but ssh, the ports above and the multi-hop range. |
 
 ```bash
 sudo ./scripts/install.sh --mode node \

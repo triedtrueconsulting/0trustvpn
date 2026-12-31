@@ -44,15 +44,28 @@ data class RelayEndpoint(
  * through. The desktop side is client/internal/obfs/link.go and the timings
  * are the same.
  *
- * What the caller must do: keep the node's address out of the tunnel's
+ * What the caller must do: keep the node's addresses out of the tunnel's
  * routes, or the relay's own packets are captured by the VPN and sent back to
  * it. See [AllowedIps].
+ *
+ * [eps] is one node at one or more addresses, tried in order. [max] is maximum
+ * stealth: HTTPS only, and every packet the same size.
  */
-class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
+class ObfsRelay(
+    private val eps: List<RelayEndpoint>,
+    private val wgPort: Int,
+    private val max: Boolean = false,
+) {
     enum class Path { NONE, UDP, HTTPS }
 
-    private val key = ObfsCrypto.parseKey(ep.key)
-    private val node = InetSocketAddress(ep.host, ep.port)
+    private val key = ObfsCrypto.parseKey(eps[0].key)
+    private var cur = 0                 // the address in use; manage()'s
+    @Volatile private var node = InetSocketAddress(eps[0].host, eps[0].port)
+    @Volatile private var opener: ObfsCrypto.Session? = null
+    @Volatile private var greeted = 0L  // when WireGuard last sent a handshake
+    private val late = java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
+        Thread(r, "relay-late").apply { isDaemon = true }
+    }
     private val sid = ObfsCrypto.rng.nextLong()
     private val sealer = ObfsCrypto.Session(
         key, sid, ObfsCrypto.TO_NODE, javax.crypto.Cipher.ENCRYPT_MODE)
@@ -97,6 +110,7 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
     fun stop() {
         if (!running.getAndSet(false)) return
         manager?.interrupt()
+        late.shutdownNow()
         down?.close()
         up?.close()
         stream?.close()
@@ -123,7 +137,16 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
                 p.setData(buf, ObfsCrypto.HEADROOM, MAX)
                 d.receive(p)
                 peer = p.socketAddress
-                send(buf, p.length)
+                val n = p.length
+                if (n == 148 && buf[ObfsCrypto.HEADROOM].toInt() == 1) greeted = System.nanoTime()
+                // WireGuard's keepalive comes like clockwork, which shows from
+                // outside. The one that confirms a handshake goes at once.
+                if (n == 32 && System.nanoTime() - greeted > 5_000 * MS) {
+                    val copy = buf.copyOf(ObfsCrypto.HEADROOM + n + 512)
+                    late.schedule({
+                        try { send(copy, n) } catch (_: IOException) {}
+                    }, ThreadLocalRandom.current().nextLong(KEEPALIVE_SPREAD), TimeUnit.MILLISECONDS)
+                } else send(buf, n)
             } catch (e: IOException) {
                 // One datagram the network refuses must not end the transport
                 // under a live tunnel.
@@ -142,6 +165,7 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
         if (n == 148 && buf[ObfsCrypto.HEADROOM].toInt() == 1) {
             hello = buf.copyOfRange(ObfsCrypto.HEADROOM, ObfsCrypto.HEADROOM + n) to lastOut
         }
+        if (max) return     // never over UDP; the handshake goes once HTTPS is up
         writeUdp(buf, n, ObfsCrypto.DATA, ObfsCrypto.padFor(buf, ObfsCrypto.HEADROOM, n))
     }
 
@@ -160,6 +184,7 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
     private fun pumpIn(u: DatagramSocket) {
         val opener = ObfsCrypto.Session(
             key, sid, ObfsCrypto.TO_CLIENT, javax.crypto.Cipher.DECRYPT_MODE)
+        this.opener = opener
         val buf = ByteArray(BUF)
         val p = DatagramPacket(buf, buf.size)
         while (!u.isClosed) {
@@ -185,10 +210,10 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
         val end = System.nanoTime() + PROBE_WAIT * MS
         for (gap in longArrayOf(250, 400, PROBE_WAIT)) {
             val buf = ByteArray(ObfsCrypto.HEADROOM + FULL + ObfsCrypto.TAG + 16)
-            ByteBuffer.wrap(buf).putLong(ObfsCrypto.HEADROOM, System.currentTimeMillis() / 1000)
+            synchronized(sealer) { sealer.touch() }
             try {
-                writeUdp(buf, 8, ObfsCrypto.PROBE,
-                         FULL - 8 + ThreadLocalRandom.current().nextInt(12))
+                writeUdp(buf, 0, ObfsCrypto.PROBE,
+                         FULL + ThreadLocalRandom.current().nextInt(12))
             } catch (_: IOException) {}
             val left = minOf(gap, (end - System.nanoTime()) / MS)
             if (left <= 0) return false
@@ -197,18 +222,60 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
         return false
     }
 
-    /** Find a path that works. Both are tried, UDP with a head start. */
+    /** Find a path that works, at the address used last or at another. */
     private fun connect(): Boolean {
+        for (i in eps.indices) {
+            val n = (cur + i) % eps.size
+            node = InetSocketAddress(eps[n].host, eps[n].port)
+            if (connectTo(eps[n], if (eps.size > 1) 4_000 else 8_000)) {
+                cur = n
+                if (i > 0 && path == Path.UDP) greetAgain()
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun dial(ep: RelayEndpoint, wait: Int): Stream? {
+        val c = try {
+            RelayHttps.dial(ep, if (max) "m" else "d", wait)
+        } catch (e: Exception) { return null }
+        if (!running.get()) { c.close(); return null }
+        return Stream(c)
+    }
+
+    private fun startHttps(s: Stream) {
+        stream = s
+        path = Path.HTTPS
+        greetAgain()
+    }
+
+    /**
+     * WireGuard waits five seconds before it repeats a handshake that was
+     * lost while the path was being chosen.
+     */
+    private fun greetAgain() {
+        val (msg, at) = hello ?: return
+        hello = null
+        if (System.nanoTime() - at > 5_000 * MS) return
+        val buf = ByteArray(ObfsCrypto.HEADROOM + msg.size + 512)
+        msg.copyInto(buf, ObfsCrypto.HEADROOM)
+        try { send(buf, msg.size) } catch (_: IOException) {}
+    }
+
+    /** Try both paths to one address, UDP with a head start. */
+    private fun connectTo(ep: RelayEndpoint, wait: Int): Boolean {
+        if (max) {
+            startHttps(dial(ep, wait) ?: return false)
+            return true
+        }
         val cancelled = AtomicBoolean(false)
         val https = FutureTask<Stream?> {
             if (ep.pin.isEmpty()) return@FutureTask null
             Thread.sleep(HEAD_START)
             if (cancelled.get()) return@FutureTask null
-            val c = try { RelayHttps.dial(ep, "d") } catch (e: Exception) { null }
-            if (c == null || cancelled.get() || !running.get()) {
-                c?.close()
-                null
-            } else Stream(c)
+            val s = dial(ep, wait)
+            if (cancelled.get()) { s?.close(); null } else s
         }
         daemon("relay-dial") { https.run() }
         try {
@@ -216,16 +283,7 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
                 path = Path.UDP
                 return true
             }
-            val s = https.get() ?: return false
-            stream = s
-            path = Path.HTTPS
-            // WireGuard waits five seconds before it repeats a handshake that
-            // was lost while the path was being chosen.
-            hello?.let { (msg, at) ->
-                if (System.nanoTime() - at < 5_000 * MS)
-                    s.send(ObfsCrypto.DATA, wgPort, msg, 0, msg.size)
-            }
-            hello = null
+            startHttps(https.get() ?: return false)
             return true
         } finally {
             if (path != Path.HTTPS) {
@@ -240,14 +298,16 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
         var upgrade = UPGRADE_MIN
         var tryUdp = 0L
         var first = true
+        var loss = LossMeter()
         try {
-            while (running.get()) when (path) {
+            loop@ while (running.get()) when (path) {
                 Path.NONE -> {
                     // A phone changes networks, and a socket can stay tied to
                     // the one it was opened on.
                     if (!first) openUdp()
                     first = false
                     if (connect()) {
+                        loss = LossMeter()
                         retry = 1_000
                         lastIn = System.nanoTime()
                         tryUdp = lastIn + upgrade * MS
@@ -258,6 +318,17 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
                 }
                 Path.UDP -> {
                     Thread.sleep(1_000)
+                    synchronized(sealer) { sealer.touch() }
+                    val o = opener
+                    if (o != null && loss.bad(System.nanoTime() / MS, o.top, o.opened)) {
+                        val s = dial(eps[cur], 8_000)
+                        if (s != null) {
+                            startHttps(s)
+                            upgrade = minOf(maxOf(upgrade * 2, 10 * 60_000L), UPGRADE_MAX)
+                            tryUdp = System.nanoTime() + upgrade * MS
+                            continue@loop
+                        }
+                    }
                     if (lastOut - lastIn > 0 && System.nanoTime() - lastIn > QUIET * MS && !probe()) {
                         path = Path.NONE
                         upgrade = minOf(upgrade * 2, UPGRADE_MAX)
@@ -267,7 +338,10 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
                     val s = stream!!
                     if (s.awaitClosed(maxOf(1, (tryUdp - System.nanoTime()) / MS))) {
                         path = Path.NONE
+                    } else if (max) {
+                        tryUdp = System.nanoTime() + UPGRADE_MAX * MS
                     } else if (probe()) {
+                        loss = LossMeter()
                         path = Path.UDP
                         // What is still on its way over the old path arrives first.
                         daemon("relay-drain") { Thread.sleep(2_000); s.close() }
@@ -298,7 +372,7 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
         }
 
         fun send(type: Int, port: Int, buf: ByteArray, off: Int, n: Int) {
-            val pad = ObfsCrypto.padFor(buf, off, n)
+            val pad = if (max) maxOf(0, FULL - n) else ObfsCrypto.padFor(buf, off, n)
             val f = ByteArray(FRAME + n + pad)
             f[0] = type.toByte()
             ObfsCrypto.putU16(f, 1, port)
@@ -308,16 +382,21 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
             out.offer(f)
         }
 
+        /** When to ask next whether the node is there; at no steady beat. */
+        private fun pingAfter(): Long = System.nanoTime() + MS *
+            if (max) ThreadLocalRandom.current().nextLong(500, 4_500)
+            else ThreadLocalRandom.current().nextLong(8_000, 18_000)
+
         private fun writeLoop() {
             val buf = ByteArray(16 * 1024 + 2048)
-            var pingAt = System.nanoTime() + PING * MS
+            var pingAt = pingAfter()
             try {
                 while (closed.count > 0) {
                     var f = out.poll(maxOf(1, (pingAt - System.nanoTime()) / MS),
                                      TimeUnit.MILLISECONDS)
                     if (System.nanoTime() >= pingAt) {
                         send(ObfsCrypto.PROBE, 0, buf, 0, 0)
-                        pingAt = System.nanoTime() + PING * MS
+                        pingAt = pingAfter()
                     }
                     var n = 0
                     while (f != null) {
@@ -374,7 +453,30 @@ class ObfsRelay(private val ep: RelayEndpoint, private val wgPort: Int) {
         const val QUIET = 5_000L
         const val UPGRADE_MIN = 60_000L
         const val UPGRADE_MAX = 30 * 60_000L
-        const val PING = 15_000L
+        const val KEEPALIVE_SPREAD = 3_000L
+    }
+}
+
+/** Notices a UDP path that works and works badly. As lossMeter in link.go. */
+class LossMeter {
+    private var at = -1L
+    private var top = 0L
+    private var count = 0L
+    private var run = 0
+
+    /** Takes the time in ms, the highest counter seen and the packets received. */
+    fun bad(now: Long, newTop: Long, newCount: Long): Boolean {
+        if (at < 0) { at = now; top = newTop; count = newCount }
+        if (now - at < 5_000) return false
+        val sent = newTop - top
+        val got = newCount - count
+        at = now; top = newTop; count = newCount
+        if (sent < 200) return false
+        // A node that restarted begins a new count, far ahead.
+        if (sent > (1L shl 30) || got * 100 >= sent * 92) { run = 0; return false }
+        if (++run < 3) return false
+        run = 0
+        return true
     }
 }
 
@@ -419,16 +521,23 @@ object RelayHttps {
             n + ObfsCrypto.hmac(key, "0trust relay v2 https $mode".toByteArray(), n))
     }
 
-    /** Open the path. [mode] is "d" for datagrams, "c" for the control plane. */
-    fun dial(ep: RelayEndpoint, mode: String): Upgraded {
+    /**
+     * Open the path. [mode] is "d" for datagrams, "m" for datagrams all of one
+     * size, "c" for the control plane.
+     */
+    fun dial(ep: RelayEndpoint, mode: String, wait: Int = 8_000): Upgraded {
         if (ep.pin.isEmpty()) throw IOException("this node has no HTTPS path")
         val raw = Socket()
         try {
-            raw.connect(InetSocketAddress(ep.host, ep.port), 8_000)
-            raw.tcpNoDelay = true
-            raw.soTimeout = 8_000
             val tls = SSLContext.getInstance("TLS")
             tls.init(null, arrayOf(Pinned(ep.pin)), null)
+            // Older versions send the certificate in clear, and the node, which
+            // answers them as a web server would, carries nobody over them.
+            if ("TLSv1.3" !in tls.supportedSSLParameters.protocols)
+                throw IOException("this Android version has no TLS 1.3")
+            raw.connect(InetSocketAddress(ep.host, ep.port), wait)
+            raw.tcpNoDelay = true
+            raw.soTimeout = wait
             val name = ep.name.ifEmpty { ep.host }
             val s = tls.socketFactory.createSocket(raw, name, ep.port, true) as SSLSocket
             try {
@@ -531,9 +640,9 @@ object ObfsRelayHolder {
 
     /** Replace whatever was running, which points at an earlier node. */
     @Synchronized
-    fun restart(ep: RelayEndpoint, wgPort: Int): Int {
+    fun restart(eps: List<RelayEndpoint>, wgPort: Int, max: Boolean): Int {
         stop()
-        val r = ObfsRelay(ep, wgPort)
+        val r = ObfsRelay(eps, wgPort, max)
         val p = r.start()
         relay = r
         return p

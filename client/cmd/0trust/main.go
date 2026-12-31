@@ -60,7 +60,7 @@ func main() {
 		// because the flag was not repeated is worse than not having one.
 		var killSwitch *bool
 		// Same tri-state, same reason.
-		var obfuscate *bool
+		var obfuscate, maxStealth *bool
 		var mtuOverride *int
 		var mtuErr error
 		for i := 0; i < len(args); i++ {
@@ -95,8 +95,11 @@ func main() {
 				f := false
 				killSwitch = &f
 			case a == "--stealth", a == "--obfuscate": // the old name still works
+				t, f := true, false
+				obfuscate, maxStealth = &t, &f
+			case a == "--max-stealth":
 				t := true
-				obfuscate = &t
+				obfuscate, maxStealth = &t, &t
 			case a == "--no-stealth", a == "--no-obfuscate":
 				f := false
 				obfuscate = &f
@@ -114,7 +117,7 @@ func main() {
 		if mtuErr != nil {
 			err = mtuErr
 		} else {
-			err = cmdConnect(region, exitRegion, killSwitch, obfuscate, mtuOverride)
+			err = cmdConnect(region, exitRegion, killSwitch, obfuscate, maxStealth, mtuOverride)
 		}
 	case "topup":
 		// --status takes an invoice id and only reports; it must never open
@@ -202,6 +205,7 @@ COMMANDS
         [--no-stealth]           Plain WireGuard, which any network can
                                    recognize (sticky). See STEALTH below
         [--stealth]              Turn stealth back on — the default
+        [--max-stealth]          Hide more, at some cost in speed (sticky)
                                    region:  entry region (default: zur)
                                    --exit:  enable multi-hop; exit region
   topup [months]                 Extend the subscription — 1, 3 or 12 months
@@ -246,6 +250,13 @@ STEALTH
   inspect them, or allows only addresses it knows, still stops it.
 
   A server without it gets you a direct tunnel, and connect says so.
+
+  --max-stealth goes further: HTTPS only, and every packet padded to the same
+  size, so that their sizes say nothing about what you do. It uses more data
+  and is slower. It never falls back to a direct tunnel; it refuses instead.
+
+  Once you have connected, the app reaches our service through a node, so
+  the network does not see our name either. The first time it cannot.
 
 CONNECT / DISCONNECT / ROTATE NEED ROOT
   sudo 0trust connect`)
@@ -352,7 +363,7 @@ func cmdStatus() error {
 		return nil
 	}
 
-	c := api.New(st.APIBase, st.Token, st.Relays...)
+	c := transport.Client(st)
 	s, err := c.Status()
 	if err != nil {
 		return err
@@ -429,7 +440,7 @@ func cmdNotices(args []string) error {
 	if st.Token == "" {
 		return fmt.Errorf("not logged in — run: 0trust login")
 	}
-	c := api.New(st.APIBase, st.Token, st.Relays...)
+	c := transport.Client(st)
 	notices, err := c.Notices()
 	if err != nil {
 		return err
@@ -527,7 +538,7 @@ const (
 	pathProbeTimeout = 3 * time.Second
 )
 
-func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mtuOverride *int) error {
+func cmdConnect(region, exitRegion string, killSwitch, obfuscate, maxStealth *bool, mtuOverride *int) error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
@@ -563,7 +574,14 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 		fmt.Printf("→ requesting peers for region %q\n", region)
 	}
 
-	c := api.New(st.APIBase, st.Token, st.Relays...)
+	// Before anything is sent: these decide how the service is contacted.
+	if obfuscate != nil {
+		st.Obfuscate = *obfuscate
+	}
+	if maxStealth != nil {
+		st.MaxStealth = *maxStealth
+	}
+	c := transport.Client(st)
 	resp, err := c.Register(api.RegisterReq{
 		Pubkey:     st.PublicKey,
 		DeviceName: st.DeviceName,
@@ -595,12 +613,6 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 			return err
 		}
 	}
-	if obfuscate != nil && *obfuscate != st.Obfuscate {
-		st.Obfuscate = *obfuscate
-		if err := st.Save(); err != nil {
-			return err
-		}
-	}
 	st.InterfaceIP = resp.InterfaceIP
 	st.InterfaceIP6 = resp.InterfaceIP6
 	st.EntryRegion = region
@@ -615,6 +627,9 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 	}
 	if err := st.Save(); err != nil {
 		return err
+	}
+	if tr.Err != nil {
+		return tr.Err
 	}
 
 	path, err := wg.Apply(transport.Config(st, resp, tr))
@@ -766,7 +781,7 @@ func cmdRotate() error {
 
 	fmt.Printf("→ rotating hop-pair (%s → %s)\n", st.EntryRegion, st.ExitRegion)
 
-	c := api.New(st.APIBase, st.Token, st.Relays...)
+	c := transport.Client(st)
 	resp, err := c.Rotate(api.RotateReq{
 		Pubkey:     st.PublicKey,
 		Region:     st.EntryRegion,
@@ -790,6 +805,9 @@ func cmdRotate() error {
 		return err
 	}
 
+	if tr.Err != nil {
+		return tr.Err
+	}
 	cfg := transport.Config(st, resp, tr)
 
 	// If the tunnel is up, hot-swap peers in-place. If it's down, just
@@ -889,7 +907,7 @@ func cmdDevices() error {
 	if st.Token == "" {
 		return fmt.Errorf("not logged in — run: 0trust login")
 	}
-	c := api.New(st.APIBase, st.Token, st.Relays...)
+	c := transport.Client(st)
 	devices, err := c.Devices()
 	if err != nil {
 		return err
@@ -944,7 +962,7 @@ func cmdRemoveDevice(args []string) error {
 		}
 		target = st.PublicKey
 	}
-	if err := api.New(st.APIBase, st.Token, st.Relays...).DeleteDevice(target); err != nil {
+	if err := transport.Client(st).DeleteDevice(target); err != nil {
 		return err
 	}
 	fmt.Printf("✓ removed %s\n", target)

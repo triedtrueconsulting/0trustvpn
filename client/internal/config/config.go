@@ -67,6 +67,11 @@ type State struct {
 	// turned it off: Load fills in true when the file says nothing.
 	Obfuscate bool `json:"obfuscate"`
 
+	// MaxStealth: HTTPS only, every packet the same size, and no connection to
+	// the service or a node that shows what it is. Slower, so never a default.
+	// Means nothing while Obfuscate is off.
+	MaxStealth bool `json:"max_stealth,omitempty"`
+
 	// The pre-shared key agreed with ML-KEM and when, so that a reconnect
 	// does not need a new one. A new one costs a wait: the exit node has to
 	// hear of it first.

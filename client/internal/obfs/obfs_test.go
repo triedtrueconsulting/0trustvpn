@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/binary"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -103,7 +104,12 @@ func newNode(t testing.TB, udp, https bool, hops, control string, ports ...uint1
 
 func dial(t testing.TB, ep Endpoint, port uint16) (*Relay, *net.UDPConn) {
 	t.Helper()
-	r, err := NewRelay(ep, port)
+	return dialHop(t, Hop{Endpoint: ep, Port: port})
+}
+
+func dialHop(t testing.TB, hop Hop) (*Relay, *net.UDPConn) {
+	t.Helper()
+	r, err := NewRelay(hop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,41 +300,66 @@ func TestWrongCertificateIsRefused(t *testing.T) {
 	}
 }
 
-// Someone who connects to see what this is finds a small web server.
+// Someone who connects to see what this is finds nginx, just installed.
 func TestProberSeesAWebServer(t *testing.T) {
 	n := newNode(t, false, true, "", "", wgStub(t))
-	var st tls.ConnectionState
-	hc := http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
-	for path, want := range map[string]int{"/": 200, "/admin": 404} {
-		req, _ := http.NewRequest("GET", "https://"+n.ep.Addr+path, nil)
-		req.Header.Set("Upgrade", "websocket")
-		req.Header.Set("Connection", "Upgrade")
-		req.Header.Set("Cookie", "sid=AAAA")
-		req.Header.Set("X-Mode", "d")
-		resp, err := hc.Do(req)
+	talk := func(max uint16, send string) (string, tls.ConnectionState) {
+		c, err := tls.Dial("tcp", n.ep.Addr, &tls.Config{InsecureSkipVerify: true, MaxVersion: max})
 		if err != nil {
 			t.Fatal(err)
 		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		st = *resp.TLS
-		if resp.StatusCode != want {
-			t.Errorf("%s: %d, want %d", path, resp.StatusCode, want)
+		defer c.Close()
+		io.WriteString(c, send)
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		b, _ := io.ReadAll(c)
+		return string(b), c.ConnectionState()
+	}
+	const bye = "Host: x\r\nConnection: close\r\n"
+	for send, want := range map[string]string{
+		"GET / HTTP/1.1\r\n" + bye + "\r\n":           "200 OK",
+		"HEAD / HTTP/1.1\r\n" + bye + "\r\n":          "200 OK",
+		"GET /admin HTTP/1.1\r\n" + bye + "\r\n":      "404 Not Found",
+		"DELETE / HTTP/1.1\r\n" + bye + "\r\n":        "405 Not Allowed",
+		"GET / HTTP/1.1\r\nConnection: close\r\n\r\n": "400 Bad Request",
+		"nonsense\r\n\r\n":                            "400 Bad Request",
+		"GET / HTTP/1.1\r\n" + bye + "Upgrade: websocket\r\nCookie: sid=AAAA\r\nX-Mode: d\r\n\r\n": "200 OK",
+		// Two requests on one connection.
+		"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\n" + bye + "\r\n": "404 Not Found",
+	} {
+		got, st := talk(0, send)
+		if !strings.HasPrefix(got, "HTTP/1.1 "+want+"\r\nServer: nginx/") {
+			t.Errorf("%q: %.80q, want %s", send, got, want)
 		}
-		if bytes.Contains(bytes.ToLower(body), []byte("vpn")) || bytes.Contains(body, []byte("0trust")) {
-			t.Errorf("%s names the product", path)
+		if low := strings.ToLower(got); strings.Contains(low, "vpn") || strings.Contains(low, "0trust") {
+			t.Errorf("%q: names the product", send)
+		}
+		if strings.HasPrefix(send, "HEAD") != !strings.Contains(got, "<html>") {
+			t.Errorf("%q: %q", send, got)
+		}
+		if n := strings.Count(send, " HTTP/1.1"); strings.Count(got, "HTTP/1.1 ") != max(n, 1) {
+			t.Errorf("%q: %d answers", send, strings.Count(got, "HTTP/1.1 "))
+		}
+		if st.Version != tls.VersionTLS13 || st.CurveID != tls.X25519MLKEM768 {
+			t.Errorf("TLS %x with %v, want 1.3 and the post-quantum hybrid", st.Version, st.CurveID)
 		}
 	}
-	if st.Version != tls.VersionTLS13 {
-		t.Error("not TLS 1.3")
+	// A web server answers older browsers. It must not carry a customer
+	// there, because the certificate crosses in clear.
+	key, _ := ParseKey(n.ep.Key)
+	up := "GET / HTTP/1.1\r\n" + bye + "X-Mode: d\r\nCookie: sid=" +
+		base64.RawURLEncoding.EncodeToString(upgradeToken(key, "d", make([]byte, 16))) + "\r\n\r\n"
+	if got, _ := talk(tls.VersionTLS12, up); !strings.HasPrefix(got, "HTTP/1.1 200 OK") {
+		t.Errorf("TLS 1.2: %.60q", got)
 	}
-	if st.CurveID != tls.X25519MLKEM768 {
-		t.Errorf("key exchange is %v, want the post-quantum hybrid", st.CurveID)
+	if got, _ := talk(0, up); !strings.HasPrefix(got, "HTTP/1.1 101 ") {
+		t.Errorf("the same request over 1.3, or the check above proves nothing: %.60q", got)
 	}
-	// Below 1.3 the certificate would cross in clear.
-	if c, err := tls.Dial("tcp", n.ep.Addr, &tls.Config{InsecureSkipVerify: true, MaxVersion: tls.VersionTLS12}); err == nil {
-		c.Close()
-		t.Error("answered TLS 1.2")
+	c, _ := net.Dial("tcp", n.ep.Addr)
+	defer c.Close()
+	io.WriteString(c, "GET / HTTP/1.1\r\n"+bye+"\r\n")
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if b, _ := io.ReadAll(c); !bytes.Contains(b, []byte("sent to HTTPS port")) {
+		t.Errorf("plain HTTP: %.80q", b)
 	}
 }
 
@@ -389,15 +420,17 @@ func TestRelayIsNotAnOpenProxy(t *testing.T) {
 	}
 }
 
-// Silence to noise, and to a real packet played back by somebody else.
-func TestProbesCannotBeReplayed(t *testing.T) {
-	wg := wgStub(t)
+// Silence to noise, and to a real packet played back by somebody else. Nor may
+// a replay reach WireGuard.
+func TestNothingCanBeReplayed(t *testing.T) {
+	wg := wgStub(t) // answers everything, so an answer means it was reached
 	n := newNode(t, true, false, "", "", wg)
 	key, _ := ParseKey(n.ep.Key)
-	probe := func(when time.Time) []byte {
+	made := func(typ byte, when time.Time) ([]byte, uint64) {
 		buf := make([]byte, Headroom+fullPacket+tagLen)
-		binary.BigEndian.PutUint64(buf[Headroom:], uint64(when.Unix()))
-		return newSealer(key, newSessionID(), toNode).seal(buf, probeLen, typeProbe, wg, fullPacket-probeLen)
+		s := newSealer(key, newSessionID(), toNode)
+		s.ctr.Store(uint64(when.UnixNano()))
+		return s.seal(buf, 148, typ, wg, fullPacket-148), s.sid
 	}
 	answered := func(pkt []byte) bool {
 		c, _ := net.Dial("udp4", n.ep.Addr)
@@ -407,25 +440,205 @@ func TestProbesCannotBeReplayed(t *testing.T) {
 		_, err := c.Read(make([]byte, 4096))
 		return err == nil
 	}
-	pkt := probe(time.Now())
-	if !answered(pkt) {
-		t.Fatal("a real probe got no answer")
-	}
-	if answered(pkt) {
-		t.Error("a replayed probe was answered")
-	}
-	// After the session has been forgotten.
-	n.srv.mu.Lock()
-	n.srv.sessions = map[uint64]*session{}
-	n.srv.mu.Unlock()
-	if answered(pkt) {
-		t.Error("a replayed probe was answered once its session was gone")
-	}
-	if answered(probe(time.Now().Add(-time.Hour))) {
-		t.Error("an hour-old probe was answered")
+	for name, typ := range map[string]byte{"probe": typeProbe, "data": typeData} {
+		pkt, sid := made(typ, time.Now())
+		if !answered(pkt) {
+			t.Fatalf("%s: a real one got no answer", name)
+		}
+		if answered(pkt) {
+			t.Errorf("%s: a replay was answered", name)
+		}
+		n.srv.mu.Lock()
+		n.srv.forget(sid, n.srv.sessions[sid])
+		n.srv.mu.Unlock()
+		if answered(pkt) {
+			t.Errorf("%s: a replay was answered once its session was gone", name)
+		}
+		for _, when := range []time.Duration{-time.Hour, time.Hour, -time.Minute} {
+			// The last is recent, and from before this node started.
+			if old, _ := made(typ, time.Now().Add(when)); answered(old) {
+				t.Errorf("%s: one made %v from now was answered", name, when)
+			}
+		}
 	}
 	if answered(bytes.Repeat([]byte{7}, 1400)) {
 		t.Error("noise was answered")
+	}
+}
+
+// A node blocked at one address is reached at another.
+func TestSpareAddress(t *testing.T) {
+	wg := wgStub(t)
+	n := newNode(t, true, true, "", "", wg)
+	dead := listenLocal(t) // takes UDP and says nothing; refuses TCP
+	defer dead.Close()
+	hop := Hop{Endpoint: n.ep, Port: wg, Others: []Endpoint{{Addr: n.ep.Addr, Pin: n.ep.Pin, Host: n.ep.Host}}}
+	hop.Addr = dead.LocalAddr().String()
+	for _, hop.Max = range []bool{false, true} {
+		r, c := dialHop(t, hop)
+		if !ask(t, c, handshake(), 8*time.Second) {
+			t.Errorf("max=%v: did not move to the other address", hop.Max)
+		}
+		r.Close()
+	}
+}
+
+// Maximum stealth: nothing over UDP, and every packet the same size.
+func TestMaximum(t *testing.T) {
+	wg := wgStub(t)
+	n := newNode(t, false, true, "", "", wg) // a UDP socket nobody reads
+	r, c := dialHop(t, Hop{Endpoint: n.ep, Port: wg, Max: true})
+	if !ask(t, c, handshake(), 4*time.Second) {
+		t.Fatal("no answer")
+	}
+	waitPath(t, r, "https", time.Second)
+	for _, size := range []int{32, 80, 600, fullPacket} {
+		if size != 32 && !ask(t, c, bytes.Repeat([]byte{4}, size), 2*time.Second) {
+			t.Errorf("%d bytes were lost", size)
+		}
+	}
+	n.udp.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if m, _, err := n.udp.ReadFrom(make([]byte, 4096)); err == nil {
+		t.Errorf("%d bytes went out over UDP", m)
+	}
+	s := &stream{out: make(chan *[]byte, 8), max: true}
+	for _, size := range []int{0, 32, 148, 700, fullPacket} {
+		s.send(typeData, 1, make([]byte, size))
+		if f := <-s.out; len(*f) != frameLen+fullPacket {
+			t.Errorf("%d bytes became %d, unlike the others", size, len(*f))
+		}
+	}
+}
+
+func TestLossMeter(t *testing.T) {
+	run := func(lost, windows int, perWindow uint64) bool {
+		var m lossMeter
+		now := time.Now()
+		top, count := uint64(now.UnixNano()), uint64(0)
+		for range windows + 1 {
+			if m.bad(now, top, count) {
+				return true
+			}
+			now = now.Add(lossWindow)
+			top += perWindow
+			count += perWindow * uint64(100-lost) / 100
+		}
+		return false
+	}
+	for _, c := range []struct {
+		lost, windows int
+		n             uint64
+		want          bool
+	}{
+		{0, 50, 1000, false}, {3, 50, 1000, false}, {30, 2, 1000, false},
+		{30, 3, 1000, true}, {12, 3, 100000, true}, {90, 50, 50, false},
+	} {
+		if got := run(c.lost, c.windows, c.n); got != c.want {
+			t.Errorf("%d%% lost for %d windows of %d: %v", c.lost, c.windows, c.n, got)
+		}
+	}
+	var m lossMeter
+	now := time.Now()
+	for i := range 6 { // a node that restarts every few seconds is not a lossy path
+		now = now.Add(lossWindow)
+		if m.bad(now, uint64(now.UnixNano()), uint64(i)) {
+			t.Error("took a restarted node for loss")
+		}
+	}
+}
+
+// A path that passes probes and loses a third of everything.
+func TestLossyUDPMovesToHTTPS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 20 seconds")
+	}
+	wg := wgStub(t)
+	n := newNode(t, true, true, "", "", wg)
+	front := listenLocal(t) // stands in for the network
+	defer front.Close()
+	tcp, err := net.Listen("tcp4", front.LocalAddr().String())
+	if err != nil {
+		t.Skip("port taken for TCP")
+	}
+	defer tcp.Close()
+	go func() {
+		for {
+			c, err := tcp.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", n.ep.Addr)
+			if err != nil {
+				return
+			}
+			go io.Copy(up, c)
+			go io.Copy(c, up)
+		}
+	}()
+	back, _ := net.Dial("udp4", n.ep.Addr)
+	defer back.Close()
+	var client atomic.Pointer[net.UDPAddr]
+	go func() {
+		b := make([]byte, 4096)
+		for {
+			m, from, err := front.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			client.Store(from)
+			back.Write(b[:m])
+		}
+	}()
+	go func() {
+		b := make([]byte, 4096)
+		for i := 0; ; i++ {
+			m, err := back.Read(b)
+			if err != nil {
+				return
+			}
+			if m > 1000 || i%3 != 0 {
+				front.WriteToUDP(b[:m], client.Load())
+			}
+		}
+	}()
+	ep := n.ep
+	ep.Addr = front.LocalAddr().String()
+	r, c := dial(t, ep, wg)
+	c.Write(handshake())
+	waitPath(t, r, "udp", 3*time.Second)
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		c.Write(bytes.Repeat([]byte{4}, 200))
+		if r.Path() == "https" {
+			return
+		}
+	}
+	t.Fatal("stayed on a path that loses a third")
+}
+
+// WireGuard's keepalive leaves at once after a handshake and at no fixed time
+// otherwise.
+func TestKeepalivesAreNotClockwork(t *testing.T) {
+	wg := wgStub(t)
+	n := newNode(t, true, false, "", "", wg)
+	keepalive := make([]byte, 32)
+	keepalive[0] = 4
+	r, c := dial(t, n.ep, wg)
+	waitPath(t, r, "udp", 2*time.Second)
+	var least, most time.Duration = time.Hour, 0
+	for range 6 {
+		start := time.Now()
+		if !ask(t, c, keepalive, keepaliveSpread+time.Second) {
+			t.Fatal("a keepalive was lost")
+		}
+		d := time.Since(start)
+		least, most = min(least, d), max(most, d)
+	}
+	if most-least < 200*time.Millisecond {
+		t.Errorf("all took between %v and %v", least, most)
+	}
+	ask(t, c, handshake(), time.Second)
+	if start := time.Now(); !ask(t, c, keepalive, time.Second) {
+		t.Errorf("held back right after a handshake, %v", time.Since(start))
 	}
 }
 

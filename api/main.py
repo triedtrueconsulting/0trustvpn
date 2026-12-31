@@ -485,6 +485,8 @@ MIGRATIONS = [
     # The node's ML-KEM public key. With one, /wg/peers seals the pre-shared
     # keys to it instead of listing them.
     ("mesh_nodes", "kem_ek", "TEXT"),
+    # Spare addresses the relay also answers on: JSON, [{ip, tls_pin, tls_host}].
+    ("mesh_nodes", "relay_ips", "TEXT"),
 ]
 
 
@@ -697,6 +699,24 @@ def _validate_wg_key(v: str) -> str:
     if len(raw) != 32:
         raise ValueError("not a valid WireGuard public key")
     return v
+
+
+def _validate_b64_32(v: str) -> str:
+    """32 bytes in base64, or nothing."""
+    v = (v or "").strip()
+    if not v:
+        return ""
+    try:
+        raw = base64.b64decode(v, validate=True)
+    except Exception:
+        raise ValueError("must be base64")
+    if len(raw) != 32:
+        raise ValueError("must decode to 32 bytes")
+    return v
+
+
+# A host name, or nothing.
+TLS_HOST = r"^([A-Za-z0-9_-]{1,63}(\.[A-Za-z0-9_-]{1,63})+)?$"
 
 
 def _validate_kem(v: str | None) -> str | None:
@@ -1985,7 +2005,7 @@ def _b64_random_32() -> str:
     return base64.b64encode(secrets.token_bytes(32)).decode()
 
 
-def _multihop_response(mesh_ip: str, pair: dict,
+def _multihop_response(mesh_ip: str, account_id: int, pair: dict,
                        psk: _PSK = _PSK()) -> WGRegisterResponse:
     entry, exit_, port = pair["entry"], pair["exit"], pair["port"]
     # The exit terminates the tunnel and does the masquerading, so its
@@ -2020,12 +2040,39 @@ def _multihop_response(mesh_ip: str, pair: dict,
         mtu=WG_MTU,
         # The entry node's relay, on the entry port this device was given —
         # that is the socket its packets are aimed at.
-        obfuscation=_obfuscation_block(entry, port),
+        obfuscation=_obfuscation_block(entry, port, account_id),
         **psk.top(),
     )
 
 
-def _obfuscation_block(node, peer_port: int) -> dict | None:
+# How many of a node's addresses one account is told. Not all of them: whoever
+# wants to block a node opens an account and asks.
+RELAY_ADDRESSES = 3
+
+
+def _relay_addresses(node, account_id: int | None) -> list[dict]:
+    """
+    Where the node's relay can be reached, best first.
+
+    The node's main address also carries plain WireGuard, for the official
+    app, and that is what gets an address noticed. So where the operator has
+    rented more, stealth uses those and the main one only comes last. Accounts
+    get different ones, always the same few, and start with another each day.
+    """
+    main = {"ip": node["public_ip"], "tls_pin": node["tls_pin"] or "",
+            "tls_host": node["tls_host"] or ""}
+    spare = json.loads(node["relay_ips"] or "[]") if account_id is not None else []
+    if not spare:
+        return [main]
+    spare.sort(key=lambda a: hashlib.sha256(
+        f"{node['id']}|{account_id}|{a['ip']}".encode()).digest())
+    mine = spare[:RELAY_ADDRESSES - 1]
+    turn = int(time.time()) // 86400 % len(mine)
+    return mine[turn:] + mine[:turn] + [main]
+
+
+def _obfuscation_block(node, peer_port: int,
+                       account_id: int | None = None) -> dict | None:
     """
     What the client needs to route to `node` through its obfuscation relay,
     or None if that node does not run one.
@@ -2041,9 +2088,12 @@ def _obfuscation_block(node, peer_port: int) -> dict | None:
         return None                      # a row from before the migration
     if not node["obfs_port"] or not node["obfs_key"]:
         return None
+    first, *others = [
+        {"endpoint": f"{a['ip']}:{node['obfs_port']}",
+         "tls_pin": a["tls_pin"], "tls_host": a["tls_host"]}
+        for a in _relay_addresses(node, account_id)]
     return {
         "kind": "relay2",
-        "endpoint": f"{node['public_ip']}:{node['obfs_port']}",
         "key": node["obfs_key"],
         # The relay forwards to the node's own loopback and nothing else.
         # Naming it here keeps the client from guessing, and keeps the
@@ -2051,8 +2101,9 @@ def _obfuscation_block(node, peer_port: int) -> dict | None:
         "target": f"127.0.0.1:{peer_port}",
         "mtu": WG_MTU_OBFUSCATED,
         # The same address answers HTTPS, for networks that block UDP.
-        "tls_pin": node["tls_pin"] or "",
-        "tls_host": node["tls_host"] or "",
+        **first,
+        # The same relay elsewhere, for when that address is blocked.
+        "others": others,
     }
 
 
@@ -2109,7 +2160,7 @@ def _single_hop_peer(conn, region: str):
     return node
 
 
-def _single_hop_response(mesh_ip: str, node,
+def _single_hop_response(mesh_ip: str, account_id: int, node,
                          psk: _PSK = _PSK()) -> WGRegisterResponse:
     v6 = bool(node["ipv6"]) if "ipv6" in node.keys() else False
     return WGRegisterResponse(
@@ -2134,7 +2185,8 @@ def _single_hop_response(mesh_ip: str, node,
         entry_node=node["id"],
         exit_node=node["id"],
         mtu=WG_MTU,
-        obfuscation=_obfuscation_block(node, _endpoint_port(node["endpoint"])),
+        obfuscation=_obfuscation_block(node, _endpoint_port(node["endpoint"]),
+                                       account_id),
         **psk.top(),
     )
 
@@ -2219,7 +2271,7 @@ def wg_register(
             # and reads /wg/forwards, so it never needs the pubkey.
             _assign_nodes(conn, device_id, [pair["exit"]["id"]])
             return _multihop_response(
-                mesh_ip, pair, _device_psk(conn, device_id, req))
+                mesh_ip, account["id"], pair, _device_psk(conn, device_id, req))
 
         # ------------- SINGLE-HOP (default) -------------
         # Re-registering single-hop retires any multi-hop pair, otherwise the
@@ -2229,7 +2281,7 @@ def wg_register(
         # Only the node actually carrying this device gets its key.
         _assign_nodes(conn, device_id, [node["id"]])
         return _single_hop_response(
-            mesh_ip, node, _device_psk(conn, device_id, req))
+            mesh_ip, account["id"], node, _device_psk(conn, device_id, req))
 
 
 class DeviceInfo(BaseModel):
@@ -2371,7 +2423,7 @@ def wg_rotate(
             # PSK has to be part of it, or the exit node, which still has one,
             # refuses every handshake.
             return _multihop_response(
-                device["mesh_ip"], pair,
+                device["mesh_ip"], account["id"], pair,
                 _device_psk(conn, device["id"], req))
 
         # No prior pair and no exit_region: fall back to single-hop.
@@ -2384,13 +2436,27 @@ def wg_rotate(
         node = _single_hop_peer(conn, req.region)
         _assign_nodes(conn, device["id"], [node["id"]])
         return _single_hop_response(
-            device["mesh_ip"], node,
+            device["mesh_ip"], account["id"], node,
             _device_psk(conn, device["id"], req))
 
 
 # ----------------------------------------------------------------------------
 # NODE PROVISIONING (ephemeral RAM-only nodes)
 # ----------------------------------------------------------------------------
+
+class RelayAddress(BaseModel):
+    """A spare address of a node, with its own certificate."""
+    ip: str = Field(..., max_length=15)
+    tls_pin: str = Field("", max_length=44)
+    tls_host: str = Field("", max_length=253, pattern=TLS_HOST)
+
+    _pin_ok = field_validator("tls_pin")(lambda cls, v: _validate_b64_32(v))
+
+    @field_validator("ip")
+    @classmethod
+    def _ip_ok(cls, v: str) -> str:
+        return str(ipaddress.IPv4Address(v))
+
 
 class NodeProvisionRequest(BaseModel):
     # _validate_wg_key and _validate_public_ip are the real gates (see the
@@ -2428,27 +2494,15 @@ class NodeProvisionRequest(BaseModel):
     obfs_key: str = ""
     # The relay's HTTPS path, and the key its pre-shared keys are sealed to.
     tls_pin: str = Field("", max_length=44)
-    tls_host: str = Field("", max_length=253,
-                          pattern=r"^([A-Za-z0-9_-]{1,63}(\.[A-Za-z0-9_-]{1,63})+)?$")
+    tls_host: str = Field("", max_length=253, pattern=TLS_HOST)
+    relays: list[RelayAddress] = Field(default_factory=list, max_length=16)
     kem_ek: str | None = Field(None, max_length=pq.EK_CHARS)
 
     _kem_ok = field_validator("kem_ek")(lambda cls, v: _validate_kem(v))
     _pubkey_ok = field_validator("pubkey")(lambda cls, v: _validate_wg_key(v))
     _public_ip_ok = field_validator("public_ip")(lambda cls, v: _validate_public_ip(v))
 
-    @field_validator("obfs_key", "tls_pin")
-    @classmethod
-    def _obfs_key_ok(cls, v: str) -> str:
-        v = (v or "").strip()
-        if not v:
-            return ""
-        try:
-            raw = base64.b64decode(v, validate=True)
-        except Exception:
-            raise ValueError("must be base64")
-        if len(raw) != 32:
-            raise ValueError("must decode to 32 bytes")
-        return v
+    _key_ok = field_validator("obfs_key", "tls_pin")(lambda cls, v: _validate_b64_32(v))
 
     @field_validator("obfs_port")
     @classmethod
@@ -2569,6 +2623,7 @@ def node_provision(req: NodeProvisionRequest, request: Request):
         node_psk = secrets.token_hex(32)
         psk_hash = hashlib.sha256(node_psk.encode()).hexdigest()
         endpoint = f"{req.public_ip}:{req.wg_port}"
+        spare = json.dumps([a.model_dump() for a in req.relays]) if req.relays else None
 
         if rejoin:
             node_id = prior["id"]
@@ -2577,12 +2632,12 @@ def node_provision(req: NodeProvisionRequest, request: Request):
                       SET pubkey = ?, endpoint = ?, role = ?, ipv6 = ?,
                           psk_hash = ?, last_heartbeat = ?, active = 1,
                           obfs_port = ?, obfs_key = ?, tls_pin = ?,
-                          tls_host = ?, kem_ek = ?
+                          tls_host = ?, kem_ek = ?, relay_ips = ?
                     WHERE id = ?""",
                 (req.pubkey, endpoint, req.role, 1 if req.ipv6 else 0,
                  psk_hash, now, req.obfs_port, req.obfs_key or None,
                  req.tls_pin or None, req.tls_host or None, req.kem_ek or None,
-                 node_id),
+                 spare, node_id),
             )
             # Its old peers pointed at a key that no longer exists. Clearing
             # the assignments makes the next /wg/register place those devices
@@ -2601,8 +2656,8 @@ def node_provision(req: NodeProvisionRequest, request: Request):
                 """INSERT INTO mesh_nodes
                      (id, hostname, pubkey, endpoint, region, role, public_ip,
                       ephemeral, psk_hash, last_heartbeat, active, ipv6,
-                      obfs_port, obfs_key, tls_pin, tls_host, kem_ek)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?, ?, ?, ?, ?, ?)""",
+                      obfs_port, obfs_key, tls_pin, tls_host, kem_ek, relay_ips)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     node_id, f"{node_id}.0trust",
                     req.pubkey, endpoint,
@@ -2610,7 +2665,7 @@ def node_provision(req: NodeProvisionRequest, request: Request):
                     psk_hash, now, 1 if req.ipv6 else 0,
                     req.obfs_port, req.obfs_key or None,
                     req.tls_pin or None, req.tls_host or None,
-                    req.kem_ek or None,
+                    req.kem_ek or None, spare,
                 ),
             )
 

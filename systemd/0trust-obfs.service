@@ -11,7 +11,7 @@ ConditionPathExists=/etc/0trust/obfs.env
 [Service]
 Type=exec
 EnvironmentFile=/etc/0trust/obfs.env
-ExecStart=/usr/local/bin/0trust-obfs --listen ${ZTV_OBFS_LISTEN} --wg-ports ${ZTV_OBFS_WG_PORTS} --hops ${ZTV_OBFS_HOPS} --control ${ZTV_OBFS_CONTROL}
+ExecStart=/usr/local/bin/0trust-obfs --listen ${ZTV_OBFS_LISTEN} --wg-ports ${ZTV_OBFS_WG_PORTS} --hops ${ZTV_OBFS_HOPS} --control ${ZTV_OBFS_CONTROL} --acme ${ZTV_OBFS_ACME}
 Restart=on-failure
 RestartSec=5s
 

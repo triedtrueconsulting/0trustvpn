@@ -70,8 +70,19 @@ object ObfsCrypto {
         private val nonce = ByteArray(12)
         private val head = ByteArray(HDR)
 
-        // The counter is the nonce and must never repeat for a session id.
+        // The counter is the nonce and must never repeat for a session id. It
+        // follows the clock, so the node can refuse a recorded packet.
         private var ctr = System.currentTimeMillis() * 1_000_000L
+
+        /** Move the counter up to the clock. */
+        fun touch() { ctr = maxOf(ctr, System.currentTimeMillis() * 1_000_000L) }
+
+        // What was opened: the highest counter, and how many packets. The
+        // other end counts up by one each time, so the difference is loss.
+        @Volatile var top = 0L
+            private set
+        @Volatile var opened = 0L
+            private set
 
         private fun bodyFor(ctr: Long): Cipher {
             ByteBuffer.wrap(nonce).putLong(4, ctr)
@@ -105,11 +116,14 @@ object ObfsCrypto {
             hdr.doFinal(buf, 0, HDR, head, 0)
             val h = ByteBuffer.wrap(head)
             if (h.getLong() != sid) return -1
+            val c = h.getLong()
             val inner = try {
-                bodyFor(h.getLong()).doFinal(buf, HDR, len - HDR, buf, HDR)
+                bodyFor(c).doFinal(buf, HDR, len - HDR, buf, HDR)
             } catch (e: GeneralSecurityException) {
                 return -1
             }
+            opened += 1
+            top = maxOf(top, c)
             val n = u16(buf, HDR + 3)
             return if (INNER + n > inner) -1 else (n shl 8) or buf[HDR].toInt()
         }

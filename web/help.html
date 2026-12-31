@@ -527,21 +527,30 @@
     <p>
       It works two ways and picks by itself. The fast one is UDP with every
       byte encrypted, so there is no pattern to match. If the network blocks
-      UDP, as some hotels and offices do, the tunnel moves to an HTTPS
-      connection on port 443, the same port as any website. That one is
-      slower. <code>0trust status</code> shows which is in use.
+      UDP or slows it down, the tunnel moves to an HTTPS connection on port
+      443, the same port as any website. That one can be slower.
+      <code>0trust status</code> shows which is in use.
+    </p>
+    <p>
+      <strong>Maximum stealth</strong> is a second switch, off by default. It
+      uses only HTTPS, makes every packet the same size, and does not connect
+      at all where stealth is not available. It uses more data. Turn it on
+      with the switch or <code>sudo 0trust connect --max-stealth</code>.
     </p>
     <p id="dpi-availability" hidden></p>
     <p>
-      Three things it does <em>not</em> do. It does not hide the address you
+      Four things it does <em>not</em> do. It does not hide the first time you
+      sign in: until the app has connected once, your network can see that it
+      contacts 0trustvpn.com. It does not hide the address you
       are connected to, so a network that keeps a list of VPN servers and has
       ours on it can still block us. It does not get through a network that
       opens HTTPS connections to inspect them, or that allows only sites on a
-      list. And it does not disguise how much you send, or when.
+      list. And it does not disguise how much you send, or when, with maximum
+      stealth on either.
     </p>
     <p>
-      If a server does not offer it, the app says so and connects you
-      normally. On iPhone there is no 0trustvpn app yet, and the official
+      If a server does not offer stealth, the app says so and connects you
+      normally, unless maximum stealth is on. On iPhone there is no 0trustvpn app yet, and the official
       WireGuard app you use instead speaks plain WireGuard, so a filter can
       recognize it. The same goes for any configuration you export as a QR
       code. On Android 8 and 9 only the UDP way works.

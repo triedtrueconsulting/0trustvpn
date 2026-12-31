@@ -29,13 +29,25 @@ type Result struct {
 	// false whenever the customer asked and could not have it, which is a
 	// normal outcome and must be reported as such.
 	Active bool
-	// Server is the node address the relay talks to, when Active.
-	Server netip.Addr
+	// Servers are the node addresses the relay may talk to, when Active.
+	Servers []netip.Addr
+	// Err is set when connecting would break a promise: maximum stealth is on
+	// and this node cannot give it. The caller must not bring a tunnel up.
+	Err error
 	// Notes are lines to show the user. They exist because every "we could
 	// not do what you asked" path here has to be visible: silently
 	// connecting directly when someone has stealth on would leave
 	// them believing their traffic is unrecognizable when it is not.
 	Notes []string
+}
+
+// Client is the way this device talks to the control plane.
+func Client(st *config.State) *api.Client {
+	c := api.New(st.APIBase, st.Token, st.Relays...)
+	if st.Obfuscate && !wg.IsUp() {
+		c.RelaysFirst(st.MaxStealth)
+	}
+	return c
 }
 
 // Apply stops any relay left from a previous connection, starts a new one if
@@ -58,6 +70,10 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 		return res
 	}
 	if resp.Obfuscation == nil {
+		if st.MaxStealth {
+			res.Err = errNoMax("this node does not run a relay")
+			return res
+		}
 		res.Notes = append(res.Notes,
 			"stealth is on, but this node does not run a relay",
 			"connecting directly — the tunnel is encrypted as always, but on",
@@ -67,6 +83,10 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 
 	ob := resp.Obfuscation
 	direct := func(why string) Result {
+		if st.MaxStealth {
+			res.Err = errNoMax(why)
+			return res
+		}
 		res.Notes = append(res.Notes, why+" — connecting directly, which is recognizable as WireGuard")
 		return res
 	}
@@ -91,7 +111,20 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 	if err != nil {
 		return direct(fmt.Sprintf("no free loopback port for the relay (%v)", err))
 	}
-	pid, err := obfs.Spawn(port, obfs.Hop{Endpoint: ob.Endpoint, Port: tgt.Port()})
+	if st.MaxStealth && ob.Pin == "" {
+		return direct("this node has no HTTPS path")
+	}
+	servers := []netip.Addr{server.Addr()}
+	var others []obfs.Endpoint
+	for _, o := range ob.Others {
+		if a, err := netip.ParseAddrPort(o.Addr); err == nil && a.Addr().Is4() {
+			o.Key = ob.Key
+			others = append(others, o)
+			servers = append(servers, a.Addr())
+		}
+	}
+	pid, err := obfs.Spawn(port, obfs.Hop{Endpoint: ob.Endpoint, Port: tgt.Port(),
+		Others: others, Max: st.MaxStealth})
 	if err != nil {
 		return direct(fmt.Sprintf("could not start the relay (%v)", err))
 	}
@@ -109,13 +142,13 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 	}
 
 	res.Active = true
-	res.Server = server.Addr()
+	res.Servers = servers
 	res.MTU = ob.MTU
 	if res.MTU <= 0 {
 		res.MTU = resp.MTU
 	}
 	res.Notes = append(res.Notes,
-		"stealth ON — a filter cannot tell that this is WireGuard",
+		onLine(st.MaxStealth),
 		"it does not hide that you are talking to "+server.Addr().String()+", or how much")
 	if runtime.GOOS == "windows" {
 		res.Notes = append(res.Notes,
@@ -123,6 +156,18 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 			"To have that instead: 0trust connect --kill-switch")
 	}
 	return res
+}
+
+func errNoMax(why string) error {
+	return fmt.Errorf("maximum stealth is on, and %s. Nothing was connected.\n"+
+		"  Try another region, or go back to normal stealth: 0trust connect --stealth", why)
+}
+
+func onLine(max bool) string {
+	if max {
+		return "maximum stealth ON — HTTPS only, every packet the same size, and slower"
+	}
+	return "stealth ON — a filter cannot tell that this is WireGuard"
 }
 
 // Config renders the WireGuard config for a connection Apply has decided on.
@@ -133,7 +178,7 @@ func Apply(st *config.State, resp *api.RegisterResp) Result {
 func Config(st *config.State, resp *api.RegisterResp, tr Result) string {
 	opts := wg.OptionsFor(st.KillSwitch, EffectiveMTU(tr.MTU, st.MTUOverride))
 	if tr.Active {
-		opts = append(opts, wg.WithRelay(tr.Server))
+		opts = append(opts, wg.WithRelay(tr.Servers...))
 	}
 	return wg.BuildConfigDual(st.PrivateKey, resp.InterfaceIP, resp.InterfaceIP6,
 		resp.DNS, resp.Peers, opts...)
@@ -189,7 +234,10 @@ func Describe(st *config.State) string {
 		case "udp":
 			return "stealth, over sealed UDP (" + st.RelayServer + ")"
 		case "https":
-			return "stealth, over HTTPS because UDP does not get through here (" + st.RelayServer + ")"
+			if st.MaxStealth {
+				return "maximum stealth, over HTTPS (" + st.RelayServer + ")"
+			}
+			return "stealth, over HTTPS because UDP does not get through well here (" + st.RelayServer + ")"
 		}
 		return "stealth, but no way through to " + st.RelayServer + " yet"
 	case st.RelayActive:
@@ -210,6 +258,9 @@ func Short(st *config.State) string {
 		case "udp":
 			return "stealth"
 		case "https":
+			if st.MaxStealth {
+				return "maximum stealth"
+			}
 			return "stealth over HTTPS"
 		}
 		return "stealth, searching"

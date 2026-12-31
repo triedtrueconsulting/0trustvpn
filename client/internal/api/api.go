@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -45,58 +46,111 @@ var Transport http.RoundTripper = func() http.RoundTripper {
 	return t
 }()
 
-// viaRelays tries the control plane directly, and if that connection cannot
-// be made, through a node. Some networks block a VPN's website long before
-// they find its servers, and without the website there is no connecting.
-type viaRelays struct{ relays []obfs.Endpoint }
+// viaRelays reaches the control plane directly or through a node, whichever
+// is right to try first.
+//
+// Directly, the network sees the service's name, twice: in the DNS lookup and
+// in the TLS greeting. That is all a filter needs, and it comes before there
+// is a tunnel to hide it. So while the tunnel is down a customer with stealth
+// on goes through a node they used before. With the tunnel up the direct way
+// is inside it. Whichever fails to connect, the other is tried, except that
+// maximum stealth never goes direct.
+type viaRelays struct {
+	relays      []obfs.Endpoint
+	first, only bool
+}
+
+// errSent marks a request that went out and may have been acted on. Asking
+// again could open a second invoice.
+type errSent struct{ error }
+
+func (e errSent) Unwrap() error { return e.error }
 
 func (v viaRelays) RoundTrip(req *http.Request) (*http.Response, error) {
-	var sent atomic.Bool
-	trace := &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }}
-	resp, err := Transport.RoundTrip(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
-	// Once a request has gone out it may have been acted on, and asking again
-	// could open a second invoice. And only HTTPS goes through a node: the
-	// node must not be able to read the account token.
-	if err == nil || sent.Load() || req.URL.Scheme != "https" {
-		return resp, err
+	relays := v.relays
+	// Only HTTPS goes through a node: it must not be able to read the token.
+	if req.URL.Scheme != "https" {
+		relays = nil
 	}
-	for _, ep := range v.relays {
+	var direct error
+	if !v.first || len(relays) == 0 {
+		var resp *http.Response
+		if resp, direct = attempt(req, Transport); direct == nil || isSent(direct) {
+			return resp, direct
+		}
+	} else if len(relays) > 2 {
+		// The direct way has to get its turn before the request times out.
+		relays = relays[:2]
+	}
+	for _, ep := range relays {
 		if req.Context().Err() != nil {
 			break
-		}
-		again := req.Clone(req.Context())
-		if req.GetBody != nil {
-			body, berr := req.GetBody()
-			if berr != nil {
-				break
-			}
-			again.Body = body
 		}
 		t := Transport.(*http.Transport).Clone()
 		t.Proxy = nil
 		t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			return obfs.DialControl(ctx, ep)
 		}
-		if r, rerr := t.RoundTrip(again); rerr == nil {
-			return r, nil
+		if resp, err := attempt(req, t); err == nil || isSent(err) {
+			return resp, err
 		}
 	}
-	return nil, err
+	switch {
+	case direct != nil:
+		return nil, direct
+	case v.only:
+		return nil, errors.New("no node you used before answers, and with maximum stealth on " +
+			"the app does not contact the service directly, because the network would see its name")
+	}
+	return attempt(req, Transport)
+}
+
+func isSent(err error) bool {
+	var s errSent
+	return errors.As(err, &s)
+}
+
+func attempt(req *http.Request, t http.RoundTripper) (*http.Response, error) {
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }}
+	again := req.Clone(httptrace.WithClientTrace(req.Context(), trace))
+	if req.GetBody != nil {
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		again.Body = body
+	}
+	resp, err := t.RoundTrip(again)
+	if err != nil && sent.Load() {
+		return nil, errSent{err}
+	}
+	return resp, err
 }
 
 // New makes a client. relays are nodes to go through if the control plane
-// cannot be reached directly.
+// cannot be reached directly. See also RelaysFirst.
 func New(baseURL, token string, relays ...obfs.Endpoint) *Client {
 	return &Client{
 		BaseURL: baseURL,
 		Token:   token,
 		HTTP: &http.Client{
 			Timeout:   30 * time.Second,
-			Transport: viaRelays{relays},
+			Transport: viaRelays{relays: relays},
 		},
 	}
+}
+
+// RelaysFirst makes the client go through a node before it tries directly, or
+// with only set, instead of trying directly. It does nothing when no node is
+// known yet, as on the first connection a device ever makes.
+func (c *Client) RelaysFirst(only bool) *Client {
+	v := c.HTTP.Transport.(viaRelays)
+	v.first, v.only = true, only
+	c.HTTP.Transport = v
+	return c
 }
 
 func (c *Client) do(method, path string, body, out any) error {
@@ -353,6 +407,8 @@ type Obfuscation struct {
 	obfs.Endpoint
 	Target string `json:"target"` // what the relay forwards to, on its loopback
 	MTU    int    `json:"mtu"`    // interface MTU to use with this transport
+	// The same node at other addresses, for when this one is blocked.
+	Others []obfs.Endpoint `json:"others"`
 }
 
 // --- Calls ---

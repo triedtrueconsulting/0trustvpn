@@ -20,12 +20,15 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,7 +39,7 @@ import (
 
 func main() {
 	var (
-		listen   = flag.String("listen", ":443", "address to listen on, for UDP and TCP")
+		listen   = flag.String("listen", ":443", "comma-separated addresses to listen on, for UDP and TCP")
 		ports    = flag.String("wg-ports", "", "comma-separated local WireGuard ports to forward to, e.g. 51820,52000-52099")
 		hops     = flag.String("hops", "", "file naming the exit for each entry port, kept by meshd")
 		control  = flag.String("control", "", "host:port of the control plane, reachable through this node; empty for not")
@@ -45,6 +48,8 @@ func main() {
 		newCert  = flag.String("new-cert", "", "print the pin and the certificate for this name or address, and exit")
 		newKEM   = flag.Bool("new-kem", false, "print a fresh ML-KEM public key and seed, and exit")
 		openPSKs = flag.Bool("open-psks", false, "read a box of pre-shared keys on stdin, print them, and exit")
+		acmeFor  = flag.String("acme", "", "comma-separated names to get a public certificate for; each must lead to one of the addresses")
+		acmeDir  = flag.String("acme-dir", cmp.Or(os.Getenv("ZTV_ACME_DIR"), obfs.LetsEncrypt), "the certificate authority")
 		version  = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -103,20 +108,59 @@ func main() {
 
 	// Say what is actually running, so that an operator who believes a path
 	// is on and is wrong can tell from the journal.
-	errs := make(chan error, 2)
-	https := "no HTTPS (ZTV_OBFS_TLS is empty)"
-	if blob := os.Getenv("ZTV_OBFS_TLS"); blob != "" {
+	addrs := splitList(*listen)
+	var certs []*obfs.Certificate
+	for _, blob := range splitList(os.Getenv("ZTV_OBFS_TLS")) {
 		cert, err := obfs.ParseCertificate(blob)
 		if err != nil {
 			log.Fatal(err)
 		}
-		https = "HTTPS on tcp"
-		go func() { errs <- srv.ServeHTTPS(*listen, cert, *control) }()
+		certs = append(certs, cert)
 	}
-	go func() { errs <- srv.ListenAndServe(*listen, runtime.GOMAXPROCS(0)) }()
+	https := "no HTTPS (ZTV_OBFS_TLS is empty)"
+	if len(certs) > 0 {
+		if len(certs) != len(addrs) {
+			log.Fatalf("%d address(es) and %d certificate(s); they have to match", len(addrs), len(certs))
+		}
+		https = "HTTPS on tcp"
+	}
+	errs := make(chan error, 2*len(addrs))
+	readers := runtime.GOMAXPROCS(0)
+	if len(addrs) > 1 {
+		readers = max(1, readers/2)
+	}
+	for i, a := range addrs {
+		if len(certs) > 0 {
+			go func() { errs <- srv.ServeHTTPS(a, certs[i], *control) }()
+		}
+		go func() { errs <- srv.ListenAndServe(a, readers) }()
+	}
+	for _, name := range splitList(*acmeFor) {
+		if c := certFor(name, addrs, certs); c != nil {
+			go c.KeepPublic(name, *acmeDir)
+		} else {
+			log.Printf("%s does not lead to this node, so it gets no public certificate", name)
+		}
+	}
 	log.Printf("listening on %s, sealed UDP and %s, forwarding to %d local port(s), idle %s",
 		*listen, https, len(allowed), *idle)
 	log.Fatal(<-errs)
+}
+
+func splitList(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' })
+}
+
+// certFor finds the certificate of the address a name leads to.
+func certFor(name string, addrs []string, certs []*obfs.Certificate) *obfs.Certificate {
+	ips, _ := net.LookupHost(name)
+	for i := range certs {
+		host, _, _ := net.SplitHostPort(addrs[i])
+		if slices.Contains(ips, host) || (len(certs) == 1 && len(ips) > 0) {
+			return certs[i]
+		}
+	}
+	return nil
 }
 
 // parsePorts turns "51820,52000-52099" into a list.

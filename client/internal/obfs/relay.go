@@ -33,27 +33,25 @@ type Relay struct {
 	// capture them. See wg.RelayMark.
 	Mark int
 
-	ep   Endpoint
-	port uint16
+	hop  Hop
 	down *net.UDPConn
 	link *Link
 	peer atomic.Pointer[netip.AddrPort] // where WireGuard talks to us from
 	done atomic.Bool
 }
 
-// NewRelay prepares a relay to ep. port is the WireGuard port on the node,
-// published by the control plane.
-func NewRelay(ep Endpoint, port uint16) (*Relay, error) {
-	if _, err := ParseKey(ep.Key); err != nil {
+// NewRelay prepares a relay to a node.
+func NewRelay(hop Hop) (*Relay, error) {
+	if _, err := ParseKey(hop.Key); err != nil {
 		return nil, err
 	}
-	if _, err := parseAddr(ep.Addr); err != nil {
+	if _, err := parseAddr(hop.Addr); err != nil {
 		return nil, err
 	}
-	if port == 0 {
+	if hop.Port == 0 {
 		return nil, fmt.Errorf("obfs: no forwarding port")
 	}
-	return &Relay{ep: ep, port: port}, nil
+	return &Relay{hop: hop}, nil
 }
 
 // Start binds the loopback socket and begins carrying traffic.
@@ -66,7 +64,7 @@ func (r *Relay) Start() error {
 	down.SetWriteBuffer(4 << 20)
 	r.down = down
 	r.Local = down.LocalAddr().(*net.UDPAddr).AddrPort()
-	r.link, err = NewLink(r.ep, r.port, r.Mark, func(buf []byte, n int) {
+	r.link, err = NewLink(r.hop, r.Mark, func(buf []byte, n int) {
 		if p := r.peer.Load(); p != nil {
 			down.WriteToUDPAddrPort(buf[Headroom:Headroom+n], *p)
 		}

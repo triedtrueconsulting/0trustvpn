@@ -15,6 +15,7 @@ package wg
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -68,8 +69,59 @@ func Up() error {
 	if _, err := os.Stat(cfg); err != nil {
 		return fmt.Errorf("config %s not found — run `0trust connect` first", cfg)
 	}
-	_, err = run(exe, "/installtunnelservice", cfg)
-	return err
+	// Before the tunnel, so that no lookup slips out while it comes up.
+	if err := claimDNS(cfg); err != nil {
+		return err
+	}
+	if _, err = run(exe, "/installtunnelservice", cfg); err != nil {
+		return errors.Join(err, releaseDNS())
+	}
+	return nil
+}
+
+// claimDNS sends every name lookup to the tunnel's resolver.
+//
+// Setting the resolver on the tunnel's interface is not enough on Windows,
+// which asks the resolvers of its other interfaces as well and takes the first
+// answer. WireGuard's service prevents that only when the tunnel claims every
+// address, and a tunnel with stealth leaves out the node's own. So the local
+// network could see each name a customer looked up. A policy rule for "." is
+// how Windows is told that one resolver is for everything. With the tunnel
+// down but not disconnected, lookups then fail instead of leaking.
+func claimDNS(cfg string) error {
+	raw, err := os.ReadFile(cfg)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(string(raw), "0.0.0.0/0") {
+		return nil // the service does it
+	}
+	servers := dnsServers(string(raw))
+	if len(servers) == 0 {
+		return nil
+	}
+	_, err = powershell(dropDNSRule + `Add-DnsClientNrptRule -Namespace '.' -Comment '0trust' -NameServers ` +
+		"'" + strings.Join(servers, "','") + "'; Clear-DnsClientCache")
+	if err != nil {
+		return fmt.Errorf("could not send name lookups through the tunnel: %w", err)
+	}
+	return nil
+}
+
+// releaseDNS takes the rule away again. Without that the machine would have
+// no names at all once the tunnel is gone.
+func releaseDNS() error {
+	if _, err := powershell(dropDNSRule + "Clear-DnsClientCache"); err != nil {
+		return fmt.Errorf("could not give name lookups back to Windows: %w", err)
+	}
+	return nil
+}
+
+const dropDNSRule = `$ErrorActionPreference='Stop'; Get-DnsClientNrptRule | ` +
+	`Where-Object Comment -eq '0trust' | Remove-DnsClientNrptRule -Force; `
+
+func powershell(script string) (string, error) {
+	return run("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
 }
 
 // replacePeers is never reached on Windows: hotSwappable says no, because the
@@ -81,7 +133,7 @@ func replacePeers(string) error {
 // Down uninstalls the tunnel service.
 func Down() error {
 	if !IsUp() {
-		return nil
+		return releaseDNS() // left behind by a tunnel that died on its own
 	}
 	exe, err := ensureWireguardExe()
 	if err != nil {
@@ -95,7 +147,7 @@ func Down() error {
 	for i := 0; i < 40 && serviceExists(); i++ {
 		time.Sleep(250 * time.Millisecond)
 	}
-	return nil
+	return releaseDNS()
 }
 
 func serviceExists() bool {

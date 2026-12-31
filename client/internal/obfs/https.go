@@ -36,8 +36,8 @@ import (
 // On the wire it is a TLS 1.3 connection to TCP 443 opened with Chrome's
 // handshake, agreed with ML-KEM as well as X25519. Inside, the client asks for
 // a protocol upgrade the way a WebSocket page does and proves it holds the
-// node's key. Anyone who does not prove it gets a small web page, so a prober
-// that connects to check finds a web server.
+// node's key. Anyone who does not prove it is talking to a web server that was
+// installed and never set up, see decoy.go.
 //
 // The certificate is self-signed and the client accepts exactly that one, by
 // the fingerprint the control plane published. TLS 1.3 encrypts it, so a
@@ -50,6 +50,7 @@ const Mark = 51880
 // What an upgraded connection carries.
 const (
 	modeDatagrams = "d"
+	modeMax       = "m" // datagrams, every one padded to the same size
 	modeControl   = "c" // a byte stream to the control plane and nowhere else
 )
 
@@ -118,8 +119,7 @@ func NewCertificate(host string) (pin, blob string, err error) {
 	return Pin(cert), base64.StdEncoding.EncodeToString(p), nil
 }
 
-// ParseCertificate reads what NewCertificate wrote.
-func ParseCertificate(blob string) (tls.Certificate, error) {
+func parseKeyPair(blob string) (tls.Certificate, error) {
 	p, err := base64.StdEncoding.DecodeString(strings.TrimSpace(blob))
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("obfs: certificate is not base64: %w", err)
@@ -236,10 +236,16 @@ func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 
 const frameLen = 7 // type, port, payload length, padding length
 
-const (
-	pingEvery = 15 * time.Second
-	streamTTL = 40 * time.Second // nothing at all heard for this long: dead
-)
+const streamTTL = 40 * time.Second // nothing at all heard for this long: dead
+
+// pingAfter is when to ask next whether the far end is there. Not at a steady
+// beat, which would show from outside.
+func (s *stream) pingAfter() time.Duration {
+	if s.max {
+		return 500*time.Millisecond + mrand.N(4*time.Second)
+	}
+	return 8*time.Second + mrand.N(10*time.Second)
+}
 
 // stream carries datagrams over one upgraded connection.
 //
@@ -253,14 +259,15 @@ type stream struct {
 	out  chan *[]byte
 	done chan struct{}
 	once sync.Once
+	max  bool // pad everything to full size
 }
 
 const streamQueue = 512
 
 var framePool = sync.Pool{New: func() any { b := make([]byte, 0, 2048); return &b }}
 
-func newStream(c net.Conn, r *bufio.Reader) *stream {
-	s := &stream{conn: c, r: r, out: make(chan *[]byte, streamQueue), done: make(chan struct{})}
+func newStream(c net.Conn, r *bufio.Reader, max bool) *stream {
+	s := &stream{conn: c, r: r, max: max, out: make(chan *[]byte, streamQueue), done: make(chan struct{})}
 	go s.writeLoop()
 	return s
 }
@@ -285,6 +292,9 @@ func (s *stream) closed() bool {
 
 func (s *stream) send(typ byte, port uint16, payload []byte) {
 	pad := padFor(payload)
+	if s.max {
+		pad = max(0, fullPacket-len(payload))
+	}
 	p := framePool.Get().(*[]byte)
 	f := (*p)[:0]
 	f = append(f, typ)
@@ -301,13 +311,13 @@ func (s *stream) send(typ byte, port uint16, payload []byte) {
 	}
 }
 
-var zeros [1024]byte
+var zeros [fullPacket]byte
 
 func (s *stream) writeLoop() {
 	defer s.close()
 	// One TLS record's worth. Everything already waiting goes out together.
 	buf := make([]byte, 0, 16<<10)
-	ping := time.NewTicker(pingEvery)
+	ping := time.NewTimer(s.pingAfter())
 	defer ping.Stop()
 	for {
 		var f *[]byte
@@ -316,6 +326,7 @@ func (s *stream) writeLoop() {
 			return
 		case <-ping.C:
 			s.send(typeProbe, 0, nil)
+			ping.Reset(s.pingAfter())
 			continue
 		case f = <-s.out:
 		}
@@ -374,85 +385,8 @@ func (s *stream) readLoop(recv func(port uint16, buf []byte, n int)) {
 // maxStreams bounds open TCP connections the way MaxFlows bounds UDP ones.
 const maxStreams = 6000
 
-// ServeHTTPS answers TCP connections on addr until the listener fails.
-// control is where modeControl connections go, "" for nowhere.
-func (s *Server) ServeHTTPS(addr string, cert tls.Certificate, control string) error {
-	lc := net.ListenConfig{}
-	l, err := lc.Listen(context.Background(), "tcp", addr)
-	if err != nil {
-		return fmt.Errorf("obfs: listen: %w", err)
-	}
-	return s.serveHTTPS(l, cert, control)
-}
-
-func (s *Server) serveHTTPS(l net.Listener, cert tls.Certificate, control string) error {
-	s.mu.Lock()
-	s.tcp = l
-	s.mu.Unlock()
-	srv := &http.Server{
-		Handler:           s.handler(control),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    16 << 10,
-		ErrorLog:          discardLog, // strangers must not be able to fill the journal
-		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS13, // below it the certificate is sent in clear
-			// HTTP/2 connections cannot be upgraded.
-			NextProtos:       []string{"http/1.1"},
-			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
-		},
-		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
-	}
-	return srv.ServeTLS(&limitListener{Listener: l, sem: make(chan struct{}, maxStreams)}, "", "")
-}
-
-const page = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Home</title></head>
-<body><h1>It works</h1><p>There is no content here yet.</p></body></html>
-`
-
-func (s *Server) handler(control string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mode := r.Header.Get("X-Mode")
-		c, err := r.Cookie(cookieName)
-		if err != nil || (mode != modeDatagrams && (mode != modeControl || control == "")) ||
-			!tokenOK(s.key, mode, c.Value) {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			if r.URL.Path != "/" {
-				http.NotFound(w, r)
-				return
-			}
-			io.WriteString(w, page)
-			return
-		}
-		h, ok := w.(http.Hijacker)
-		if !ok {
-			return
-		}
-		conn, rw, err := h.Hijack()
-		if err != nil {
-			return
-		}
-		conn.SetDeadline(time.Now().Add(10 * time.Second))
-		if _, err := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
-			conn.Close()
-			return
-		}
-		conn.SetDeadline(time.Time{})
-		if mode == modeControl {
-			spliceControl(conn, rw.Reader, control)
-			return
-		}
-		if t, ok := conn.(*tls.Conn); ok {
-			tuneTCP(t.NetConn())
-		}
-		s.serveStream(conn, rw.Reader)
-	})
-}
-
-func (s *Server) serveStream(conn net.Conn, r *bufio.Reader) {
-	st := newStream(conn, bufio.NewReaderSize(r, 64<<10))
+func (s *Server) serveStream(conn net.Conn, r *bufio.Reader, max bool) {
+	st := newStream(conn, r, max)
 	f := s.newFlow(func(buf []byte, n int) {
 		st.send(typeData, 0, buf[Headroom:Headroom+n])
 	})
@@ -483,31 +417,6 @@ func spliceControl(conn net.Conn, r io.Reader, control string) {
 	io.Copy(conn, io.LimitReader(up, 4<<20))
 }
 
-type limitListener struct {
-	net.Listener
-	sem chan struct{}
-}
-
-func (l *limitListener) Accept() (net.Conn, error) {
-	l.sem <- struct{}{}
-	c, err := l.Listener.Accept()
-	if err != nil {
-		<-l.sem
-		return nil, err
-	}
-	return &limitConn{Conn: c, release: sync.OnceFunc(func() { <-l.sem })}, nil
-}
-
-type limitConn struct {
-	net.Conn
-	release func()
-}
-
-func (c *limitConn) Close() error {
-	defer c.release()
-	return c.Conn.Close()
-}
-
 // parseAddr is netip.ParseAddrPort for an address that must be literal.
 func parseAddr(s string) (netip.AddrPort, error) {
 	a, err := netip.ParseAddrPort(s)
@@ -518,9 +427,6 @@ func parseAddr(s string) (netip.AddrPort, error) {
 }
 
 func unwrapTCP(c net.Conn) (*net.TCPConn, bool) {
-	if l, ok := c.(*limitConn); ok {
-		c = l.Conn
-	}
 	t, ok := c.(*net.TCPConn)
 	return t, ok
 }

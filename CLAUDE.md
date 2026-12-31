@@ -498,12 +498,24 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   `client/internal/obfs` is one implementation for the client, the node
   (`0trust-obfs`) and the link between two nodes. Sealed UDP is tried first:
   no constant byte, handshakes padded. HTTPS on TCP takes over when UDP gets
-  no answer or goes quiet, and UDP is retried from there (`link.go`). Nodes
+  no answer, goes quiet or loses packets (`lossMeter`, downloads only), and
+  UDP is retried from there (`link.go`). Nodes
   run it on 443 UDP and TCP; plain WireGuard, for the official app and
   exported configs, is on 51820. "obfuscate" survives in names on the wire and
   in state files; customers read "stealth".
-  **A stranger who connects must find a dull web server**, and one who sends
-  or replays UDP must find nothing. A probe is answered once.
+  **A stranger who connects must find a fresh nginx** (`decoy.go` writes its
+  answers byte for byte; Go's own HTTP server would give itself away), and one
+  who sends or replays UDP must find nothing. The packet counter follows the
+  clock, which is how a relay that restarted still refuses a recording.
+  **Maximum stealth is HTTPS only, one packet size, and never direct**: it
+  returns `Result.Err` instead of falling back. `--stealth` is the normal kind.
+  **A node may have spare addresses** (`relay_ips`), each with its own key, pin
+  and name, so two of them cannot be tied together. An account sees two and the
+  main one, the same ones every time: never publish the list. Everything that
+  keeps the relay out of the tunnel must cover all of them.
+  **With stealth on the client calls the control plane through a node first**
+  (`RelaysFirst`). The first contact ever is direct and shows our name; copy
+  must not promise otherwise.
   **The relay must never become an open proxy.** Every customer on a node
   holds the same key. A packet names a port, never an address; the ports are
   the node's own, entry ports lead where meshd's `hops.json` says, and the one
@@ -524,7 +536,10 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   healthy.
   **On Windows the kill switch and stealth exclude each other.** WireGuard's
   service only blocks when the tunnel claims every address, and a relayed one
-  cannot. An explicit kill switch wins over default stealth.
+  cannot. An explicit kill switch wins over default stealth. The same gap let
+  Windows ask the local network's resolver, so `claimDNS` adds an NRPT rule
+  for `.` before the tunnel and `releaseDNS` removes it after. A disconnect
+  that leaves the rule leaves the customer without DNS.
   What it does not give, stated in `docs/DEPLOY.md` with `test_node.py`
   checking: authentication, traffic-analysis resistance, a way around a
   blocked address or an inspecting proxy, or anything for the official

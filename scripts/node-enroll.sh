@@ -59,6 +59,7 @@ WG_PORT="${WG_PORT:-51820}"
 # the control plane then does not offer it, and clients connect as plain
 # WireGuard, which any filter recognizes.
 OBFS_PORT="${OBFS_PORT:-0}"
+EXTRA_IPS="${EXTRA_IPS:-}"
 RELAY_BIN="${ZTV_RELAY_BIN:-/usr/local/bin/0trust-obfs}"
 CONTROL_URL="${CONTROL_URL%/}"
 
@@ -118,31 +119,78 @@ if [[ -z "$PUBLIC_IP" ]]; then
 fi
 [[ -n "$PUBLIC_IP" ]] || die "could not determine this box's public IPv4"
 
-# --- 2b. the relay's HTTPS side ---------------------------------------------
-# The certificate, and the name a client asks for when it connects. That name
-# crosses the network in clear, so it has to be one that fits this address:
-# the name the hosting provider gave it, if it leads back here. Never ours. A
-# name that says VPN would be all a filter needs. With none, clients ask for
-# no name, as they do for any bare address.
-if [[ "$OBFS_PORT" != "0" ]]; then
-    TLS_HOST="${STEALTH_HOST:-}"
-    [[ -n "$TLS_HOST" ]] || TLS_HOST="$(timeout 10 python3 - "$PUBLIC_IP" <<'PY' 2>/dev/null || true
+# --- 2b. the relay's addresses ----------------------------------------------
+# The main one, and any spare ones the operator rented. Stealth customers are
+# sent to the spare ones: the main one also carries plain WireGuard for the
+# official app, and is the first to get noticed and blocked.
+#
+# Each has its own certificate and its own name. That name crosses the network
+# in clear when a client connects, so it has to be one that fits the address:
+# the operator's, if one of theirs leads there, or else what the hosting
+# provider calls it, if that leads back and does not say VPN, which would be
+# all a filter needs. With none, clients ask for no name, as they do for any
+# bare address.
+name_for() {
+    timeout 10 python3 - "$1" "${STEALTH_HOST:-}" <<'PY' 2>/dev/null || true
 import re, socket, sys
-ip = sys.argv[1]
+ip, ours = sys.argv[1], sys.argv[2].replace(",", " ").split()
+def leads_here(name):
+    try:
+        return ip in socket.gethostbyname_ex(name)[2]
+    except OSError:
+        return False
+for name in ours:
+    if leads_here(name):
+        print(name)
+        sys.exit()
 name = socket.gethostbyaddr(ip)[0].rstrip(".").lower()
-if ("." in name and re.fullmatch(r"[a-z0-9_-]{1,63}(\.[a-z0-9_-]{1,63})+", name)
+if (re.fullmatch(r"[a-z0-9_-]{1,63}(\.[a-z0-9_-]{1,63})+", name)
         and not re.search(r"0trust|vpn|wireguard|proxy|localdomain", name)
-        and ip in socket.gethostbyname_ex(name)[2]):
+        and leads_here(name)):
     print(name)
 PY
-    )"
+}
+
+RELAYS="" LISTEN="0.0.0.0:$OBFS_PORT"
+if [[ "$OBFS_PORT" != "0" ]]; then
+    TLS_HOST="$(name_for "$PUBLIC_IP")"
     if [[ "$KEEP" == 1 ]]; then
         TLS_PIN="$(sed -n 's/^ZTV_OBFS_PIN=//p' "$CONF_DIR/obfs.env" 2>/dev/null || true)"
         TLS_CERT="$(sed -n 's/^ZTV_OBFS_TLS=//p' "$CONF_DIR/obfs.env" 2>/dev/null || true)"
+        KEPT_FOR="$(sed -n 's/^ZTV_OBFS_SPARE=//p' "$CONF_DIR/obfs.env" 2>/dev/null || true)"
+        [[ "$KEPT_FOR" == "${EXTRA_IPS:-}" ]] || TLS_PIN=""
     fi
     if [[ -z "$TLS_PIN" || -z "$TLS_CERT" ]]; then
-        read -r TLS_PIN TLS_CERT <<<"$("$RELAY_BIN" -new-cert "${TLS_HOST:-$PUBLIC_IP}")" \
-            || die "could not make the relay's certificate"
+        TLS_PIN="" TLS_CERT=""
+        for ip in "$PUBLIC_IP" ${EXTRA_IPS//,/ }; do
+            host="$TLS_HOST"; [[ "$ip" == "$PUBLIC_IP" ]] || host="$(name_for "$ip")"
+            read -r pin cert <<<"$("$RELAY_BIN" -new-cert "${host:-$ip}")" \
+                || die "could not make the relay's certificate"
+            TLS_PIN+="${TLS_PIN:+,}$pin" TLS_CERT+="${TLS_CERT:+,}$cert"
+        done
+    fi
+    if [[ -n "${EXTRA_IPS:-}" ]]; then
+        # One socket per address, so that an answer leaves from the address
+        # that was asked. Providers route a rented address here and mostly
+        # leave it to the machine to accept it. The main address may be a
+        # translated one that this machine has never heard of.
+        if [[ -z "$ROOT" ]]; then
+            read -r dev main < <(ip -4 route get 192.0.2.1 \
+                | sed -n 's/.* dev \([^ ]*\) .*src \([^ ]*\).*/\1 \2/p')
+        else
+            dev="" main="$PUBLIC_IP"
+        fi
+        LISTEN="$main:$OBFS_PORT"
+        IFS=, read -r -a pins <<<"$TLS_PIN"
+        n=0
+        for ip in ${EXTRA_IPS//,/ }; do
+            n=$((n + 1))
+            if [[ -n "$dev" ]] && ! ip -4 -o addr show | grep -qF " $ip/"; then
+                ip addr add "$ip/32" dev "$dev" || die "could not add the spare address $ip"
+            fi
+            LISTEN+=",$ip:$OBFS_PORT"
+            RELAYS+="${RELAYS:+,}{\"ip\":\"$ip\",\"tls_pin\":\"${pins[$n]}\",\"tls_host\":\"$(name_for "$ip")\"}"
+        done
     fi
     # What the control plane seals customers' pre-shared keys to, so that they
     # do not rest on the connection to it.
@@ -166,9 +214,9 @@ if [[ -z "$HAS_V6" ]]; then
 fi
 
 # --- 3. register ------------------------------------------------------------
-REQ="$(printf '{"pubkey":"%s","public_ip":"%s","region":"%s","role":"%s","ipv6":%s,"wg_port":%s,"obfs_port":%s,"obfs_key":"%s","tls_pin":"%s","tls_host":"%s","kem_ek":"%s"}' \
+REQ="$(printf '{"pubkey":"%s","public_ip":"%s","region":"%s","role":"%s","ipv6":%s,"wg_port":%s,"obfs_port":%s,"obfs_key":"%s","tls_pin":"%s","tls_host":"%s","kem_ek":"%s","relays":[%s]}' \
        "$PUBKEY" "$PUBLIC_IP" "$REGION" "$NODE_ROLE" "$HAS_V6" "$WG_PORT" \
-       "$OBFS_PORT" "$OBFS_KEY" "$TLS_PIN" "$TLS_HOST" "$KEM_EK")"
+       "$OBFS_PORT" "$OBFS_KEY" "${TLS_PIN%%,*}" "$TLS_HOST" "$KEM_EK" "$RELAYS")"
 
 RESP="$(curl -fsS --max-time 30 -X POST \
         -H 'Content-Type: application/json' \
@@ -215,12 +263,13 @@ chmod 600 "$CONF_DIR/meshd.env"
 # get a service restart-looping on an empty key — and removing a stale file
 # from a previous configuration matters for the same reason.
 if [[ "$OBFS_PORT" != "0" ]]; then
-    ztv_obfs_env "$OBFS_KEY" "0.0.0.0:$OBFS_PORT" \
+    ztv_obfs_env "$OBFS_KEY" "$LISTEN" \
                  "$(ztv_obfs_ports "$WG_PORT")" "$TLS_PIN" "$TLS_CERT" \
-                 "$(ztv_control_addr "$CONTROL_URL")" > "$CONF_DIR/obfs.env.new"
+                 "$(ztv_control_addr "$CONTROL_URL")" "${EXTRA_IPS:-}" \
+                 "$([[ "$OBFS_PORT" == 443 ]] && echo "${STEALTH_HOST:-}")" > "$CONF_DIR/obfs.env.new"
     chmod 600 "$CONF_DIR/obfs.env.new"
     mv "$CONF_DIR/obfs.env.new" "$CONF_DIR/obfs.env"
-    log "stealth relay on udp and tcp $OBFS_PORT, as ${TLS_HOST:-an address with no name}"
+    log "stealth relay on udp and tcp $OBFS_PORT, as ${TLS_HOST:-an address with no name}${EXTRA_IPS:+, and on $EXTRA_IPS}"
 else
     rm -f "$CONF_DIR/obfs.env"
 fi

@@ -63,7 +63,13 @@
 #   --stealth-host <name>    (node) the name clients ask for on the relay's
 #                            HTTPS side. Anyone on the path can read it, and it
 #                            should lead to this box. Default: the name your
-#                            provider gave the address.
+#                            provider gave the address. A name given here also
+#                            gets a public certificate, so that a stranger who
+#                            looks finds an ordinary website. Several, one per
+#                            address, with commas.
+#   --extra-ip <address>     (node) a spare address rented for this server, or
+#                            several with commas. Stealth customers are sent to
+#                            these; plain WireGuard stays on the main one.
 #   --swap <size>            (test/production) make a swapfile, e.g. 4G.
 #                            REFUSED on a node: swap can page the WireGuard
 #                            private key to persistent disk, which is the one
@@ -303,7 +309,7 @@ harden_sshd() {
 # ZTV_PROVISION_TOKEN lets cloud-init and CI pass the token without it
 # appearing in argv. A --provision-token flag still wins over it.
 CONTROL_URL="" PROVISION_TOKEN="${ZTV_PROVISION_TOKEN:-}" REGION="" NODE_ROLE="both" WG_PORT="51820"
-OBFS_PORT="443" OBFS_PORT_GIVEN=0 WG_PORT_GIVEN=0 STEALTH_HOST=""
+OBFS_PORT="443" OBFS_PORT_GIVEN=0 WG_PORT_GIVEN=0 STEALTH_HOST="" EXTRA_IPS=""
 # An age PUBLIC key (age1…) to encrypt hourly backups to. Empty leaves the
 # backup timer installed and disabled, which is what it has always been.
 BACKUP_RECIPIENT=""
@@ -368,6 +374,7 @@ while [[ $# -gt 0 ]]; do
         --obfs-port) OBFS_PORT="${2:-}"; OBFS_PORT_GIVEN=1; shift 2 ;;
         --no-obfs) OBFS_PORT=0; OBFS_PORT_GIVEN=1; shift ;;
         --stealth-host) STEALTH_HOST="${2:-}"; shift 2 ;;
+        --extra-ip) EXTRA_IPS+="${EXTRA_IPS:+,}${2:-}"; shift 2 ;;
         --swap) SWAP_SIZE="${2:-}"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         --refresh-node-files) REFRESH_NODE_FILES=1; shift ;;
@@ -793,8 +800,12 @@ if [[ "$MODE" == "node" ]]; then
         note "WireGuard has port 443, so the stealth relay gets 8443. Networks that
        only let web traffic out will block that: --wg-port 51820 is better."
     fi
-    [[ -z "$STEALTH_HOST" || "$STEALTH_HOST" =~ ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$ ]] \
-        || die "--stealth-host must be a host name"
+    [[ -z "$STEALTH_HOST" || "$STEALTH_HOST" =~ ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+(,[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+)*$ ]] \
+        || die "--stealth-host must be a host name, or several with commas"
+    for _ip in ${EXTRA_IPS//,/ }; do
+        python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$_ip" 2>/dev/null \
+            || die "--extra-ip must be an IPv4 address, not '$_ip'"
+    done
     [[ "$OBFS_PORT" =~ ^[0-9]+$ ]] && [[ "$OBFS_PORT" -ge 0 && "$OBFS_PORT" -le 65535 ]] \
         || die "--obfs-port must be 0-65535"
     # Both ends check this. The control plane refuses the pair too, because a
@@ -1320,6 +1331,7 @@ NODE_ROLE=$NODE_ROLE
 WG_PORT=$WG_PORT
 OBFS_PORT=$OBFS_PORT
 STEALTH_HOST=$STEALTH_HOST
+EXTRA_IPS=$EXTRA_IPS
 ZTV_PROVISION_TOKEN=$PROVISION_TOKEN
 ENV
         chmod 600 "$ETC_NODE"

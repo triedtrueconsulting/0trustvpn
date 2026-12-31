@@ -361,6 +361,7 @@ ztv_mesh_ip6() {
 # $1 control url  $2 node psk  $3 node id  $4 role  $5 iface  $6 port
 # $7 mesh gateway (CIDR)  $8 nft table name
 # ztv_obfs_env <key> <listen> <wg-ports> <pin> <certificate> <control host:port>
+#              <spare addresses> <names to get a public certificate for>
 #
 # The relay's environment. The key is here and nowhere else on the node —
 # never an argument, because `ps` shows arguments to every account on the box.
@@ -372,6 +373,8 @@ ZTV_OBFS_WG_PORTS=$3
 ZTV_OBFS_PIN=$4
 ZTV_OBFS_TLS=$5
 ZTV_OBFS_CONTROL=$6
+ZTV_OBFS_SPARE=$7
+ZTV_OBFS_ACME=$8
 ZTV_OBFS_HOPS=$ZTV_HOPS_FILE
 EOF
 }

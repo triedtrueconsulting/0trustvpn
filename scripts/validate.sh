@@ -516,7 +516,7 @@ for f in open(os.environ["VALIDATE_FILES"]).read().splitlines():
             else:
                 code, in_block = head, True
         code = code.split("//")[0]
-        if re.search(r"\bBearer\b", code) or "Authorization" in code:
+        if re.search(r"\b(Bearer|Authorization)\b", code):
             bad.append(f"{f}:{n}:{line.strip()}")
 if bad:
     print("\n".join(bad)); sys.exit(1)'

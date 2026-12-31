@@ -122,6 +122,7 @@ class MainActivity : ComponentActivity() {
                             onSelectEntry = { viewModel.selectEntry(it) },
                             onSelectExit = { viewModel.selectExit(it) },
                             onSetObfuscate = { viewModel.setObfuscate(it) },
+                            onSetMaxStealth = { viewModel.setMaxStealth(it) },
                             onLogout = { viewModel.logout() },
                             onRefreshDevices = { viewModel.refreshDevices() },
                             onRemoveDevice = { viewModel.removeDevice(it) },
@@ -294,6 +295,7 @@ fun MainScreen(
     onSelectEntry: (String) -> Unit,
     onSelectExit: (String?) -> Unit,
     onSetObfuscate: (Boolean) -> Unit,
+    onSetMaxStealth: (Boolean) -> Unit,
     onLogout: () -> Unit,
     onRefreshDevices: () -> Unit,
     onRemoveDevice: (String) -> Unit,
@@ -339,7 +341,7 @@ fun MainScreen(
             onSelectEntry = onSelectEntry,
             onSelectExit = onSelectExit,
         )
-        ProtectionCard(ui = ui, onSetObfuscate = onSetObfuscate)
+        ProtectionCard(ui, onSetObfuscate, onSetMaxStealth)
         AccountCard(ui = ui)
         DevicesCard(
             ui = ui,
@@ -581,7 +583,11 @@ private fun RoutingCard(
 }
 
 @Composable
-private fun ProtectionCard(ui: UiState, onSetObfuscate: (Boolean) -> Unit) {
+private fun ProtectionCard(
+    ui: UiState,
+    onSetObfuscate: (Boolean) -> Unit,
+    onSetMaxStealth: (Boolean) -> Unit,
+) {
     Panel(spacing = 16) {
         PanelTitle("Protection")
         // The switch shows the SETTING; this line shows what is actually
@@ -607,6 +613,13 @@ private fun ProtectionCard(ui: UiState, onSetObfuscate: (Boolean) -> Unit) {
             onChange = onSetObfuscate,
             hintColor = if (ui.obfuscate && !ui.obfuscationActive &&
                             ui.tunnel == ConnState.Connected) ZT_TerraText else ZT_InkFnt,
+        )
+        if (ui.obfuscate) SwitchRow(
+            title = "Maximum stealth",
+            hint = "HTTPS only, and every packet the same size. Slower, and " +
+                   "uses more data. Applies the next time you connect.",
+            checked = ui.maxStealth,
+            onChange = onSetMaxStealth,
         )
     }
 }

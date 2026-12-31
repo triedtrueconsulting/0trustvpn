@@ -324,6 +324,7 @@ type StateView struct {
 	// must render the fact — someone reading "obfuscated" while sending
 	// plain WireGuard is the worst outcome this feature has.
 	Obfuscate   bool   `json:"obfuscate"`
+	MaxStealth  bool   `json:"max_stealth"`
 	RelayActive bool   `json:"relay_active"`
 	Path        string `json:"path"` // "udp" or "https", empty while unknown
 	Transport   string `json:"transport"`
@@ -386,6 +387,7 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 		KillSwitchSupported: wg.KillSwitchSupported(),
 		KillSwitchOrStealth: runtime.GOOS == "windows",
 		Obfuscate:           st.Obfuscate,
+		MaxStealth:          st.MaxStealth,
 		RelayActive:         transport.Running(st),
 		Path:                transport.Path(st),
 		Transport:           transport.Short(st),
@@ -393,7 +395,7 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 	if st.Token != "" {
 		view.Token = config.MaskToken(st.Token)
 		// Best-effort status fetch; don't fail the whole call if API is down
-		c := api.New(st.APIBase, st.Token, st.Relays...)
+		c := transport.Client(st)
 		if s := cachedStatus(c, r.URL.Query().Get("refresh") == "1"); s != nil {
 			view.Status = s.Status
 			view.ExpiresAt = s.ExpiresAt
@@ -536,7 +538,7 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	c := api.New(st.APIBase, st.Token, st.Relays...)
+	c := transport.Client(st)
 	resp, err := c.Register(api.RegisterReq{
 		Pubkey: st.PublicKey, DeviceName: st.DeviceName,
 		Region: body.Region, ExitRegion: body.ExitRegion,
@@ -571,6 +573,10 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	tr := transport.Apply(st, resp)
 	if err := st.Save(); err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if tr.Err != nil {
+		writeErr(w, 409, tr.Err.Error())
 		return
 	}
 
@@ -650,7 +656,7 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c := api.New(st.APIBase, st.Token, st.Relays...)
+	c := transport.Client(st)
 	resp, err := c.Rotate(api.RotateReq{
 		Pubkey: st.PublicKey, Region: st.EntryRegion, ExitRegion: st.ExitRegion,
 	})
@@ -662,6 +668,10 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 	tr := transport.Apply(st, resp)
 	if err := st.Save(); err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if tr.Err != nil {
+		writeErr(w, 409, tr.Err.Error())
 		return
 	}
 
@@ -743,7 +753,7 @@ func handleDevices(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	devices, err := api.New(st.APIBase, st.Token, st.Relays...).Devices()
+	devices, err := transport.Client(st).Devices()
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -777,7 +787,7 @@ func handleNotices(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	notices, err := api.New(st.APIBase, st.Token, st.Relays...).Notices()
+	notices, err := transport.Client(st).Notices()
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -811,7 +821,7 @@ func handleNoticeRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	if err := api.New(st.APIBase, st.Token, st.Relays...).MarkNoticeRead(req.ID); err != nil {
+	if err := transport.Client(st).MarkNoticeRead(req.ID); err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -843,7 +853,7 @@ func handleRemoveDevice(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	if err := api.New(st.APIBase, st.Token, st.Relays...).DeleteDevice(req.Pubkey); err != nil {
+	if err := transport.Client(st).DeleteDevice(req.Pubkey); err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -1060,7 +1070,7 @@ func handleTopup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not logged in")
 		return
 	}
-	c := api.New(st.APIBase, st.Token, st.Relays...)
+	c := transport.Client(st)
 	inv, err := c.Topup(api.TopupReq{Months: body.Months, Currency: body.Currency})
 	if err != nil {
 		writeErr(w, 502, err.Error())
@@ -1099,7 +1109,7 @@ func handleTopupStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not logged in")
 		return
 	}
-	s, err := api.New(st.APIBase, st.Token, st.Relays...).PaymentStatus(id)
+	s, err := transport.Client(st).PaymentStatus(id)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -1128,6 +1138,7 @@ func handleObfuscate(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Enabled bool `json:"enabled"`
+		Max     bool `json:"max"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes)).Decode(&body); err != nil {
 		writeErr(w, 400, "malformed request")
@@ -1138,13 +1149,13 @@ func handleObfuscate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	st.Obfuscate = body.Enabled
+	st.Obfuscate, st.MaxStealth = body.Enabled, body.Enabled && body.Max
 	if err := st.Save(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"ok": true, "obfuscate": st.Obfuscate, "applies": "next connect",
+		"ok": true, "obfuscate": st.Obfuscate, "max_stealth": st.MaxStealth, "applies": "next connect",
 	})
 }
 

@@ -60,8 +60,10 @@ function render() {
     obLabel.textContent = state.obfuscate ? 'on' : 'off';
     if (state.relay_active) {
       obHint.textContent =
-        (state.path === 'https'
-          ? 'On — UDP does not get through this network, so the tunnel is ' +
+        (state.max_stealth
+          ? 'On, at maximum — this looks like a visit to a website. '
+          : state.path === 'https'
+          ? 'On — UDP does not get through this network well, so the tunnel is ' +
             'using HTTPS, which is slower. '
           : 'On — a network filter cannot tell this is WireGuard. ') +
         'It does not hide which server you are connected to, or how much you send.';
@@ -79,6 +81,11 @@ function render() {
       obHint.textContent =
         'Off — your network can tell this is a VPN, and may block it.';
     }
+    const mx = $('mx-toggle');
+    mx.checked = !!state.max_stealth;
+    $('mx-label').textContent = state.max_stealth ? 'on' : 'off';
+    $('mx-row').classList.toggle('hidden', !state.obfuscate);
+    $('mx-hint').classList.toggle('hidden', !state.obfuscate);
     if (obPending) {
       obHint.textContent =
         'Saved — applies on the next connect. The running tunnel still uses ' +
@@ -884,19 +891,19 @@ $('topup-close').addEventListener('click', () => {
 // Stealth
 // ---------------------------------------------------------------------------
 
-$('ob-toggle').addEventListener('change', async (e) => {
+async function setStealth(e, enabled, max, said) {
   const want = e.target.checked;
   const hint = $('ob-hint');
   e.target.disabled = true;
   try {
     await api('/api/obfuscate', {
-      method: 'POST', body: JSON.stringify({ enabled: want }),
+      method: 'POST', body: JSON.stringify({ enabled, max }),
     });
     // Same reasoning as the kill switch: the transport is chosen when the
     // tunnel is built, so flipping it under a live one would mean dropping
     // the connection of someone who clicked a checkbox.
     obPending = !!(state && state.tunnel_up);
-    toast(want ? 'Stealth on' : 'Stealth off');
+    toast(said + (want ? ' on' : ' off'));
   } catch (err) {
     e.target.checked = !want;
     obPending = false;
@@ -905,7 +912,12 @@ $('ob-toggle').addEventListener('change', async (e) => {
     e.target.disabled = false;
     await refresh();
   }
-});
+}
+
+$('ob-toggle').addEventListener('change', (e) =>
+  setStealth(e, e.target.checked, false, 'Stealth'));
+$('mx-toggle').addEventListener('change', (e) =>
+  setStealth(e, true, e.target.checked, 'Maximum stealth'));
 
 // ---------------------------------------------------------------------------
 // Kill switch

@@ -16,7 +16,7 @@ import java.net.InetAddress
  * THE FIX. Take the node's address out of the routes the tunnel claims, so
  * packets to it leave on the physical interface. This is the same thing
  * wg-quick does for a peer's endpoint on desktop, expressed the way Android
- * needs it: as the set of prefixes that cover everything EXCEPT one address.
+ * needs it: as the set of prefixes that cover everything EXCEPT its addresses.
  *
  * WHY THIS FILE IS CAREFUL. The two ways to get it wrong are not symmetric.
  * Cover too little and the node's address stays inside the tunnel: the loop
@@ -25,7 +25,7 @@ import java.net.InetAddress
  * traffic the customer believes is tunnelled leaves in the clear, with no
  * error anywhere. The second is the one this product cannot ship, so
  * [excluding] is exhaustively tested rather than eyeballed: the result must
- * contain every address except the excluded one, and no address twice.
+ * contain every address except the excluded ones, and no address twice.
  *
  * Pure JVM, no android.*, for the same reason as [ObfsCrypto] — so the test
  * can run it.
@@ -38,36 +38,30 @@ object AllowedIps {
     }
 
     /**
-     * Every IPv4 prefix that covers `0.0.0.0/0` except [exclude].
+     * Every IPv4 prefix that covers `0.0.0.0/0` except the addresses given.
      *
-     * The construction is the standard complement walk: start at /0 and at
-     * each step keep the half that does NOT contain the excluded address,
-     * then descend into the half that does. That yields exactly 32 blocks for
-     * an IPv4 /32, one per bit, and by construction they are disjoint and
-     * their union is everything but the excluded address.
+     * Start at /0. A block with none of them inside is kept whole; one with
+     * some inside is halved and each half looked at again; a /32 that is one
+     * of them is dropped. The blocks are disjoint by construction, and what
+     * is missing is exactly what was dropped.
      */
-    fun excludingV4(exclude: String): List<Cidr> {
-        val target = ipv4ToInt(exclude)
-        val out = ArrayList<Cidr>(32)
-        for (bit in 0 until 32) {
-            val prefixLen = bit + 1
-            // FLIP the bit the target takes at this depth, then mask to the
-            // prefix. Flipping is the whole operation: an earlier version
-            // zeroed the lower bits first and then OR-ed the bit in, which
-            // always SET it rather than inverting it — so for any target
-            // whose bit was already 1 the "sibling" was the target's own
-            // subtree, the excluded address stayed inside the tunnel, and the
-            // blocks overlapped each other. It passed for 0.0.0.0 and
-            // nothing else, because zero is the one input where setting a
-            // bit and flipping it are the same thing.
-            val sibling = target xor (1 shl (31 - bit))
-            out.add(Cidr(intToIpv4(sibling and maskOf(prefixLen)), prefixLen))
+    fun excludingV4(vararg exclude: String): List<Cidr> {
+        val targets = exclude.map { ipv4ToInt(it) }
+        val out = ArrayList<Cidr>(32 * targets.size)
+        fun walk(base: Int, prefixLen: Int) {
+            if (targets.none { it and maskOf(prefixLen) == base }) {
+                out.add(Cidr(intToIpv4(base), prefixLen))
+            } else if (prefixLen < 32) {
+                walk(base, prefixLen + 1)
+                walk(base or (1 shl (31 - prefixLen)), prefixLen + 1)
+            }
         }
+        walk(0, 0)
         return out
     }
 
     /**
-     * The AllowedIPs a peer should claim when the relay must reach [nodeIp]
+     * The AllowedIPs a peer should claim when the relay must reach [nodeIps]
      * outside the tunnel.
      *
      * `::/0` is kept whole and unconditionally, exactly as everywhere else in
@@ -77,8 +71,8 @@ object AllowedIps {
      * would need the same treatment on the v6 side and is not supported here
      * rather than being half-done — [supportsExclusion] says so.
      */
-    fun forRelay(nodeIp: String): List<String> =
-        excludingV4(nodeIp).map { it.toString() } + "::/0"
+    fun forRelay(nodeIps: List<String>): List<String> =
+        excludingV4(*nodeIps.toTypedArray()).map { it.toString() } + "::/0"
 
     /**
      * Whether [nodeIp] is an address this can exclude. A v6 node address

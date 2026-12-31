@@ -254,6 +254,36 @@ try:
           f"peer {j3['peers'][0]['endpoint']} vs target {ob3 and ob3['target']} "
           "— the relay's allowlist is keyed on exactly this port")
 
+    print("\n[2b] spare addresses")
+    spare = [{"ip": f"198.51.100.{i}", "tls_pin": k32(), "tls_host": ""} for i in range(1, 7)]
+    st, _ = provision("fra", "203.0.113.40", wg_port=51820, obfs_port=443,
+                      obfs_key=k32(), tls_pin=PIN, relays=spare)
+    check("a node enrols with six", st == 200, st)
+    told = []
+    for _ in range(8):
+        t, _ = H.paid_account(1)
+        for key in (k32(), k32()):
+            _, r_ = H.call("POST", "/api/v1/wg/register",
+                           {"pubkey": key, "device_name": "x", "region": "fra"},
+                           headers={"X-Account-Token": t})
+            o = r_["obfuscation"]
+            told.append([o["endpoint"]] + [a["endpoint"] for a in o["others"]])
+            check_plain = r_["peers"][0]["endpoint"]
+    check("an account is told two of them and then the main one",
+          all(len(set(t)) == 3 and t[2] == "203.0.113.40:443"
+              and t[0].startswith("198.51.100.") for t in told), told)
+    check("the same two on every device", all(a == b for a, b in zip(told[::2], told[1::2])), told)
+    check("and not everybody the same ones", len({tuple(sorted(t)) for t in told}) > 1, told)
+    check("plain WireGuard stays on the main address", check_plain == "203.0.113.40:51820", check_plain)
+    by_ip = {s_["ip"]: s_["tls_pin"] for s_ in spare}
+    check("each with its own certificate", all(
+        a["tls_pin"] == by_ip[a["endpoint"].split(":")[0]] for a in o["others"][:1]), o)
+    st, b = provision("fra", "203.0.113.41", obfs_port=443, obfs_key=k32(),
+                      relays=[{"ip": "1.2.3.4; rm", "tls_pin": k32()}])
+    check("something that is not an address is refused", st == 422, (st, b))
+    sqlite3.connect(DB).executescript("DELETE FROM device_nodes WHERE node_id LIKE 'fra%';"
+                                      "UPDATE mesh_nodes SET active = 0 WHERE region = 'fra';")
+
     print("\n[3] a half-configured relay is refused")
     for label, extra in (
         ("a port with no key",   {"obfs_port": 443}),
@@ -312,7 +342,7 @@ func main() {
 	if err := json.Unmarshal([]byte(os.Args[1]), &hop); err != nil {
 		panic(err)
 	}
-	r, err := obfs.NewRelay(hop.Endpoint, hop.Port)
+	r, err := obfs.NewRelay(hop)
 	if err == nil {
 		err = r.Start()
 	}
@@ -409,8 +439,8 @@ func main() {
 
     print("\n[6] strangers, probers and people with the key")
     ver, page = tls_get(relay_port, "/")
-    check("a browser finds a small web page, over TLS 1.3",
-          ver == "TLSv1.3" and page.startswith("HTTP/1.1 200") and "It works" in page, page)
+    check("a browser finds a web server nobody set up, over TLS 1.3",
+          ver == "TLSv1.3" and page.startswith("HTTP/1.1 200") and "Welcome to nginx!" in page, page)
     check("and an ordinary 404 anywhere else",
           tls_get(relay_port, "/admin")[1].startswith("HTTP/1.1 404"))
     up = "Upgrade: websocket\r\nX-Mode: d\r\nCookie: sid=" + "A" * 64 + "\r\n"
@@ -465,11 +495,11 @@ func main() {
     # advertising it.
     boot_token = mint("buc", uses=5)
 
-    def run_enroll(obfs_port, wg_port_=51820, ip="203.0.113.99"):
+    def run_enroll(obfs_port, wg_port_=51820, ip="203.0.113.99", spares=""):
         envf = os.path.join(box, "node.env")
         open(envf, "w").write(
             f"CONTROL_URL={H.API}\nREGION=buc\nNODE_ROLE=both\n"
-            f"WG_PORT={wg_port_}\nOBFS_PORT={obfs_port}\n"
+            f"WG_PORT={wg_port_}\nOBFS_PORT={obfs_port}\nEXTRA_IPS={spares}\n"
             f"ZTV_PROVISION_TOKEN={boot_token}\n")
         return subprocess.run(
             ["bash", os.path.join(H.REPO, "scripts", "node-enroll.sh")],
@@ -520,6 +550,21 @@ func main() {
         check("and the control plane records the same port and key",
               bool(row) and row[0][0] == 8443 and row[0][1] == key_val,
               f"db={row} file_key={key_val[:12]}...")
+
+    r = run_enroll(8443, spares="198.51.100.7,198.51.100.8")
+    ev = dict(l.split("=", 1) for l in open(obfs_env).read().splitlines() if "=" in l)
+    pins, certs = ev["ZTV_OBFS_PIN"].split(","), ev["ZTV_OBFS_TLS"].split(",")
+    check("with spare addresses the relay listens on each by itself", r.returncode == 0 and
+          ev["ZTV_OBFS_LISTEN"] == "203.0.113.99:8443,198.51.100.7:8443,198.51.100.8:8443",
+          ev.get("ZTV_OBFS_LISTEN", r.stderr[-400:]))
+    check("with a certificate for each", len(set(pins)) == len(set(certs)) == 3, pins)
+    told = json.loads(sqlite3.connect(DB).execute(
+        "SELECT relay_ips FROM mesh_nodes WHERE public_ip='203.0.113.99'").fetchone()[0])
+    check("and the control plane knows them", [(t["ip"], t["tls_pin"]) for t in told] ==
+          [("198.51.100.7", pins[1]), ("198.51.100.8", pins[2])], told)
+    r = run_enroll(8443)
+    check("taking them away takes them back", r.returncode == 0 and sqlite3.connect(DB).execute(
+        "SELECT relay_ips FROM mesh_nodes WHERE public_ip='203.0.113.99'").fetchone()[0] is None)
 
     r = run_enroll(0)
     check("re-enrolling with the relay off succeeds", r.returncode == 0,
@@ -705,6 +750,15 @@ func main() {
         check("a misspelled option is refused, not ignored",
               rc != 0 and "--no-steatlh" in out, out[-300:])
 
+        rc, out = cli("connect", "zur", "--max-stealth")
+        check("maximum stealth connects and says what it costs",
+              rc == 0 and "maximum stealth ON" in out and "slower" in out, out[-400:])
+        rc, out = cli("connect", "rey")
+        check("and refuses a node that cannot do it, rather than connect openly",
+              rc != 0 and "Nothing was connected" in out, out[-400:])
+        cli("connect", "zur", "--stealth")
+        check("--stealth goes back to normal", state_().get("max_stealth") is not True, state_())
+
         rc, out = cli("disconnect")
         check("disconnect clears the relay from state",
               not state_().get("relay_active") and not state_().get("relay_pid"), state_())
@@ -810,6 +864,7 @@ func main() {
         open(os.path.join(work, "Drive.kt"), "w").write('''
 import vpn.zerotrust.app.AllowedIps
 import vpn.zerotrust.app.ControlProxy
+import vpn.zerotrust.app.LossMeter
 import vpn.zerotrust.app.ObfsRelay
 import vpn.zerotrust.app.PskOffer
 import vpn.zerotrust.app.RelayEndpoint
@@ -824,7 +879,25 @@ fun ipToLong(s: String): Long {
            (p[2].toLong() shl 8) or p[3].toLong()
 }
 
+fun complementOfSeveral(): Boolean {
+    for (set in listOf(listOf("203.0.113.10", "203.0.113.11"), listOf("8.8.8.8", "8.8.8.8"),
+                       listOf("0.0.0.0", "255.255.255.255", "128.0.0.1"))) {
+        val gone = set.map { ipToLong(it) }.toSet()
+        var next = 0L; var missing = 0L      // in order, so gaps are what is left out
+        for (b in AllowedIps.excludingV4(*set.toTypedArray())) {
+            val lo = ipToLong(b.address)
+            if (lo < next) { println("COMPLEMENT-FAIL $set overlap"); return false }
+            for (a in next until lo) { if (a !in gone) return false; missing++ }
+            next = lo + (1L shl (32 - b.prefix))
+        }
+        for (a in next until (1L shl 32)) { if (a !in gone) return false; missing++ }
+        if (missing != gone.size.toLong()) { println("COMPLEMENT-FAIL $set"); return false }
+    }
+    return true
+}
+
 fun complement(): Boolean {
+    if (!complementOfSeveral()) return false
     // The excluded address must be in NO block, the blocks must not overlap,
     // and together they must cover every address but that one. Getting this
     // wrong in the generous direction routes a slice of the internet outside
@@ -853,7 +926,7 @@ fun complement(): Boolean {
     }
     // ::/0 must survive whole: the tunnel always claims v6 so it cannot leak
     // around us, and without a v6 address that blackholes it.
-    if (!AllowedIps.forRelay("203.0.113.10").contains("::/0")) {
+    if (!AllowedIps.forRelay(listOf("203.0.113.10")).contains("::/0")) {
         println("COMPLEMENT-FAIL v6 default route dropped"); return false
     }
     if (AllowedIps.supportsExclusion("2001:db8::1")) {
@@ -879,7 +952,7 @@ fun main(args: Array<String>) {
 
     // args 0: a network that passes UDP. args 1: one that does not.
     for ((name, port) in listOf("OPEN" to args[0].toInt(), "BLOCKED" to args[1].toInt())) {
-        val r = ObfsRelay(RelayEndpoint("127.0.0.1", port, key, pin), wg)
+        val r = ObfsRelay(listOf(RelayEndpoint("127.0.0.1", port, key, pin)), wg)
         val local = r.start()
         val a = ask(local, hs)
         println("$name handshake ${a.contentEquals(pong + hs)}")
@@ -895,9 +968,23 @@ fun main(args: Array<String>) {
         println("$name stopped ${!r.isRunning}")
     }
 
-    val wrong = ObfsRelay(RelayEndpoint("127.0.0.1", args[1].toInt(), key, args[4]), wg)
+    val wrong = ObfsRelay(listOf(RelayEndpoint("127.0.0.1", args[1].toInt(), key, args[4])), wg)
     val wl = wrong.start(); Thread.sleep(3000)
     println("WRONGPIN ${wrong.path}"); wrong.stop()
+
+    val good = RelayEndpoint("127.0.0.1", args[0].toInt(), key, pin)
+    val top = ObfsRelay(listOf(good), wg, true)
+    println("MAX ${ask(top.start(), hs).contentEquals(pong + hs)} ${top.path}"); top.stop()
+
+    // Nobody at the first address.
+    val nobody = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+    val spare = ObfsRelay(listOf(RelayEndpoint("127.0.0.1", nobody.localPort, key, pin), good), wg)
+    println("SPARE ${ask(spare.start(), hs).contentEquals(pong + hs)}"); spare.stop()
+
+    val m = LossMeter(); var after = -1
+    for (i in 0..9) if (m.bad(i * 5_000L, i * 1000L, i * 800L) && after < 0) after = i
+    val fine = LossMeter()
+    println("LOSS $after ${(0..50).any { fine.bad(it * 5_000L, it * 1000L, it * 980L) }}")
 
     ControlProxy(RelayEndpoint("127.0.0.1", args[0].toInt(), key, pin)).use { p ->
         val s = java.net.Socket(); s.connect(p.address); s.soTimeout = 8000
@@ -957,7 +1044,7 @@ fun main(args: Array<String>) {
                     import pq
                     want_psk, ct = pq.new_device_psk(line.split()[1], "device-key")
                     kt.stdin.write(ct + "\n"); kt.stdin.flush()
-            kt.wait(timeout=60)
+            kt.wait(timeout=90)
             check("the AllowedIPs complement covers everything but the node, "
                   "exactly", "COMPLEMENT-OK" in out, out[-500:])
             for net, path in (("OPEN", "UDP"), ("BLOCKED", "HTTPS")):
@@ -967,6 +1054,10 @@ fun main(args: Array<String>) {
                 check(f"{word}: it uses {path}", f"{net} path {path}\n" in out, out[-900:])
             check("it refuses a certificate that is not the node's",
                   "WRONGPIN NONE" in out, out[-500:])
+            check("maximum stealth uses HTTPS where UDP works too", "MAX true HTTPS" in out, out[-900:])
+            check("a node blocked at one address is reached at another", "SPARE true" in out, out[-900:])
+            check("a path that loses a fifth is left, one that loses 2% is not",
+                  "LOSS 3 false" in out, out[-900:])
             check("the way to the control plane through a node works",
                   "CONTROL HTTP/1.1 200 OK||CONTROL:hello" in out, out[-500:])
             check("it agrees the same post-quantum key as the control plane",

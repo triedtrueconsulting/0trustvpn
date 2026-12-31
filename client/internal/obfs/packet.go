@@ -116,7 +116,9 @@ func bodyCipher(key []byte, sid uint64, dir string) cipher.AEAD {
 //
 // The counter is the nonce, so it must never repeat for a session id. It
 // starts at the clock in nanoseconds: a node that forgot an idle session and
-// meets it again carries on far above every value it used before.
+// meets it again carries on far above every value it used before. A client
+// also keeps moving it up to the clock (see touch), so it says when a packet
+// was made, and a node can refuse a recorded one.
 type sealer struct {
 	hdr  cipher.Block
 	body cipher.AEAD
@@ -128,6 +130,13 @@ func newSealer(key []byte, sid uint64, dir string) *sealer {
 	s := &sealer{hdr: headerCipher(key, dir), body: bodyCipher(key, sid, dir), sid: sid}
 	s.ctr.Store(uint64(time.Now().UnixNano()))
 	return s
+}
+
+// touch moves the counter up to the clock.
+func (s *sealer) touch() {
+	now := uint64(time.Now().UnixNano())
+	for c := s.ctr.Load(); c < now && !s.ctr.CompareAndSwap(c, now); c = s.ctr.Load() {
+	}
 }
 
 func newSessionID() uint64 {

@@ -62,6 +62,20 @@ class TunnelBootstrap(private val prefs: SharedPreferences) {
         prefs.edit().putBoolean(KEY_OBFUSCATE, on).apply()
     }
 
+    /** HTTPS only and every packet one size. Slower, so off unless asked for. */
+    fun maxStealth(): Boolean = obfuscate() && prefs.getBoolean(KEY_MAX_STEALTH, false)
+
+    fun setMaxStealth(on: Boolean) {
+        prefs.edit().putBoolean(KEY_MAX_STEALTH, on).apply()
+    }
+
+    fun api(token: String = token()): ApiClient = ApiClient(apiBase(), token, relays(), when {
+        // With a relay running the tunnel is up, and directly means inside it.
+        !obfuscate() || ObfsRelayHolder.isRunning -> ApiClient.Route.DIRECT_FIRST
+        maxStealth() -> ApiClient.Route.NODE_ONLY
+        else -> ApiClient.Route.NODE_FIRST
+    })
+
     fun deviceName(): String = "android-${Build.MODEL}".take(64)
 
     /** Register (idempotently) and return the tunnel config, or throw. */
@@ -69,8 +83,7 @@ class TunnelBootstrap(private val prefs: SharedPreferences) {
         val tok = token()
         if (tok.isEmpty()) throw IllegalStateException("no account token stored")
         val keys = keypair()
-        val api = ApiClient(apiBase(), tok, relays())
-        val (resp, psk) = api.wgRegister(
+        val (resp, psk) = api(tok).wgRegister(
             WgRegisterRequest(
                 pubkey     = keys.publicKey,
                 deviceName = deviceName(),
@@ -85,6 +98,11 @@ class TunnelBootstrap(private val prefs: SharedPreferences) {
         if (resp.peers.isEmpty()) {
             throw IllegalStateException("No exit node available right now")
         }
+        val obfs = startRelayIfWanted(resp)
+        if (obfs == null && maxStealth()) {
+            throw IllegalStateException("This server cannot do maximum stealth. Try " +
+                "another region, or turn maximum stealth off.")
+        }
         return WgConfig(
             privateKey   = keys.privateKey,
             interfaceIP  = resp.interfaceIp,
@@ -93,7 +111,7 @@ class TunnelBootstrap(private val prefs: SharedPreferences) {
             peers        = resp.peers,
             multihop     = resp.multihop,
             sameHost     = resp.sameHost,
-            obfs         = startRelayIfWanted(resp),
+            obfs         = obfs,
         )
     }
 
@@ -112,19 +130,21 @@ class TunnelBootstrap(private val prefs: SharedPreferences) {
         if (!obfuscate()) return null
 
         val ob = resp.obfuscation ?: return null
-        val relay = ob.relay() ?: return null
+        val all = ob.relays()
+        val relay = all.firstOrNull() ?: return null
         // The node's address has to stay out of the tunnel's routes, and only
         // v4 is implemented. Refusing gives a direct tunnel; going ahead would
         // give one whose packets loop.
-        if (!AllowedIps.supportsExclusion(relay.host)) return null
+        if (!all.all { AllowedIps.supportsExclusion(it.host) }) return null
+        if (maxStealth() && relay.pin.isEmpty()) return null
         val wgPort = ob.target.substringAfterLast(':').toIntOrNull() ?: return null
         val mtu = if (ob.mtu > 0) ob.mtu else resp.mtu
         if (mtu <= 0) return null
 
         return try {
-            val local = ObfsRelayHolder.restart(relay, wgPort)
+            val local = ObfsRelayHolder.restart(all, wgPort, maxStealth())
             if (relay.pin.isNotEmpty()) keepRelay(relay)
-            WgConfig.ObfsRoute(loopbackPort = local, nodeIp = relay.host, mtu = mtu)
+            WgConfig.ObfsRoute(loopbackPort = local, nodeIps = all.map { it.host }, mtu = mtu)
         } catch (t: Throwable) {
             ObfsRelayHolder.stop()
             null
@@ -177,6 +197,7 @@ class TunnelBootstrap(private val prefs: SharedPreferences) {
         const val KEY_WG_PRIV      = "wg_private_key"
         const val KEY_WG_PUB       = "wg_public_key"
         const val KEY_OBFUSCATE    = "obfuscate"
+        const val KEY_MAX_STEALTH  = "max_stealth"
         const val KEY_RELAYS       = "relays"
         const val KEY_PSK          = "psk"
         const val KEY_PSK_AT       = "psk_at"

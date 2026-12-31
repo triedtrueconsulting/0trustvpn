@@ -7,29 +7,47 @@ import (
 	"testing"
 )
 
-func TestAllExceptCoversEverythingButOneAddress(t *testing.T) {
+func TestAllExceptCoversEverythingElse(t *testing.T) {
 	// Addresses with zeros and ones in different places: flipping a bit and
-	// setting it are the same thing only for zero.
-	for _, s := range []string{"0.0.0.0", "203.0.113.11", "255.255.255.255", "128.0.0.1"} {
-		addr := netip.MustParseAddr(s)
+	// setting it are the same thing only for zero. And neighbours, which
+	// share all but the last step.
+	for _, set := range [][]string{{"0.0.0.0"}, {"203.0.113.11"}, {"255.255.255.255"}, {"128.0.0.1"},
+		{"203.0.113.10", "203.0.113.11"}, {"9.1.2.3", "203.0.113.11", "203.0.113.200"},
+		{"203.0.113.11", "203.0.113.11"}} {
+		var addrs []netip.Addr
+		distinct := map[string]bool{}
+		for _, s := range set {
+			addrs = append(addrs, netip.MustParseAddr(s))
+			distinct[s] = true
+		}
 		var total uint64
 		var all []netip.Prefix
-		for _, c := range allExcept(addr) {
+		for _, c := range allExcept(addrs) {
 			p := netip.MustParsePrefix(c)
-			if p.Contains(addr) {
-				t.Errorf("%s: %s contains it", s, p)
+			for _, a := range addrs {
+				if p.Contains(a) {
+					t.Errorf("%s: %s contains %s", set, p, a)
+				}
 			}
 			for _, q := range all {
 				if p.Overlaps(q) {
-					t.Errorf("%s: %s overlaps %s", s, p, q)
+					t.Errorf("%s: %s overlaps %s", set, p, q)
 				}
 			}
 			all = append(all, p)
 			total += 1 << (32 - p.Bits())
 		}
-		if total != 1<<32-1 {
-			t.Errorf("%s: %d addresses covered, want all but one", s, total)
+		if total != 1<<32-uint64(len(distinct)) {
+			t.Errorf("%s: %d addresses covered", set, total)
 		}
+	}
+}
+
+func TestDNSServers(t *testing.T) {
+	cfg := BuildConfigDual("P", "10.64.0.5/32", "fd0e:5f7a:c21b::a40:5/128",
+		[]string{"10.64.0.1", "fd0e:5f7a:c21b::a40:1", "x'; evil"}, samplePeers())
+	if got := strings.Join(dnsServers(cfg), " "); got != "10.64.0.1 fd0e:5f7a:c21b::a40:1" {
+		t.Errorf("read %q", got)
 	}
 }
 
