@@ -15,6 +15,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
+
+	"github.com/0trust/cli/internal/obfs"
 )
 
 type State struct {
@@ -60,11 +63,24 @@ type State struct {
 	InterfaceIP6 string `json:"interface_ip6,omitempty"`
 
 	// Obfuscate: route the tunnel through the node's relay so it does not
-	// look like WireGuard on the wire. Sticky for the same reason the kill
-	// switch is — a protection you have to remember to re-enable on every
-	// connect is not one you can rely on — and off by default, because it
-	// costs throughput and most people are not being filtered.
-	Obfuscate bool `json:"obfuscate,omitempty"`
+	// look like WireGuard on the wire. Sticky, and on unless the customer
+	// turned it off: Load fills in true when the file says nothing.
+	Obfuscate bool `json:"obfuscate"`
+
+	// MaxStealth: HTTPS only, every packet the same size, and no connection to
+	// the service or a node that shows what it is. Slower, so never a default.
+	// Means nothing while Obfuscate is off.
+	MaxStealth bool `json:"max_stealth,omitempty"`
+
+	// The pre-shared key agreed with ML-KEM and when, so that a reconnect
+	// does not need a new one. A new one costs a wait: the exit node has to
+	// hear of it first.
+	PSK   string `json:"psk,omitempty"`
+	PSKAt int64  `json:"psk_at,omitempty"`
+
+	// Relays of the nodes used lately, newest first. If a network blocks the
+	// control plane, it can be reached through one of these.
+	Relays []obfs.Endpoint `json:"relays,omitempty"`
 
 	// State of the relay the last connect started. RelayActive distinguishes
 	// "the customer asked for obfuscation" (Obfuscate) from "the tunnel is
@@ -115,12 +131,12 @@ func Load() (*State, error) {
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return &State{APIBase: defaultAPIBase()}, nil
+		return &State{APIBase: defaultAPIBase(), Obfuscate: true}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var s State
+	s := State{Obfuscate: true}
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, fmt.Errorf("parse state: %w", err)
 	}
@@ -240,4 +256,37 @@ func MaskToken(t string) string {
 		return t
 	}
 	return t[:4] + "-****-****-" + t[len(t)-4:]
+}
+
+// pskMaxAge is how long an agreed key is reused before a connect asks for a
+// new one.
+const pskMaxAge = 7 * 24 * time.Hour
+
+// HeldPSK is the key to reuse on the next connect, or "".
+func (s *State) HeldPSK() string {
+	if age := time.Since(time.Unix(s.PSKAt, 0)); age < 0 || age > pskMaxAge {
+		return ""
+	}
+	return s.PSK
+}
+
+// KeepPSK records the key a connect or rotate ended up with.
+func (s *State) KeepPSK(psk string, agreed bool) {
+	switch {
+	case !agreed:
+		s.PSK, s.PSKAt = "", 0
+	case psk != s.PSK:
+		s.PSK, s.PSKAt = psk, time.Now().Unix()
+	}
+}
+
+// KeepRelay remembers a node's relay, newest first.
+func (s *State) KeepRelay(ep obfs.Endpoint) {
+	keep := []obfs.Endpoint{ep}
+	for _, r := range s.Relays {
+		if r.Addr != ep.Addr && len(keep) < 4 {
+			keep = append(keep, r)
+		}
+	}
+	s.Relays = keep
 }

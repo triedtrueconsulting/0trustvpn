@@ -3,13 +3,21 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/0trust/cli/internal/obfs"
+	"github.com/0trust/cli/internal/pq"
 )
 
 // The largest response this API produces is a device list — 8 devices of a
@@ -28,21 +36,121 @@ type Client struct {
 // before that is stuck on the old route: the next request used it, waited the
 // full timeout and failed, so changing region right after connecting did not
 // work.
-var Transport = func() http.RoundTripper {
+var Transport http.RoundTripper = func() http.RoundTripper {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.DisableKeepAlives = true
+	// Short, because a blocked address gives no answer at all and there may
+	// be another way through. See viaRelays.
+	t.DialContext = (&net.Dialer{Timeout: 6 * time.Second}).DialContext
+	t.TLSHandshakeTimeout = 6 * time.Second
 	return t
 }()
 
-func New(baseURL, token string) *Client {
+// viaRelays reaches the control plane directly or through a node, whichever
+// is right to try first.
+//
+// Directly, the network sees the service's name, twice: in the DNS lookup and
+// in the TLS greeting. That is all a filter needs, and it comes before there
+// is a tunnel to hide it. So while the tunnel is down a customer with stealth
+// on goes through a node they used before. With the tunnel up the direct way
+// is inside it. Whichever fails to connect, the other is tried, except that
+// maximum stealth never goes direct.
+type viaRelays struct {
+	relays      []obfs.Endpoint
+	first, only bool
+}
+
+// errSent marks a request that went out and may have been acted on. Asking
+// again could open a second invoice.
+type errSent struct{ error }
+
+func (e errSent) Unwrap() error { return e.error }
+
+func (v viaRelays) RoundTrip(req *http.Request) (*http.Response, error) {
+	relays := v.relays
+	// Only HTTPS goes through a node: it must not be able to read the token.
+	if req.URL.Scheme != "https" {
+		relays = nil
+	}
+	var direct error
+	if !v.first || len(relays) == 0 {
+		var resp *http.Response
+		if resp, direct = attempt(req, Transport); direct == nil || isSent(direct) {
+			return resp, direct
+		}
+	} else if len(relays) > 2 {
+		// The direct way has to get its turn before the request times out.
+		relays = relays[:2]
+	}
+	for _, ep := range relays {
+		if req.Context().Err() != nil {
+			break
+		}
+		t := Transport.(*http.Transport).Clone()
+		t.Proxy = nil
+		t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			return obfs.DialControl(ctx, ep)
+		}
+		if resp, err := attempt(req, t); err == nil || isSent(err) {
+			return resp, err
+		}
+	}
+	switch {
+	case direct != nil:
+		return nil, direct
+	case v.only:
+		return nil, errors.New("no node you used before answers, and with maximum stealth on " +
+			"the app does not contact the service directly, because the network would see its name")
+	}
+	return attempt(req, Transport)
+}
+
+func isSent(err error) bool {
+	var s errSent
+	return errors.As(err, &s)
+}
+
+func attempt(req *http.Request, t http.RoundTripper) (*http.Response, error) {
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }}
+	again := req.Clone(httptrace.WithClientTrace(req.Context(), trace))
+	if req.GetBody != nil {
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		again.Body = body
+	}
+	resp, err := t.RoundTrip(again)
+	if err != nil && sent.Load() {
+		return nil, errSent{err}
+	}
+	return resp, err
+}
+
+// New makes a client. relays are nodes to go through if the control plane
+// cannot be reached directly. See also RelaysFirst.
+func New(baseURL, token string, relays ...obfs.Endpoint) *Client {
 	return &Client{
 		BaseURL: baseURL,
 		Token:   token,
 		HTTP: &http.Client{
-			Timeout:   20 * time.Second,
-			Transport: Transport,
+			Timeout:   30 * time.Second,
+			Transport: viaRelays{relays: relays},
 		},
 	}
+}
+
+// RelaysFirst makes the client go through a node before it tries directly, or
+// with only set, instead of trying directly. It does nothing when no node is
+// known yet, as on the first connection a device ever makes.
+func (c *Client) RelaysFirst(only bool) *Client {
+	v := c.HTTP.Transport.(viaRelays)
+	v.first, v.only = true, only
+	c.HTTP.Transport = v
+	return c
 }
 
 func (c *Client) do(method, path string, body, out any) error {
@@ -170,20 +278,22 @@ type Status struct {
 }
 
 type RegisterReq struct {
+	// HeldPSK is the key from an earlier exchange, to reuse it. It is never
+	// sent, only a hash that names it.
+	HeldPSK string `json:"-"`
+
 	Pubkey     string `json:"pubkey"`
 	DeviceName string `json:"device_name"`
 	Region     string `json:"region"`
 	ExitRegion string `json:"exit_region,omitempty"`
-	// Set by Register, not by the caller. See supportsPSK.
-	SupportsPSK bool `json:"supports_psk"`
+	pskFields
 }
 
 type RotateReq struct {
 	Pubkey     string `json:"pubkey"`
 	Region     string `json:"region"`
 	ExitRegion string `json:"exit_region,omitempty"`
-	// Set by Rotate, not by the caller. See supportsPSK.
-	SupportsPSK bool `json:"supports_psk"`
+	pskFields
 }
 
 // supportsPSK says whether THIS build writes PresharedKey into the WireGuard
@@ -198,6 +308,46 @@ type RotateReq struct {
 // the reason this is not their decision: that is precisely how rotate once
 // shipped configs without the kill switch.
 const supportsPSK = true
+
+// pskFields is the post-quantum half of a register or rotate, filled in by
+// Register and Rotate and never by a caller.
+type pskFields struct {
+	SupportsPSK bool   `json:"supports_psk"`
+	KEMKey      string `json:"kem_ek,omitempty"` // ML-KEM-768 public key
+	PSKID       string `json:"psk_id,omitempty"` // the key this device already has
+}
+
+// agree sends a request with an ML-KEM offer and puts the resulting key where
+// the config is built from. held may be "".
+func (c *Client) agree(path, pubkey, held string, f *pskFields, body any) (*RegisterResp, error) {
+	offer, err := pq.NewOffer()
+	if err != nil {
+		return nil, err
+	}
+	f.SupportsPSK, f.KEMKey = supportsPSK, offer.Public()
+	if held != "" {
+		f.PSKID = pq.KeyID(held)
+	}
+	var r RegisterResp
+	if err := c.do("POST", path, body, &r); err != nil {
+		return nil, err
+	}
+	switch {
+	case r.PSKHeld && held != "":
+		r.PSK = held
+	case r.PSKAnswer != "":
+		if r.PSK, err = offer.PSK(r.PSKAnswer, pubkey); err != nil {
+			return nil, err
+		}
+	default:
+		return &r, nil // an older control plane
+	}
+	r.PostQuantum = true
+	for i := range r.Peers {
+		r.Peers[i].PresharedKey = r.PSK
+	}
+	return &r, nil
+}
 
 type Peer struct {
 	ID                  string   `json:"id"`
@@ -239,18 +389,26 @@ type RegisterResp struct {
 	// relay. Its presence is a capability, not an instruction: whether to
 	// use it is the customer's choice, made locally, with no round trip.
 	Obfuscation *Obfuscation `json:"obfuscation"`
+
+	// The answer to the ML-KEM offer, or that the key named in the request is
+	// still the right one.
+	PSKAnswer string `json:"psk_kem_ct"`
+	PSKHeld   bool   `json:"psk_held"`
+	// Worked out here, not received.
+	PSK         string `json:"-"`
+	PostQuantum bool   `json:"-"`
 }
 
 // Obfuscation describes a node's relay. Nil means that node does not run
 // one — which is a normal state, not an error, and must not stop a client
 // connecting directly.
 type Obfuscation struct {
-	Kind     string `json:"kind"`     // "shadowsocks"
-	Method   string `json:"method"`   // "aes-256-gcm"
-	Endpoint string `json:"endpoint"` // where the relay listens, host:port
-	Key      string `json:"key"`      // base64, 32 bytes; shared per node
-	Target   string `json:"target"`   // what the relay forwards to, on its loopback
-	MTU      int    `json:"mtu"`      // interface MTU to use with this transport
+	Kind string `json:"kind"` // "relay2"
+	obfs.Endpoint
+	Target string `json:"target"` // what the relay forwards to, on its loopback
+	MTU    int    `json:"mtu"`    // interface MTU to use with this transport
+	// The same node at other addresses, for when this one is blocked.
+	Others []obfs.Endpoint `json:"others"`
 }
 
 // --- Calls ---
@@ -275,16 +433,12 @@ func deviceName(name string) string {
 }
 
 func (c *Client) Register(req RegisterReq) (*RegisterResp, error) {
-	req.SupportsPSK = supportsPSK
 	req.DeviceName = deviceName(req.DeviceName)
-	var r RegisterResp
-	return &r, c.do("POST", "/api/v1/wg/register", req, &r)
+	return c.agree("/api/v1/wg/register", req.Pubkey, req.HeldPSK, &req.pskFields, &req)
 }
 
 func (c *Client) Rotate(req RotateReq) (*RegisterResp, error) {
-	req.SupportsPSK = supportsPSK
-	var r RegisterResp
-	return &r, c.do("POST", "/api/v1/wg/rotate", req, &r)
+	return c.agree("/api/v1/wg/rotate", req.Pubkey, "", &req.pskFields, &req)
 }
 
 // Notice is a message waiting for this account. There is no email address on

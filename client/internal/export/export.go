@@ -70,7 +70,7 @@ func Build(opts Options) (*Result, error) {
 		return nil, fmt.Errorf("keygen: %w", err)
 	}
 
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 	resp, err := c.Register(api.RegisterReq{
 		Pubkey:     pub,
 		DeviceName: opts.Name,

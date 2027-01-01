@@ -85,6 +85,17 @@ net.ipv4.conf.all.rp_filter=1
 # Anti-spoofing
 net.ipv4.conf.all.log_martians=1
 EOF
+    # Speed for the stealth relay. Room for a burst while the program is busy,
+    # and BBR, which does not take a lossy mobile network for a full one. Only
+    # where the kernel has them, for the reason given above ztv_has_ipv6.
+    if [[ -e /proc/sys/net/core/rmem_max ]]; then
+        printf 'net.core.rmem_max=8388608\nnet.core.wmem_max=8388608\n'
+    fi
+    if [[ -e /proc/sys/net/core/default_qdisc ]] \
+       && { grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null \
+            || modprobe -nq tcp_bbr 2>/dev/null; }; then
+        printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n'
+    fi
 }
 
 
@@ -349,7 +360,8 @@ ztv_mesh_ip6() {
 # --- meshd environment -----------------------------------------------------
 # $1 control url  $2 node psk  $3 node id  $4 role  $5 iface  $6 port
 # $7 mesh gateway (CIDR)  $8 nft table name
-# ztv_obfs_env <key> <listen> <wg-ports>
+# ztv_obfs_env <key> <listen> <wg-ports> <pin> <certificate> <control host:port>
+#              <spare addresses> <names to get a public certificate for>
 #
 # The relay's environment. The key is here and nowhere else on the node —
 # never an argument, because `ps` shows arguments to every account on the box.
@@ -358,7 +370,28 @@ ztv_obfs_env() {
 ZTV_OBFS_KEY=$1
 ZTV_OBFS_LISTEN=$2
 ZTV_OBFS_WG_PORTS=$3
+ZTV_OBFS_PIN=$4
+ZTV_OBFS_TLS=$5
+ZTV_OBFS_CONTROL=$6
+ZTV_OBFS_SPARE=$7
+ZTV_OBFS_ACME=$8
+ZTV_OBFS_HOPS=$ZTV_HOPS_FILE
 EOF
+}
+
+# Where meshd tells the relay which exit each entry port leads to. In memory.
+ZTV_HOPS_FILE="${ZTV_HOPS_FILE:-/run/ztv-mesh/hops.json}"
+
+# ztv_control_addr <control url>
+#
+# The one place the relay will connect a customer to besides WireGuard: the
+# control plane, for networks that block it. Nothing when that is not a public
+# HTTPS site, because the relay must never see a request it could read.
+ztv_control_addr() {
+    [[ "$1" == https://* && "$1" != *.onion* ]] || return 0
+    local h="${1#https://}"; h="${h%%/*}"
+    [[ "$h" == *:* ]] || h="$h:443"
+    printf '%s\n' "$h"
 }
 
 # ztv_obfs_ports <wg-port>

@@ -53,29 +53,39 @@ function render() {
   // carries the one thing state cannot tell us — that the running tunnel was
   // built before the setting changed, so the change is not in force yet.
   // The toggle shows the SETTING; the hint shows what is actually running.
-  // They disagree whenever the node this tunnel landed on has no relay, and
-  // the honest thing is to show both rather than let the tick mark imply a
-  // property the traffic does not have.
+  // They disagree when the server this tunnel landed on has no relay.
   const ob = $('ob-toggle'), obLabel = $('ob-label'), obHint = $('ob-hint');
   if (ob) {
     ob.checked = !!state.obfuscate;
     obLabel.textContent = state.obfuscate ? 'on' : 'off';
     if (state.relay_active) {
       obHint.textContent =
-        'On — packets are sealed so this does not look like WireGuard. ' +
-        'Slower. It does not hide who you are connected to, or how much.';
+        (state.max_stealth
+          ? 'On, at maximum — this looks like a visit to a website. '
+          : state.path === 'https'
+          ? 'On — UDP does not get through this network well, so the tunnel is ' +
+            'using HTTPS, which is slower. '
+          : 'On — a network filter cannot tell this is WireGuard. ') +
+        'It does not hide which server you are connected to, or how much you send.';
     } else if (state.obfuscate && state.tunnel_up) {
       obHint.textContent =
-        'Requested, but this node runs no relay — the tunnel is connected ' +
-        'directly and IS identifiable as WireGuard.';
+        (state.kill_switch && state.kill_switch_or_stealth
+          ? 'On, but your kill switch is too, and on Windows the two do not ' +
+            'work together. The kill switch won: '
+          : 'On, but this server does not offer it: ') +
+        'the tunnel is connected directly and IS identifiable as WireGuard.';
     } else if (state.obfuscate) {
       obHint.textContent =
-        'Will be used on the next connect, if the node you land on offers it.';
+        'Disguises the connection and gets it through networks that block VPNs.';
     } else {
       obHint.textContent =
-        'Off — full speed. Deep packet inspection can identify this as a ' +
-        'VPN. Turn on only if your network filters WireGuard.';
+        'Off — your network can tell this is a VPN, and may block it.';
     }
+    const mx = $('mx-toggle');
+    mx.checked = !!state.max_stealth;
+    $('mx-label').textContent = state.max_stealth ? 'on' : 'off';
+    $('mx-row').classList.toggle('hidden', !state.obfuscate);
+    $('mx-hint').classList.toggle('hidden', !state.obfuscate);
     if (obPending) {
       obHint.textContent =
         'Saved — applies on the next connect. The running tunnel still uses ' +
@@ -93,7 +103,8 @@ function render() {
         'Not available on this platform — wg-quick here drives pf, not iptables.';
     } else if (state.kill_switch) {
       ksHint.textContent =
-        'Traffic outside the tunnel is blocked, including your local network.';
+        'Traffic outside the tunnel is blocked, including your local network.' +
+        (state.kill_switch_or_stealth ? ' Stealth is not used while this is on.' : '');
     } else {
       ksHint.textContent =
         'If the tunnel drops, traffic falls back to your normal connection.';
@@ -877,22 +888,22 @@ $('topup-close').addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------------------
-// DPI protection (obfuscation)
+// Stealth
 // ---------------------------------------------------------------------------
 
-$('ob-toggle').addEventListener('change', async (e) => {
+async function setStealth(e, enabled, max, said) {
   const want = e.target.checked;
   const hint = $('ob-hint');
   e.target.disabled = true;
   try {
     await api('/api/obfuscate', {
-      method: 'POST', body: JSON.stringify({ enabled: want }),
+      method: 'POST', body: JSON.stringify({ enabled, max }),
     });
     // Same reasoning as the kill switch: the transport is chosen when the
     // tunnel is built, so flipping it under a live one would mean dropping
     // the connection of someone who clicked a checkbox.
     obPending = !!(state && state.tunnel_up);
-    toast(want ? 'DPI protection enabled' : 'DPI protection disabled');
+    toast(said + (want ? ' on' : ' off'));
   } catch (err) {
     e.target.checked = !want;
     obPending = false;
@@ -901,7 +912,12 @@ $('ob-toggle').addEventListener('change', async (e) => {
     e.target.disabled = false;
     await refresh();
   }
-});
+}
+
+$('ob-toggle').addEventListener('change', (e) =>
+  setStealth(e, e.target.checked, false, 'Stealth'));
+$('mx-toggle').addEventListener('change', (e) =>
+  setStealth(e, true, e.target.checked, 'Maximum stealth'));
 
 // ---------------------------------------------------------------------------
 // Kill switch

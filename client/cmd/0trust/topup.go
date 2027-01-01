@@ -60,7 +60,7 @@ func cmdTopup(args []string) error {
 	if st.Token == "" {
 		return fmt.Errorf("not logged in — run: 0trust login")
 	}
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 
 	// Show what the account has now, so a customer topping up early can see
 	// they are stacking onto it rather than replacing it.
@@ -181,7 +181,7 @@ func cmdTopupStatus(id string) error {
 	if err != nil {
 		return err
 	}
-	c := api.New(st.APIBase, st.Token)
+	c := api.New(st.APIBase, st.Token, st.Relays...)
 	s, err := c.PaymentStatus(id)
 	if err != nil {
 		return err

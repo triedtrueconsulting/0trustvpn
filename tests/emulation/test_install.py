@@ -882,7 +882,7 @@ http {{
     open(os.path.join(TMP, "node-obfs.env"), "w").write("OBFS_PORT=8443\n")
     rc2, out2 = refresh(env={"ZTV_ETC_NODE": os.path.join(TMP, "node-obfs.env")})
     check("a node built with the relay keeps it on a refresh",
-          rc2 == 0 and "0trust-obfs.service (udp/8443)" in out2, out2[-400:])
+          rc2 == 0 and "0trust-obfs.service (port 8443)" in out2, out2[-400:])
 
     # Refusing a box that is not a node matters: --refresh-node-files must
     # never be a way to half-install one.
@@ -1487,13 +1487,9 @@ http {{
     check("a node can be configured entirely by answering questions",
           "about to install" in out and "region/role   zur / both" in out,
           out[-600:])
-    check("and the port it recommends is the port it defaults to",
-          "wireguard     udp 443" in out,
-          "the help text says 443 is recommended; offering 51820 as the "
-          "default is how an operator takes the default and gets the thing "
-          "the text told them not to")
-    check("the relay is offered by default, so nodes actually carry it",
-          "DPI relay     udp 8443" in out, out[-400:])
+    check("the stealth relay is on by default, on the port every network lets out",
+          "stealth relay udp and tcp 443" in out, out[-400:])
+    check("and WireGuard keeps out of its way", "wireguard     udp 51820" in out, out[-400:])
 
     # Every validator must refuse and re-ask rather than accept.
     r = interactive(["banana", "node", "not-a-url", "https://cp.example.com",
@@ -1510,7 +1506,7 @@ http {{
         check(f"it refuses and re-asks: {what}", needle in out, out[-500:])
     # ...and having refused them all, still reaches a correct plan.
     check("and still arrives at a valid plan afterwards",
-          "region/role   rey / both" in out and "DPI relay     udp 8443" in out,
+          "region/role   rey / both" in out and "stealth relay udp and tcp 8443" in out,
           out[-500:])
 
     # Production, with the wallet deferred — an install that works before the

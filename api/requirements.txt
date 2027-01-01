@@ -13,4 +13,8 @@ fastapi==0.141.1
 uvicorn[standard]==0.52.4
 pydantic==2.13.5
 
+# ML-KEM-768, for api/pq.py. Its wheels carry their own OpenSSL, so this does
+# not depend on the one Ubuntu ships, which has no ML-KEM.
+cryptography==51.0.1
+
 # The /surf visitor proxy reuses these — it is FastAPI on its own port.

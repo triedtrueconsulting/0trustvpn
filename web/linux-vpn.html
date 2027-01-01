@@ -164,14 +164,15 @@ sudo 0trust connect zur    # zur, rey or buc</pre></li>
     <tbody>
       <tr><td>Block everything outside the tunnel</td><td><code>sudo 0trust connect --kill-switch</code></td></tr>
       <tr><td>Enter one country and exit another</td><td><code>sudo 0trust connect zur --exit buc</code></td></tr>
-      <tr><td>Hide the WireGuard signature from filters</td><td><code>sudo 0trust connect --obfuscate</code></td></tr>
+      <tr><td>See how the traffic is travelling</td><td><code>0trust status</code></td></tr>
       <tr><td>Set up a phone from this machine</td><td><code>sudo 0trust export --name phone</code></td></tr>
       <tr><td>Use the desktop window</td><td><code>sudo 0trust gui</code></td></tr>
       <tr><td>Disconnect</td><td><code>sudo 0trust disconnect</code></td></tr>
     </tbody>
   </table>
-  <p>Obfuscation slows the connection and not every server offers it. The
-  client tells you when it lands on one that does not. There is more on
+  <p>Stealth is on unless you turn it off with <code>--no-stealth</code>: the
+  connection does not look like WireGuard, and it moves to HTTPS by itself on
+  networks that block UDP. There is more on
   <a href="/multi-hop-vpn">when two hops are worth it</a>.</p>
 
   <h2>Common questions</h2>

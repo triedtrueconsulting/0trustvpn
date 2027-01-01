@@ -34,10 +34,15 @@ client/         Go module github.com/0trust/cli (Go 1.22, dep: skip2/go-qrcode)
     wg.go        Shared: GenKeypair (stdlib crypto/ecdh), BuildConfig, WriteConfig
     wg_unix.go   Linux/macOS: wg-quick + wg syncconf
     wg_windows.go Windows: wireguard.exe /installtunnelservice (official service)
-  internal/obfs/                  Shadowsocks AEAD transport, BOTH ends:
-    shadowsocks.go  packet format (pure stdlib; Pack/Unpack, Overhead=55)
-    relay.go        client-side Relay + node-side Server (allowlisted)
+  internal/obfs/                  The stealth transport, client and node:
+    packet.go       sealed UDP format
+    https.go        the HTTPS path, both ends, and the way to the control plane
+    link.go         one connection to a node: which path, and when to switch
+    relay.go        client side, a loopback socket WireGuard talks to
+    server.go       node side
     lifecycle.go    Spawn/Stop the detached relay process
+  internal/pq/                    ML-KEM agreement of WireGuard's pre-shared key
+                                  (the server's half is api/pq.py)
   internal/transport/transport.go The one place that decides direct vs
                                   obfuscated — connect, rotate and the GUI
   cmd/0trust-obfs/main.go         The node's relay daemon
@@ -489,60 +494,56 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   no fallback to a direct connection** — a silent downgrade restores the
   signal precisely when someone is interfering with Tor, the same reason the
   node's DNS fails closed. Default is off (direct), unchanged.
-- **Obfuscation is real, but OPT-IN on both ends — the default is still plain
-  WireGuard, which DPI identifies.** Never let copy imply otherwise in either
-  direction. A node runs the relay only with `install.sh --mode node
-  --obfs-port <n>` (default 0 = off), and a customer uses it only with
-  `0trust connect --obfuscate` or the GUI's DPI-protection switch (default
-  off, sticky like the kill switch). `client/internal/obfs` is the Shadowsocks
-  AEAD packet format, aes-256-gcm, pure stdlib, ONE implementation serving
-  both ends — `0trust-obfs` on the node and the client relay in the same
-  package. The PSK is used as the master key directly rather than through
-  Shadowsocks' MD5 EVP_BytesToKey, so we claim no shadowsocks-libev interop
-  and nothing should.
-  **The node relay is not a Shadowsocks server and must never become one.**
-  Every customer on a node holds the same relay key, so an unrestricted relay
-  is an open proxy with a published password. `NewServer` refuses an empty or
-  non-loopback allowlist, destinations are the node's own WireGuard ports
-  only, and hostnames are rejected outright so it never resolves for anybody.
-  **Its flow table is capped (`obfs.MaxFlows`), not merely reaped.** The
-  reaper evicts what is idle, which bounds the steady state and not the peak —
-  its own comment names running out of file descriptors as the failure mode,
-  and a sender doing thousands of packets a second from distinct source ports
-  reaches that inside one 30-second tick. The shared key makes "can produce a
-  valid packet" a low bar, and the source address is never verified before a
-  flow (a socket and a goroutine) is created, so a spoofed one costs the same.
-  Above the cap NEW flows are refused and established ones keep working —
-  evicting the oldest would let whoever is spraying push real customers off
-  the node. The cap only helps if it binds before the fd limit does, so
-  `0trust-obfs.service` sets `LimitNOFILE` explicitly and `test_obfs.py`
-  checks the two numbers against each other; below the cap, `ListenUDP` fails
-  first and the relay's per-packet error log becomes the denial of service.
+- **Stealth is the default on both ends, and it is two paths.**
+  `client/internal/obfs` is one implementation for the client, the node
+  (`0trust-obfs`) and the link between two nodes. Sealed UDP is tried first:
+  no constant byte, handshakes padded. HTTPS on TCP takes over when UDP gets
+  no answer, goes quiet or loses packets (`lossMeter`, downloads only), and
+  UDP is retried from there (`link.go`). Nodes
+  run it on 443 UDP and TCP; plain WireGuard, for the official app and
+  exported configs, is on 51820. "obfuscate" survives in names on the wire and
+  in state files; customers read "stealth".
+  **A stranger who connects must find a fresh nginx** (`decoy.go` writes its
+  answers byte for byte; Go's own HTTP server would give itself away), and one
+  who sends or replays UDP must find nothing. The packet counter follows the
+  clock, which is how a relay that restarted still refuses a recording.
+  **Maximum stealth is HTTPS only, one packet size, and never direct**: it
+  returns `Result.Err` instead of falling back. `--stealth` is the normal kind.
+  **A node may have spare addresses** (`relay_ips`), each with its own key, pin
+  and name, so two of them cannot be tied together. An account sees two and the
+  main one, the same ones every time: never publish the list. Everything that
+  keeps the relay out of the tunnel must cover all of them.
+  **With stealth on the client calls the control plane through a node first**
+  (`RelaysFirst`). The first contact ever is direct and shows our name; copy
+  must not promise otherwise.
+  **The relay must never become an open proxy.** Every customer on a node
+  holds the same key. A packet names a port, never an address; the ports are
+  the node's own, entry ports lead where meshd's `hops.json` says, and the one
+  other destination is the control plane, capped in time and size.
+  **Its flow table is capped (`obfs.MaxFlows`)**, new flows refused and old
+  ones kept, and `0trust-obfs.service` sets `LimitNOFILE` above what that adds
+  up to. `test_obfs.py` checks the two against each other.
   **The setting and the fact are different things everywhere.** `Obfuscate` is
-  what the customer asked for; `RelayActive` is whether a relay is really
-  carrying the traffic, and they differ whenever the node they landed on runs
-  none. `transport.Describe`/`Short` read the live process, and a node without
-  a relay produces a direct tunnel that SAYS SO rather than connecting as
-  though the request had been honoured.
-  **The decision lives in `client/internal/transport`, once.** Three callers
-  need it — connect, rotate and the GUI's connect handler — and rotate is the
-  reason it is shared: rotating moves the ENTRY node, which is the node the
-  relay dials, so a relay left running forwards to a box no longer in the
-  route. A second copy of this decision is a second chance to forget half of
-  it, which is exactly how rotate once shipped configs without the kill switch.
+  what the customer asked for; `RelayActive` and `transport.Path` say what
+  carries the traffic. A node without a relay gives a direct tunnel that SAYS
+  SO.
+  **The decision lives in `client/internal/transport`, once.** Rotating moves
+  the entry node, which is what the relay dials, so connect, rotate and the
+  GUI must share it.
   **MTU is published per transport (`WG_MTU` / `WG_MTU_OBFUSCATED`), never
-  computed in a client.** The relay adds 55 bytes (`obfs.Overhead`); a
-  handshake is 148 bytes and fits either way, so getting it wrong brings the
-  tunnel up healthy and then silently drops full-size packets — which reaches
-  the customer as "some sites hang" and is unattributable.
-  Also still true and still not obfuscation: port-level camouflage
-  (`--wg-port 443`, blends with QUIC in netflow — and it cannot share a port
-  with the relay; both ends refuse the collision), WireGuard's own silence to
-  unauthenticated packets, a jittered meshd check-in (`ZTV_POLL_JITTER`), and
-  keepalive chatter. What obfuscation does NOT give: authentication (shared
-  key), traffic-analysis resistance (sizes and timing unchanged), or a way
-  through a UDP block (it is UDP in, UDP out). `docs/DEPLOY.md` states all
-  four limits and `test_node.py` fails if any one of them goes missing.
+  computed in a client.** Probes are full size for the same reason: a
+  handshake fits anywhere, and a path that loses only big packets looks
+  healthy.
+  **On Windows the kill switch and stealth exclude each other.** WireGuard's
+  service only blocks when the tunnel claims every address, and a relayed one
+  cannot. An explicit kill switch wins over default stealth. The same gap let
+  Windows ask the local network's resolver, so `claimDNS` adds an NRPT rule
+  for `.` before the tunnel and `releaseDNS` removes it after. A disconnect
+  that leaves the rule leaves the customer without DNS.
+  What it does not give, stated in `docs/DEPLOY.md` with `test_node.py`
+  checking: authentication, traffic-analysis resistance, a way around a
+  blocked address or an inspecting proxy, or anything for the official
+  WireGuard app.
 - **Clients are handed `DNS = 10.64.0.1` (plus the v6 gateway where v6 is
   carried), so something must answer there.**
   `dnsmasq` on the mesh gateway, **`bind-dynamic`** (an open resolver on the
@@ -571,29 +572,22 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   describes — read directives, never prose.
   **Query logging must stay off** —
   privacy.html §4d and `audit-verify.sh`'s `node-dns-no-query-log` both say so.
-- **The per-device pre-shared key is the post-quantum hedge, and it is
-  all-or-nothing.** WireGuard mixes a 32-byte PSK into the handshake on top
-  of Curve25519, so breaking the curve is not on its own enough to read
-  recorded traffic — which is the harvest-now-decrypt-later threat the whole
-  product is built against. `devices.psk` holds it, generated by
-  `_device_psk()` from `secrets.token_bytes(32)`, and the SAME value goes to
-  the client (`preshared_key` in the peer dict) and to the exit node
-  (`/wg/peers`). **WireGuard refuses the handshake when one side has a PSK
-  and the other does not** — there is no graceful degradation, which makes
-  this unlike every other optional feature here. So it is opt-in FROM THE
-  CLIENT: `supports_psk` on register and rotate, default false, and the
-  stored key exists if and only if the last registration declared support.
-  That makes a downgrade self-healing — reinstall an older client and the key
-  is cleared rather than left for the node to demand. All three clients set
-  the flag inside their API layer, not at call sites: rotate rewrites the
-  whole config, and a call site that forgot it is how rotate once shipped
-  configs without the kill switch. meshd skips a peer with a malformed PSK
-  ENTIRELY rather than configuring it without one, because a peer written
-  without a key the control plane published is a tunnel that comes up and
-  passes nothing. It is NOT real post-quantum security: the PSK crosses
-  classical TLS, so it raises one break to two rather than removing the
-  problem. docs/AUDIT.md §5.6 states that plainly and `test_routing.py` [7b]
-  checks that both ends always agree.
+- **The per-device pre-shared key is agreed with ML-KEM-768 and is
+  all-or-nothing.** WireGuard mixes it into the handshake, so traffic recorded
+  today stays closed when X25519 falls. It is never sent: the client offers a
+  public key in register and rotate (`kem_ek`), the answer is a ciphertext,
+  and nodes get their devices' keys sealed to an ML-KEM key of their own.
+  `client/internal/pq`, `api/pq.py` and `PostQuantum.kt` share their label
+  strings; `test_obfs.py` runs them against each other. Never implement the
+  algorithm here. Clients keep a key for a week (`psk_id` names it), because a
+  new one costs a wait until the exit has polled.
+  **WireGuard refuses the handshake when one side has a key and the other does
+  not**, so it exists only while the last registration declared `supports_psk`,
+  and a downgrade clears it. Clients set the flag inside their API layer, not
+  at call sites. meshd skips a peer with a malformed key ENTIRELY.
+  Exported configs and the iOS app do not make the exchange: their key crosses
+  classical TLS. Authentication is classical everywhere. Say "recorded traffic
+  is protected", never "unbreakable" (docs/AUDIT.md §5.6).
 - **One peer per config, never a list.** WireGuard's AllowedIPs is a routing
   table: a second peer claiming `0.0.0.0/0` takes that prefix off the first.
   Handing the client three "for failover" left one working peer, two inert
@@ -843,7 +837,7 @@ docs/                             README, LAUNCH, AUDIT, ABUSE, DR
   before.rules; without it a node handshakes, answers DNS, looks healthy and
   carries nothing.
 
-- **The obfuscation relay's packets must not enter the tunnel they carry.** On
+- **The stealth relay's packets must not enter the tunnel they carry.** On
   Linux the relay sets `wg.RelayMark` and the config sets the same FwMark; on
   macOS and Windows the node's address is left out of AllowedIPs. Only
   `transport.Config` writes a client config, and only `wg.Apply` puts one in
@@ -1267,18 +1261,13 @@ encrypted DB backup + DR runbook, abuse/DMCA runbook, legal pages
    built to be their starting point.
 
 **Explicit v0.2 backlog:** system tray icon, native desktop window, APT repo
-for auto-updates, a macOS kill switch (pf, not iptables), and an obfuscation
-mode that survives a total UDP block (the same frames over TCP — the current
-relay is UDP in, UDP out). Obfuscation itself moved out of the backlog: see
-the invariant above. The iOS app moved out too, into `mobile/ios/`; what
-remains for it is a Mac, a Developer account and Apple's entitlement
-approval, not engineering.
+for auto-updates, a macOS kill switch (pf, not iptables), and a Windows one
+that works together with stealth. The iOS app moved out of it, into
+`mobile/ios/`; what remains there is a Mac, a Developer account and Apple's
+entitlement approval.
 
-**Obfuscation: CLI, GUI and Android have the switch. iOS does not.**
-WireGuardKit owns the packet path in the iOS extension and leaves nowhere to
-put a local UDP relay; the app ignores the `obfuscation` block and connects
-directly, which is the safe direction, and its copy must not mention DPI
-protection until that is untrue.
+**Stealth: CLI, GUI and Android have it. iOS does not**, ignores the
+`obfuscation` block and connects directly, and its copy must not promise it.
 
 **The Android transport is a SECOND implementation of the wire format, and
 that is the risk to manage.** `ObfsCrypto.kt` / `ObfsRelay.kt` cannot call the
@@ -1286,12 +1275,11 @@ Go binary — wireguard-android brings the tunnel up inside the app process, so
 the relay has to live there too. Two implementations can disagree, and a
 disagreement is a tunnel that silently will not come up in the one country
 where the customer needed it. The mitigation, and it is not optional:
-**those files and `AllowedIps.kt` carry no `android.*` reference**, so
+**those files, `PostQuantum.kt` and `AllowedIps.kt` carry no `android.*`
+reference**, so
 `test_obfs.py` [9] compiles them on a plain JVM and pushes real packets
 through the real `0trust-obfs` binary. Adding an Android import there deletes
-the only test that ever executes the app's copy of the transport. A mutation
-changing the HKDF info string to `ss-subkeyX` turns that check red, which is
-what makes it worth having.
+the only test that runs it against the Go relay before a pull request does.
 
 **On Android the routing loop is the thing to get right.** The tunnel's
 Endpoint becomes `127.0.0.1:<relay>`, so the relay's own upstream socket would
@@ -1313,24 +1301,9 @@ service stops it in `disconnect()`'s `finally` and on a failed connect, and
 `MainActivity` stops it when rendering the config throws, because by then it
 is already running.
 
-**The PLAIN path has now run on a device; the OBFUSCATED path still has not.**
-Built with `./gradlew assembleDebug`, installed on an Android 9 handset
-(2026-11-02), signed in against a live control plane and a live `zur` node,
-and it connects, resolves and browses. So the APK builds, the wire contract
-matches, `GoBackend` brings the tunnel up, and the device keypair persists —
-on real hardware, not in CI.
-
-That says nothing about obfuscation, and the distinction is not academic. A
-node runs the relay only with `--obfs-port <n>` and the default is 0, so even
-with the DPI-protection switch on, `RelayActive` is false and the client
-produces a direct tunnel that says so. The three things that only exist on
-the obfuscated path — the endpoint rewrite to `127.0.0.1:<relay>` reaching
-GoBackend, `AllowedIps.excludingV4()` actually keeping the relay's upstream
-socket out of the tun, and `WG_MTU_OBFUSCATED` — have STILL never run
-anywhere but the JVM. Exercising them needs a node started with an obfs port
-AND the switch on, and the routing exclusion is still the thing to expect
-trouble from: too little excluded loops the tunnel loudly, too much routes a
-slice of the internet outside the VPN silently.
+**A phone has run the plain path only** (Android 9 handset, 2026-11-02). The
+relayed path runs on the emulator in `tests/stack/android.py`. Android 8 and 9
+have no TLS 1.3, so they get sealed UDP and no HTTPS.
 
 The first on-device run is also what found the resolver bug above — a defect
 no parse, compile or emulation check could reach, because it was a systemd

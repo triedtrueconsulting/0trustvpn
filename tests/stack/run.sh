@@ -96,7 +96,7 @@ cat > "$WORK/site.py" <<'P'
 import http.server, socket, ssl, sys, threading
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        big = b"x" * 5_000_000 if self.path == "/big" else None
+        big = b"x" * {"/big": 5_000_000, "/huge": 400_000_000}.get(self.path, 0)
         body = big or self.client_address[0].removeprefix("::ffff:").encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -137,7 +137,9 @@ on net "ip addr add $SITE4/32 dev eth0; ip -6 addr add $SITE6/128 dev eth0
         net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.eth0.send_redirects=0
     systemd-run -q --unit site python3 /root/site.py
     systemd-run -q --unit chain python3 /root/chain.py
-    systemd-run -q --unit pebble /root/pebble -config /root/pebble.json
+    # Left alone it refuses one request in twenty, to try the client's retry,
+    # and certbot retries only once.
+    systemd-run -q --unit pebble -E PEBBLE_WFE_NONCEREJECT=0 /root/pebble -config /root/pebble.json
     sleep 3; systemctl is-active site chain pebble" || die "the pretend internet did not start"
 docker cp -q "$WORK/ca.crt" ztv-net:/usr/local/share/ca-certificates/lab.crt
 on net "update-ca-certificates >/dev/null 2>&1; curl -fsS https://acme.test:15000/roots/0" \
@@ -177,8 +179,9 @@ by_hand() {
             --region $r --role both --uses 20 --ttl 86400" | awk '/--provision-token/ {print $2}')"
         arch="$(on "$r" "dpkg --print-architecture; mkdir -p /root/r/client/dist")"
         docker cp -q "$WORK/0trust-obfs" "ztv-$r:/root/r/client/dist/0trust-obfs-linux-$arch"
+        spare=""; [[ "$r" == buc ]] && spare="--extra-ip 203.0.113.23"
         on "$r" "cd /root/r && ./scripts/install.sh --mode node --control-url https://$DOMAIN \
-            --region $r --role both --wg-port 51820 --obfs-port 443 \
+            --region $r --role both --wg-port 51820 --obfs-port 443 $spare \
             --provision-token $token --non-interactive" > "$WORK/$r.log" 2>&1 \
             || die "install.sh --mode node on $r"
     done
@@ -189,7 +192,7 @@ launch() {
         cd /root/r && ./scripts/check-wallet.sh --pin $ZPUB >/dev/null
         printf '%s\n' DOMAIN=$DOMAIN EMAIL=ops@example.com CONTROL=203.0.113.10 \
             NODE_ZUR=203.0.113.11 NODE_REY=203.0.113.12 NODE_BUC=203.0.113.13 \
-            WALLET_BTC=$ZPUB > ~/.0trust-launch/launch.conf" || die "the operator's computer"
+            SPARE_BUC=203.0.113.23 WALLET_BTC=$ZPUB > ~/.0trust-launch/launch.conf" || die "the operator's computer"
     key="$(on pc "cat ~/.0trust-launch/id_ed25519.pub")"
     for c in cp $NODES; do
         on "$c" "mkdir -p ~/.ssh; chmod 700 ~/.ssh; echo '$key' >> ~/.ssh/authorized_keys
@@ -197,14 +200,17 @@ launch() {
     done
     on pc "cd /root/r && ./scripts/launch.sh --plan" > "$WORK/plan.log" 2>&1 || die "launch.sh --plan"
     check "a dry run changes nothing" "" "$(on cp "ls /etc/0trust /opt/0trust-src 2>/dev/null")"
-    on pc "cd /root/r && ./scripts/launch.sh" 2>&1 | tee "$WORK/launch.log"
+    # The published relay can be older than this checkout.
+    arch="$(on pc "mkdir -p /root/relay; dpkg --print-architecture")"
+    docker cp -q "$WORK/0trust-obfs" "ztv-pc:/root/relay/0trust-obfs-linux-$arch"
+    on pc "cd /root/r && RELAY_DIR=/root/relay ./scripts/launch.sh" 2>&1 | tee "$WORK/launch.log"
     if [[ "${PIPESTATUS[0]}" != 0 ]]; then
         on pc "tail -n 60 ~/.0trust-launch/logs/control.log"
         die "launch.sh"
     fi
     # What an operator does to update: customers must not notice.
     keys="$(for r in $NODES; do on "$r" "wg show wg0 public-key"; done)"
-    on pc "cd /root/r && ./scripts/launch.sh" > "$WORK/again.log" 2>&1 || die "launch.sh, a second time"
+    on pc "cd /root/r && RELAY_DIR=/root/relay ./scripts/launch.sh" > "$WORK/again.log" 2>&1 || die "launch.sh, a second time"
     check "a second run keeps every node's key" "$keys" \
         "$(for r in $NODES; do on "$r" "wg show wg0 public-key"; done)"
 }
@@ -299,12 +305,125 @@ connect() { on cust "timeout 90 0trust connect $*" > "$WORK/connect.log" 2>&1 \
 
 check "before connecting, a website sees the customer" 203.0.113.100 "$(seen4)"
 for r in $NODES; do connect "$r"; through "$r" "$r"; done
-connect "--entry zur --exit rey"; through "two hops" rey
-connect "--obfuscate buc"; through "DPI protection" buc
-check "DPI protection is really on" yes \
-    "$(on cust "0trust status | grep -q 'transport.*obfuscated' && echo yes || echo no")"
-connect "--obfuscate --entry rey --exit zur"; through "DPI protection and two hops" zur
-connect "--obfuscate=false zur"; through "back to plain" zur
+connect "zur --exit rey"; through "two hops" rey
+
+step "stealth"
+# "net" routes everything between the machines, so it sees what a network
+# provider at either end would. A WireGuard packet starts with 1 to 4 and
+# three zero bytes.
+cat > "$WORK/spy.py" <<'P'
+"""Count the UDP packets passing through that are recognizably WireGuard."""
+import collections, socket, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0800))
+s.bind(("eth0", 0)); s.settimeout(1)
+seen, end = collections.Counter(), time.time() + 20
+while time.time() < end:
+    try: p = s.recv(2048)[14:]
+    except TimeoutError: continue
+    if p[9] == 17:
+        u = p[(p[0] & 15) * 4 + 8:]
+        seen["udp"] += 1
+        seen["wireguard"] += len(u) >= 32 and 1 <= u[0] <= 4 and u[1:4] == b"\0\0\0"
+print("udp" if seen["udp"] > 500 else "nothing", seen["wireguard"])
+P
+docker cp -q "$WORK/spy.py" ztv-net:/root/
+spy() { # expected, name
+    docker exec ztv-net python3 /root/spy.py > "$WORK/spy.txt" & local pid=$!
+    sleep 1; on cust "0trust disconnect" >/dev/null; connect "$3"
+    on cust "curl -s -m8 -o /dev/null http://$SITE4/big"
+    wait $pid; check "$2" "$1" "$(cat "$WORK/spy.txt")"
+}
+path() { on cust "0trust status" | sed -n 's/.*transport *: *//p'; }
+speed() { on cust "curl -s -m30 -o /dev/null -w '%{speed_download}' http://$SITE4/huge" \
+    | awk -v n="$1" '{printf "        %s: %.0f Mbit/s\n", n, $1 * 8 / 1e6}'; }
+spy "udp 0" "one hop: nothing on the wire is recognizable" buc
+through "stealth" buc
+check "stealth is on without being asked for" yes "$([[ "$(path)" == *"sealed UDP"* ]] && echo yes || path)"
+speed "stealth"
+spy "udp 0" "two hops: nor is anything between the nodes" "rey --exit zur"
+through "stealth and two hops" zur
+connect "--no-stealth zur"; through "plain WireGuard" zur
+check "which status calls direct" yes "$([[ "$(path)" == direct* ]] && echo yes || path)"
+speed "plain WireGuard"
+docker exec ztv-net python3 /root/spy.py > "$WORK/spy.txt" & sleep 1
+on cust "curl -s -m8 -o /dev/null http://$SITE4/big"; wait $!
+check "and is recognizable, so the check above means something" yes \
+    "$([[ "$(cut -d' ' -f2 "$WORK/spy.txt")" -gt 100 ]] && echo yes || cat "$WORK/spy.txt")"
+
+# A network that lets no UDP out, first under a live tunnel and then from the
+# start, and then one that blocks our website as well.
+connect "--stealth zur"
+on net "ip rule add from 203.0.113.100 ipproto udp blackhole pref 10"
+for _ in $(seq 20); do [[ "$(path)" == *HTTPS* ]] && break; sleep 1; done
+through "UDP cut under a live tunnel" zur
+check "it moved to HTTPS by itself" yes "$([[ "$(path)" == *HTTPS* ]] && echo yes || path)"
+speed "stealth over HTTPS"
+on cust "0trust disconnect" >/dev/null
+connect "rey --exit buc"; through "connecting where UDP is blocked, two hops" buc
+on cust "0trust disconnect" >/dev/null
+on net "ip rule add from 203.0.113.100 to 203.0.113.10 blackhole pref 11"
+connect zur; through "and where our website is blocked too" zur
+on net "ip rule del pref 10; ip rule del pref 11"
+
+# A filter that slows UDP down instead of blocking it.
+on cust "0trust disconnect" >/dev/null; connect zur
+on cust "nft add table ip slow
+    nft add chain ip slow in '{ type filter hook input priority 0; }'
+    nft add rule ip slow in ip saddr 203.0.113.11 meta l4proto udp numgen random mod 100 '<' 25 drop"
+for _ in $(seq 6); do
+    on cust "curl -s -m10 -o /dev/null http://$SITE4/huge"
+    [[ "$(path)" == *HTTPS* ]] && break
+done
+check "a quarter of UDP lost: it moved to HTTPS by itself" yes \
+    "$([[ "$(path)" == *HTTPS* ]] && echo yes || path)"
+through "where UDP is slowed down" zur
+on cust "nft flush chain ip slow in"
+
+# Either of a node's addresses can be on somebody's list.
+for a in 203.0.113.13 203.0.113.23; do
+    on net "ip rule add from 203.0.113.100 to $a blackhole pref 12"
+    on cust "0trust disconnect" >/dev/null; connect buc; through "with $a blocked" buc
+    on net "ip rule del pref 12"
+done
+
+on cust "0trust disconnect" >/dev/null; connect "--max-stealth zur"
+through "maximum stealth" zur
+check "which is HTTPS from the start" yes "$([[ "$(path)" == *HTTPS* ]] && echo yes || path)"
+speed "maximum stealth"
+
+# Outside the tunnel nothing may name us or look a name up, while connecting too.
+cat > "$WORK/leak.py" <<'P'
+"""Count this machine's lookups, and mentions of our name, outside the tunnel."""
+import socket, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+s.bind(("eth0", 0)); s.settimeout(1)
+packets = dns = named = 0
+end = time.time() + 25
+while time.time() < end:
+    try: p = s.recv(65535)
+    except TimeoutError: continue
+    packets += 1
+    named += b"0trust" in p
+    if p[12:14] == b"\x08\x00" and p[23] in (6, 17):
+        n = 14 + (p[14] & 15) * 4
+        # port 53, or 853 for lookups over TLS
+        dns += any(q in (b"\x00\x35", b"\x03\x55") for q in (p[n:n + 2], p[n + 2:n + 4]))
+print("busy" if packets > 100 else "nothing seen", dns, named)
+P
+docker cp -q "$WORK/leak.py" ztv-cust:/root/
+leaks() { # name, how to connect
+    on cust "0trust disconnect" >/dev/null
+    docker exec ztv-cust python3 /root/leak.py > "$WORK/leak.txt" & local pid=$!
+    sleep 1; connect "$2"
+    on cust "getent ahostsv4 example.com; curl -s -m8 -o /dev/null http://$SITE4/big" >/dev/null
+    wait $pid
+    check "$1: no lookup and no mention of us outside the tunnel" "busy 0 0" "$(cat "$WORK/leak.txt")"
+}
+leaks "maximum stealth" "--max-stealth zur"
+leaks "stealth" "--stealth zur"
+check "a stranger finds an ordinary web server" "200 nginx/1.24.0 (Ubuntu)" \
+    "$(on cust "curl -sk -m8 -o /dev/null -w '%{http_code} %header{server}' https://203.0.113.11/")"
+on cust "0trust disconnect" >/dev/null; connect zur; through "back on an open network" zur
 
 step "nothing leaks"
 connect zur

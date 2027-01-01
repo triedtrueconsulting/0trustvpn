@@ -44,7 +44,7 @@ Facts worth getting right, because they are the ones usually got wrong:
 - [Renew Your VPN Subscription](https://0trustvpn.com/renew): Top up an existing 0trustvpn account. Paste your token, pick a term, pay in crypto. New time stacks on whatever is left, and your token does not change.
 - [Invite a Friend](https://0trustvpn.com/invite): Share your 0trustvpn invite link. When a friend pays for their first month you both get a free one, and we delete the record of who invited whom.
 - [Download VPN for Windows, macOS, Linux & Android](https://0trustvpn.com/download): Free download for Windows, macOS, Linux and Android, with PGP-signed checksums so you can verify the bytes we built. On iPhone, export a QR to WireGuard.
-- [VPN Help & FAQ](https://0trustvpn.com/help): How to set up the VPN, why we take crypto only, what multi-hop and the kill switch do, what happens if you lose your token, and exactly what we log. 21 answers.
+- [VPN Help & FAQ](https://0trustvpn.com/help): How to set up the VPN, why we take crypto only, what multi-hop and the kill switch do, what happens if you lose your token, and exactly what we log. 26 answers.
 - [No-Logs VPN Proof](https://0trustvpn.com/audit): Most VPNs ask you to trust a no-logs claim. This one ships the evidence: what is stored, what is not, and a verifier you can run against a live server yourself.
 - [VPN Server Status](https://0trustvpn.com/status): Live status of the 0trustvpn mesh: the three nodes in Zurich, Reykjavik and Bucharest, and the control plane. Per-region, refreshed every 60 seconds.
 - [Privacy Policy](https://0trustvpn.com/privacy): Exactly what 0trustvpn stores, what it never collects, and for how long. Written to match the audit pack line for line, so the two can be checked.

@@ -317,12 +317,16 @@ type StateView struct {
 	// would draw it "off" whatever the real setting is.
 	KillSwitch          bool `json:"kill_switch"`
 	KillSwitchSupported bool `json:"kill_switch_supported"`
+	// Windows can do one of the two. See transport.Apply.
+	KillSwitchOrStealth bool `json:"kill_switch_or_stealth"`
 	// Obfuscate is the SETTING; RelayActive is the FACT. They differ
 	// whenever the node the customer landed on runs no relay, and the page
 	// must render the fact — someone reading "obfuscated" while sending
 	// plain WireGuard is the worst outcome this feature has.
 	Obfuscate   bool   `json:"obfuscate"`
+	MaxStealth  bool   `json:"max_stealth"`
 	RelayActive bool   `json:"relay_active"`
+	Path        string `json:"path"` // "udp" or "https", empty while unknown
 	Transport   string `json:"transport"`
 }
 
@@ -381,14 +385,17 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 
 		KillSwitch:          st.KillSwitch,
 		KillSwitchSupported: wg.KillSwitchSupported(),
+		KillSwitchOrStealth: runtime.GOOS == "windows",
 		Obfuscate:           st.Obfuscate,
+		MaxStealth:          st.MaxStealth,
 		RelayActive:         transport.Running(st),
+		Path:                transport.Path(st),
 		Transport:           transport.Short(st),
 	}
 	if st.Token != "" {
 		view.Token = config.MaskToken(st.Token)
 		// Best-effort status fetch; don't fail the whole call if API is down
-		c := api.New(st.APIBase, st.Token)
+		c := transport.Client(st)
 		if s := cachedStatus(c, r.URL.Query().Get("refresh") == "1"); s != nil {
 			view.Status = s.Status
 			view.ExpiresAt = s.ExpiresAt
@@ -531,10 +538,11 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	c := api.New(st.APIBase, st.Token)
+	c := transport.Client(st)
 	resp, err := c.Register(api.RegisterReq{
 		Pubkey: st.PublicKey, DeviceName: st.DeviceName,
 		Region: body.Region, ExitRegion: body.ExitRegion,
+		HeldPSK: st.HeldPSK(),
 	})
 	if err != nil {
 		writeErr(w, 502, err.Error())
@@ -567,6 +575,10 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if tr.Err != nil {
+		writeErr(w, 409, tr.Err.Error())
+		return
+	}
 
 	if _, err := wg.Apply(transport.Config(st, resp, tr)); err != nil {
 		writeErr(w, 500, err.Error())
@@ -590,7 +602,7 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		"exit_node":  resp.ExitNode,
 		"endpoint":   endpoint,
 		// What the transport actually is, and why, so the page can show a
-		// customer who asked for obfuscation and did not get it.
+		// customer who asked for stealth and did not get it.
 		"obfuscated":      tr.Active,
 		"transport_notes": tr.Notes,
 	})
@@ -644,7 +656,7 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c := api.New(st.APIBase, st.Token)
+	c := transport.Client(st)
 	resp, err := c.Rotate(api.RotateReq{
 		Pubkey: st.PublicKey, Region: st.EntryRegion, ExitRegion: st.ExitRegion,
 	})
@@ -656,6 +668,10 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 	tr := transport.Apply(st, resp)
 	if err := st.Save(); err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if tr.Err != nil {
+		writeErr(w, 409, tr.Err.Error())
 		return
 	}
 
@@ -737,7 +753,7 @@ func handleDevices(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	devices, err := api.New(st.APIBase, st.Token).Devices()
+	devices, err := transport.Client(st).Devices()
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -771,7 +787,7 @@ func handleNotices(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	notices, err := api.New(st.APIBase, st.Token).Notices()
+	notices, err := transport.Client(st).Notices()
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -805,7 +821,7 @@ func handleNoticeRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	if err := api.New(st.APIBase, st.Token).MarkNoticeRead(req.ID); err != nil {
+	if err := transport.Client(st).MarkNoticeRead(req.ID); err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -837,7 +853,7 @@ func handleRemoveDevice(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not signed in")
 		return
 	}
-	if err := api.New(st.APIBase, st.Token).DeleteDevice(req.Pubkey); err != nil {
+	if err := transport.Client(st).DeleteDevice(req.Pubkey); err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -1054,7 +1070,7 @@ func handleTopup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not logged in")
 		return
 	}
-	c := api.New(st.APIBase, st.Token)
+	c := transport.Client(st)
 	inv, err := c.Topup(api.TopupReq{Months: body.Months, Currency: body.Currency})
 	if err != nil {
 		writeErr(w, 502, err.Error())
@@ -1093,7 +1109,7 @@ func handleTopupStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "not logged in")
 		return
 	}
-	s, err := api.New(st.APIBase, st.Token).PaymentStatus(id)
+	s, err := transport.Client(st).PaymentStatus(id)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -1109,7 +1125,7 @@ func handleTopupStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleObfuscate flips the persisted obfuscation setting.
+// handleObfuscate flips the persisted stealth setting.
 //
 // Like the kill switch it does not touch a live tunnel: the transport is
 // chosen when the tunnel is built, and swapping it under a running
@@ -1122,6 +1138,7 @@ func handleObfuscate(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Enabled bool `json:"enabled"`
+		Max     bool `json:"max"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes)).Decode(&body); err != nil {
 		writeErr(w, 400, "malformed request")
@@ -1132,13 +1149,13 @@ func handleObfuscate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	st.Obfuscate = body.Enabled
+	st.Obfuscate, st.MaxStealth = body.Enabled, body.Enabled && body.Max
 	if err := st.Save(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"ok": true, "obfuscate": st.Obfuscate, "applies": "next connect",
+		"ok": true, "obfuscate": st.Obfuscate, "max_stealth": st.MaxStealth, "applies": "next connect",
 	})
 }
 

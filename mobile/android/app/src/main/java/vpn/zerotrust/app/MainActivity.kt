@@ -122,6 +122,7 @@ class MainActivity : ComponentActivity() {
                             onSelectEntry = { viewModel.selectEntry(it) },
                             onSelectExit = { viewModel.selectExit(it) },
                             onSetObfuscate = { viewModel.setObfuscate(it) },
+                            onSetMaxStealth = { viewModel.setMaxStealth(it) },
                             onLogout = { viewModel.logout() },
                             onRefreshDevices = { viewModel.refreshDevices() },
                             onRemoveDevice = { viewModel.removeDevice(it) },
@@ -294,6 +295,7 @@ fun MainScreen(
     onSelectEntry: (String) -> Unit,
     onSelectExit: (String?) -> Unit,
     onSetObfuscate: (Boolean) -> Unit,
+    onSetMaxStealth: (Boolean) -> Unit,
     onLogout: () -> Unit,
     onRefreshDevices: () -> Unit,
     onRemoveDevice: (String) -> Unit,
@@ -339,7 +341,7 @@ fun MainScreen(
             onSelectEntry = onSelectEntry,
             onSelectExit = onSelectExit,
         )
-        ProtectionCard(ui = ui, onSetObfuscate = onSetObfuscate)
+        ProtectionCard(ui, onSetObfuscate, onSetMaxStealth)
         AccountCard(ui = ui)
         DevicesCard(
             ui = ui,
@@ -581,7 +583,11 @@ private fun RoutingCard(
 }
 
 @Composable
-private fun ProtectionCard(ui: UiState, onSetObfuscate: (Boolean) -> Unit) {
+private fun ProtectionCard(
+    ui: UiState,
+    onSetObfuscate: (Boolean) -> Unit,
+    onSetMaxStealth: (Boolean) -> Unit,
+) {
     Panel(spacing = 16) {
         PanelTitle("Protection")
         // The switch shows the SETTING; this line shows what is actually
@@ -589,24 +595,31 @@ private fun ProtectionCard(ui: UiState, onSetObfuscate: (Boolean) -> Unit) {
         // runs no relay, and showing only the switch would let a tick mark
         // imply the traffic is unrecognizable when it is plain WireGuard.
         SwitchRow(
-            title = "DPI protection",
+            title = "Stealth",
             hint = when {
                 ui.obfuscationActive ->
-                    "On — packets are sealed, so this does not look " +
-                    "like WireGuard. Slower."
+                    "On — a network filter cannot tell this is WireGuard, " +
+                    "and HTTPS takes over where UDP is blocked."
                 ui.obfuscate && ui.tunnel == ConnState.Connected ->
                     "Requested, but this node runs no relay — connected " +
                     "directly and identifiable as WireGuard."
                 ui.obfuscate ->
-                    "Applies on the next connect, if the node you land " +
-                    "on offers it."
+                    "Disguises the connection and gets it through networks " +
+                    "that block VPNs."
                 else ->
-                    "Off — full speed. Your network can tell this is a VPN."
+                    "Off — your network can tell this is a VPN."
             },
             checked = ui.obfuscate,
             onChange = onSetObfuscate,
             hintColor = if (ui.obfuscate && !ui.obfuscationActive &&
                             ui.tunnel == ConnState.Connected) ZT_TerraText else ZT_InkFnt,
+        )
+        if (ui.obfuscate) SwitchRow(
+            title = "Maximum stealth",
+            hint = "HTTPS only, and every packet the same size. Slower, and " +
+                   "uses more data. Applies the next time you connect.",
+            checked = ui.maxStealth,
+            onChange = onSetMaxStealth,
         )
     }
 }

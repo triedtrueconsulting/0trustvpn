@@ -138,6 +138,14 @@ every item below blocks the one under it.
       - 🇮🇸 **Reykjavik, Iceland** — 1984.is or FlokiNET
       - 🇷🇴 **Bucharest, Romania** — M247, Hosterion, or FlokiNET
       ~€4/mo each, ~€12/mo for the trio.
+      Rent **one or two extra IPv4 addresses for each node** at the same time,
+      in different ranges if the provider lets you choose. Customers move to
+      them by themselves when one is blocked. Put them in `SPARE_ZUR`,
+      `SPARE_REY` and `SPARE_BUC` in `launch.conf`. Ask the price; it is not in
+      the summary below.
+- [ ] Optional: for each node, a cheap domain that says nothing about a VPN and
+      is not connected to the others, pointed at the node (`NAME_ZUR` and so
+      on). The node then has a real certificate, like any website.
 - [ ] Pay each provider in crypto if possible. Use anonymous registration where the provider allows it.
 
 ### DNS

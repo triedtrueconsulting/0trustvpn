@@ -1,178 +1,148 @@
 package vpn.zerotrust.app
 
-import java.net.Inet4Address
-import java.net.Inet6Address
-import java.net.InetAddress
-import java.net.InetSocketAddress
+import java.nio.ByteBuffer
+import java.security.GeneralSecurityException
 import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.ThreadLocalRandom
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * The Shadowsocks AEAD packet format (aes-256-gcm), as the desktop client and
- * the node relay speak it.
+ * The sealed UDP packet, as client/internal/obfs/packet.go defines it.
  *
- * This is a second implementation of a format the Go package
- * `client/internal/obfs` already implements, which is a cost worth naming:
- * two implementations can disagree, and a disagreement here is a tunnel that
- * silently will not come up. It exists because the Android app cannot run the
- * Go binary — wireguard-android brings the tunnel up in this process, and the
- * relay has to live in the same process to sit in front of it.
- *
- * The mitigation for having two is that they are tested AGAINST EACH OTHER,
- * not each against itself: `tests/emulation/test_obfs.py` compiles this file
- * on the JVM and pushes real packets through the real `0trust-obfs` binary.
- * Nothing here is checked by reading it.
- *
- * Deliberately no Android imports anywhere in this file or [ObfsRelay]. That
- * is what makes the above possible: on a machine with no Android SDK these
- * two classes still compile and run, so the part of the feature that carries
- * customer packets is executed by CI rather than merely parsed.
- *
- * What this is and is not: see the package comment on the Go side. Briefly —
- * it removes WireGuard's protocol fingerprint, it is not authentication (the
- * key is shared by every customer on a node), it is not traffic-analysis
- * resistance, and it does not survive a block on UDP itself.
+ * This is a second implementation of that format, because the app cannot run
+ * the Go program: wireguard-android brings the tunnel up in this process, so
+ * the relay has to live here too. Two implementations can disagree, and a
+ * disagreement is a tunnel that will not come up, so
+ * tests/emulation/test_obfs.py compiles this file and pushes packets through
+ * the real `0trust-obfs`. That only works while there is no android.* import
+ * here, in [ObfsRelay], [AllowedIps] or [PskOffer].
  */
 object ObfsCrypto {
-
     const val KEY_LEN = 32
-    const val SALT_LEN = 32
-    private const val TAG_LEN = 16
-    private const val ADDR_LEN_V4 = 7      // ATYP + 4 + port
-    private const val ADDR_LEN_V6 = 19     // ATYP + 16 + port
+    const val HDR = 16
+    const val INNER = 5
+    const val TAG = 16
 
-    private const val ATYP_IPV4 = 1
-    private const val ATYP_DOMAIN = 3
-    private const val ATYP_IPV6 = 4
+    /** Room to leave in front of a payload, so it is sealed where it lies. */
+    const val HEADROOM = HDR + INNER
 
-    /**
-     * Bytes this transport adds to every datagram. Must equal `obfs.Overhead`
-     * in the Go package; a test asserts the two agree by measuring a real
-     * packet rather than comparing constants.
-     */
-    const val OVERHEAD = SALT_LEN + ADDR_LEN_V4 + TAG_LEN   // 55
+    /** What sealing adds to a full-size packet. */
+    const val OVERHEAD = HEADROOM + TAG
 
-    private val rng = SecureRandom()
+    const val DATA = 0
+    const val PROBE = 1
+    const val ACK = 2
 
-    /**
-     * Decode and size-check a base64 pre-shared key.
-     *
-     * `java.util.Base64` rather than `android.util.Base64`, which is not a
-     * style preference: an android.* reference here would stop this file
-     * compiling on a machine without the SDK, and compiling there is the
-     * whole reason this class is separate — it is how the interop test runs
-     * the real code against the real Go relay. minSdk is 26, where
-     * java.util.Base64 is present on every supported device.
-     */
+    const val TO_NODE = "0trust relay v2 to node"
+    const val TO_CLIENT = "0trust relay v2 to client"
+
+    val rng = SecureRandom()
+
     fun parseKey(b64: String): ByteArray {
-        val raw = java.util.Base64.getDecoder().decode(b64.trim())
-        require(raw.size == KEY_LEN) { "obfs: key is ${raw.size} bytes, want $KEY_LEN" }
+        val raw = Base64.getDecoder().decode(b64.trim())
+        require(raw.size == KEY_LEN) { "relay key is ${raw.size} bytes, want $KEY_LEN" }
         return raw
     }
 
-    /**
-     * RFC 5869 extract-and-expand over SHA-1, which is what the Shadowsocks
-     * AEAD spec calls for. SHA-1's collision weakness does not reach
-     * HMAC-SHA1 used as a KDF, and the choice is the packet format's, not
-     * ours.
-     */
-    private fun hkdfSha1(secret: ByteArray, salt: ByteArray, info: ByteArray, n: Int): ByteArray {
-        val ext = Mac.getInstance("HmacSHA1")
-        ext.init(SecretKeySpec(salt, "HmacSHA1"))
-        val prk = ext.doFinal(secret)
-
-        val out = ByteArray(n)
-        var filled = 0
-        var prev = ByteArray(0)
-        var counter = 1
-        while (filled < n) {
-            val h = Mac.getInstance("HmacSHA1")
-            h.init(SecretKeySpec(prk, "HmacSHA1"))
-            h.update(prev)
-            h.update(info)
-            h.update(counter.toByte())
-            prev = h.doFinal()
-            val take = minOf(prev.size, n - filled)
-            System.arraycopy(prev, 0, out, filled, take)
-            filled += take
-            counter++
+    fun hmac(key: ByteArray, vararg parts: ByteArray): ByteArray =
+        Mac.getInstance("HmacSHA256").run {
+            init(SecretKeySpec(key, "HmacSHA256"))
+            parts.forEach { update(it) }
+            doFinal()
         }
-        return out
-    }
 
-    private fun cipherFor(psk: ByteArray, salt: ByteArray, mode: Int): Cipher {
-        val sub = hkdfSha1(psk, salt, "ss-subkey".toByteArray(Charsets.US_ASCII), KEY_LEN)
-        val c = Cipher.getInstance("AES/GCM/NoPadding")
-        // Twelve zero bytes, which is correct here and would be a catastrophe
-        // anywhere else: the subkey is derived from a fresh random salt on
-        // every packet, so no (key, nonce) pair is ever reused. That is the
-        // spec's design and the reason the salt is not optional.
-        c.init(mode, SecretKeySpec(sub, "AES"), GCMParameterSpec(TAG_LEN * 8, ByteArray(12)))
-        return c
-    }
+    /** HKDF-SHA256 for one 32-byte key. */
+    fun hkdf(secret: ByteArray, salt: ByteArray?, info: String): ByteArray =
+        hmac(hmac(salt ?: ByteArray(32), secret), info.toByteArray(), byteArrayOf(1))
 
-    private fun appendAddr(dst: InetSocketAddress): ByteArray {
-        val a = dst.address
-        val body: ByteArray = when (a) {
-            is Inet4Address -> byteArrayOf(ATYP_IPV4.toByte()) + a.address
-            is Inet6Address -> byteArrayOf(ATYP_IPV6.toByte()) + a.address
-            else -> throw IllegalArgumentException("obfs: unsupported address $a")
+    /** One direction of one session. Not for use by two threads at once. */
+    class Session(key: ByteArray, val sid: Long, direction: String, private val mode: Int) {
+        private val hdr = Cipher.getInstance("AES/ECB/NoPadding").apply {
+            init(mode, SecretKeySpec(hkdf(key, null, "$direction header"), "AES"))
         }
-        val p = dst.port
-        return body + byteArrayOf((p ushr 8).toByte(), (p and 0xff).toByte())
-    }
+        private val bodyKey = SecretKeySpec(
+            hkdf(key, ByteBuffer.allocate(8).putLong(sid).array(), "$direction body"), "AES")
+        private val body = Cipher.getInstance("AES/GCM/NoPadding")
+        private val nonce = ByteArray(12)
+        private val head = ByteArray(HDR)
 
-    /** Destination and payload read out of an opened packet. */
-    data class Opened(val dst: InetSocketAddress, val payload: ByteArray)
+        // The counter is the nonce and must never repeat for a session id. It
+        // follows the clock, so the node can refuse a recorded packet.
+        private var ctr = System.currentTimeMillis() * 1_000_000L
 
-    private fun parseAddr(b: ByteArray): Opened {
-        require(b.isNotEmpty()) { "obfs: packet too short" }
-        return when (b[0].toInt() and 0xff) {
-            ATYP_IPV4 -> {
-                require(b.size >= ADDR_LEN_V4) { "obfs: packet too short" }
-                val ip = InetAddress.getByAddress(b.copyOfRange(1, 5))
-                val port = ((b[5].toInt() and 0xff) shl 8) or (b[6].toInt() and 0xff)
-                Opened(InetSocketAddress(ip, port), b.copyOfRange(ADDR_LEN_V4, b.size))
+        /** Move the counter up to the clock. */
+        fun touch() { ctr = maxOf(ctr, System.currentTimeMillis() * 1_000_000L) }
+
+        // What was opened: the highest counter, and how many packets. The
+        // other end counts up by one each time, so the difference is loss.
+        @Volatile var top = 0L
+            private set
+        @Volatile var opened = 0L
+            private set
+
+        private fun bodyFor(ctr: Long): Cipher {
+            ByteBuffer.wrap(nonce).putLong(4, ctr)
+            body.init(mode, bodyKey, GCMParameterSpec(TAG * 8, nonce))
+            return body
+        }
+
+        /**
+         * Seal the [n] bytes at [HEADROOM] in place and return the packet's
+         * length. [buf] needs [pad] + [TAG] spare bytes after them.
+         */
+        fun seal(buf: ByteArray, n: Int, type: Int, port: Int, pad: Int): Int {
+            ctr++
+            buf[HDR] = type.toByte()
+            putU16(buf, HDR + 1, port)
+            putU16(buf, HDR + 3, n)
+            buf.fill(0, HEADROOM + n, HEADROOM + n + pad)
+            val len = bodyFor(ctr).doFinal(buf, HDR, INNER + n + pad, buf, HDR)
+            ByteBuffer.wrap(head).putLong(sid).putLong(ctr)
+            hdr.doFinal(head, 0, HDR, buf, 0)
+            return HDR + len
+        }
+
+        /**
+         * Open a packet in place. The payload is at [HEADROOM]. Returns its
+         * length shifted left by 8, with the type in the low byte, or -1 for
+         * anything that is not ours.
+         */
+        fun open(buf: ByteArray, len: Int): Int {
+            if (len < OVERHEAD) return -1
+            hdr.doFinal(buf, 0, HDR, head, 0)
+            val h = ByteBuffer.wrap(head)
+            if (h.getLong() != sid) return -1
+            val c = h.getLong()
+            val inner = try {
+                bodyFor(c).doFinal(buf, HDR, len - HDR, buf, HDR)
+            } catch (e: GeneralSecurityException) {
+                return -1
             }
-            ATYP_IPV6 -> {
-                require(b.size >= ADDR_LEN_V6) { "obfs: packet too short" }
-                val ip = InetAddress.getByAddress(b.copyOfRange(1, 17))
-                val port = ((b[17].toInt() and 0xff) shl 8) or (b[18].toInt() and 0xff)
-                Opened(InetSocketAddress(ip, port), b.copyOfRange(ADDR_LEN_V6, b.size))
-            }
-            // Refused outright, exactly as on the Go side. The only
-            // destination this transport ever carries is a node's own
-            // loopback WireGuard port, so a hostname has no legitimate use —
-            // and accepting one would mean resolving on behalf of whoever
-            // sent the packet.
-            ATYP_DOMAIN -> throw IllegalArgumentException(
-                "obfs: hostname destinations are not carried")
-            else -> throw IllegalArgumentException("obfs: unknown address type ${b[0]}")
+            opened += 1
+            top = maxOf(top, c)
+            val n = u16(buf, HDR + 3)
+            return if (INNER + n > inner) -1 else (n shl 8) or buf[HDR].toInt()
         }
-    }
-
-    /** Seal one datagram addressed to [dst]. */
-    fun pack(psk: ByteArray, dst: InetSocketAddress, data: ByteArray): ByteArray {
-        val salt = ByteArray(SALT_LEN).also { rng.nextBytes(it) }
-        val plain = appendAddr(dst) + data
-        val sealed = cipherFor(psk, salt, Cipher.ENCRYPT_MODE).doFinal(plain)
-        return salt + sealed
     }
 
     /**
-     * Open one datagram. Throws on anything that does not authenticate;
-     * callers must drop it without replying, so an unauthenticated prober
-     * learns nothing from the difference between a wrong key and a closed
-     * port.
+     * Random padding for a payload. WireGuard's handshake messages and its
+     * keepalive always have the same length, and a fixed length is a
+     * signature. The customer's own traffic is left alone.
      */
-    fun unpack(psk: ByteArray, pkt: ByteArray, len: Int = pkt.size): Opened {
-        require(len >= SALT_LEN + TAG_LEN) { "obfs: packet too short" }
-        val salt = pkt.copyOfRange(0, SALT_LEN)
-        val body = pkt.copyOfRange(SALT_LEN, len)
-        val plain = cipherFor(psk, salt, Cipher.DECRYPT_MODE).doFinal(body)
-        return parseAddr(plain)
+    fun padFor(buf: ByteArray, off: Int, n: Int): Int =
+        if (n in 1..255 && (n == 32 || buf[off].toInt() != 4))
+            24 + ThreadLocalRandom.current().nextInt(400) else 0
+
+    fun u16(b: ByteArray, at: Int): Int =
+        ((b[at].toInt() and 0xff) shl 8) or (b[at + 1].toInt() and 0xff)
+
+    fun putU16(b: ByteArray, at: Int, v: Int) {
+        b[at] = (v ushr 8).toByte()
+        b[at + 1] = v.toByte()
     }
 }

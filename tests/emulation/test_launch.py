@@ -88,7 +88,7 @@ for name, change, want in [
     ("another wallet than the pinned one", dict(WALLET_BTC=ZPUB), "wallet.pin"),
     ("the private backup key", dict(BACKUP_KEY="AGE-SECRET-KEY-1ABC"), "PRIVATE key"),
     ("a port multi-hop needs", dict(WG_PORT="53000"), "52000-59999"),
-    ("both services on one port", dict(OBFS_PORT="443"), "must differ"),
+    ("both services on one port", dict(WG_PORT="443"), "must differ"),
     ("a misspelled setting", dict(EMIAL="x"), "unknown setting EMIAL"),
 ]:
     open(ARGV, "w").close()

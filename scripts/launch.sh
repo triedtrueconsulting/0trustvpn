@@ -33,13 +33,20 @@
 #   NODE_ZUR=...                leave a node out and it is skipped; run again
 #   NODE_REY=...                once you have it
 #   NODE_BUC=...
+#   SPARE_ZUR=                  more addresses rented for the same server, with
+#   SPARE_REY=                  commas. Stealth customers are sent to these, so
+#   SPARE_BUC=                  blocking one address does not cut them off
+#   NAME_ZUR=                   names of your own that lead to a node's address,
+#   NAME_REY=                   with commas. Each gets a public certificate, so
+#   NAME_BUC=                   the node looks like a website. Certificates are
+#                               published, so nothing in a name may say VPN
 #   WALLET_BTC=zpub...          PUBLIC key, or "later" for free trials only
 #   BACKUP_KEY=                 age1..., "skip", or empty: use or make the one
 #                               in ~/.0trust-keys
 #   CLOUDFLARE=no               yes if Cloudflare proxies the domain
 #   ADMIN_ALLOW=                an address allowed to open /admin directly
-#   WG_PORT=443  OBFS_PORT=8443 the node's ports; OBFS_PORT=0 turns the
-#                               DPI-protection relay off
+#   OBFS_PORT=443               the stealth relay's port on the nodes, 0 = off
+#   WG_PORT=51820               plain WireGuard's, for phones without the app
 #
 # The same directory holds the ssh key made for this, the dashboard login and
 # a log per server. Back it up, and keep it off the servers.
@@ -84,7 +91,8 @@ mkdir -p "$DIR/logs"; chmod 700 "$DIR"
 # Answers
 # ---------------------------------------------------------------------------
 DOMAIN="" EMAIL="" CONTROL="" NODE_ZUR="" NODE_REY="" NODE_BUC=""
-WALLET_BTC="" BACKUP_KEY="" CLOUDFLARE=no ADMIN_ALLOW="" WG_PORT=443 OBFS_PORT=8443
+WALLET_BTC="" BACKUP_KEY="" CLOUDFLARE=no ADMIN_ALLOW="" WG_PORT=51820 OBFS_PORT=443
+SPARE_ZUR="" SPARE_REY="" SPARE_BUC="" NAME_ZUR="" NAME_REY="" NAME_BUC=""
 
 # Read, not sourced: this is a list of answers, not a program.
 read_conf() {
@@ -97,7 +105,8 @@ read_conf() {
         v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
         case "$k" in
             DOMAIN|EMAIL|CONTROL|NODE_ZUR|NODE_REY|NODE_BUC|WALLET_BTC|BACKUP_KEY|\
-            CLOUDFLARE|ADMIN_ALLOW|WG_PORT|OBFS_PORT) printf -v "$k" '%s' "$v" ;;
+            CLOUDFLARE|ADMIN_ALLOW|WG_PORT|OBFS_PORT|\
+            SPARE_ZUR|SPARE_REY|SPARE_BUC|NAME_ZUR|NAME_REY|NAME_BUC) printf -v "$k" '%s' "$v" ;;
             *) die "$CONF: unknown setting $k" ;;
         esac
     done < "$CONF"
@@ -106,7 +115,8 @@ write_conf() {
     local k
     { echo "# 0trust launch answers. See scripts/launch.sh --help."
       for k in DOMAIN EMAIL CONTROL NODE_ZUR NODE_REY NODE_BUC WALLET_BTC \
-               BACKUP_KEY CLOUDFLARE ADMIN_ALLOW WG_PORT OBFS_PORT; do
+               BACKUP_KEY CLOUDFLARE ADMIN_ALLOW WG_PORT OBFS_PORT \
+               SPARE_ZUR SPARE_REY SPARE_BUC NAME_ZUR NAME_REY NAME_BUC; do
           printf '%s=%s\n' "$k" "${!k}"
       done; } > "$CONF.new"
     mv "$CONF.new" "$CONF"
@@ -158,6 +168,19 @@ v_email "$EMAIL"   || die "EMAIL is not an email address"
 v_host "$CONTROL"  || die "CONTROL must be an IPv4 address, or user@address"
 for v in NODE_ZUR NODE_REY NODE_BUC; do
     v_host_or_none "${!v}" || die "$v must be an IPv4 address, or user@address"
+done
+for v in SPARE_ZUR SPARE_REY SPARE_BUC; do
+    printf -v "$v" '%s' "${!v//[[:space:]]/}"
+    for a in ${!v//,/ }; do
+        [[ "$a" != *@* ]] && v_host "$a" || die "$v must be IPv4 addresses with commas between them"
+    done
+done
+for v in NAME_ZUR NAME_REY NAME_BUC; do
+    printf -v "$v" '%s' "${!v//[[:space:]]/}"
+    for a in ${!v//,/ }; do
+        v_domain "$a" || die "$v must be host names with commas between them"
+        [[ ! "$a" =~ vpn|0trust|wireguard|proxy ]] || die "$v: '$a' tells a filter what the server is. Use a name that does not."
+    done
 done
 WALLET_BTC="${WALLET_BTC:-later}"
 [[ "$WALLET_BTC" != ?prv* ]] || die "WALLET_BTC is a PRIVATE key. Take it out of $CONF, treat that wallet as compromised, and use the public key (zpub)."
@@ -500,10 +523,18 @@ for r in ${REGIONS[@]+"${REGIONS[@]}"}; do
     step "Node $r"
     send_code "$h" "$r"
 
-    if (( OBFS_PORT != 0 )); then
+    arch="$(on "$h" <<<'dpkg --print-architecture')"
+    if (( OBFS_PORT != 0 )) && [[ -n "${RELAY_DIR:-}" ]]; then
+        # A relay built here, for trying out one that is not released.
+        on "$h" SRC="$SRC" <<<'mkdir -p "$SRC/client/dist"'
+        f="$SRC/client/dist/0trust-obfs-linux-$arch"
+        ssh "${SSH_OPTS[@]}" -o BatchMode=yes "$(login "$h")" \
+            "s=; [ \$(id -u) = 0 ] || s='sudo -n'; \$s sh -c 'cat > $f.new && chmod 755 $f.new && mv $f.new $f'" \
+            < "$RELAY_DIR/0trust-obfs-linux-$arch" || die "could not send the relay in $RELAY_DIR to $r"
+    elif (( OBFS_PORT != 0 )); then
         # The relay is built with the apps. Its hash is read over ssh, so the
         # download itself needs no trust.
-        read -r sum file < <(on "$CONTROL" ARCH="$(on "$h" <<<'dpkg --print-architecture')" <<'SH' || true
+        read -r sum file < <(on "$CONTROL" ARCH="$arch" <<'SH' || true
 cd /var/www/0trust/releases 2>/dev/null || exit 0
 f="$(ls -d */0trust-obfs-linux-"$ARCH" 2>/dev/null | sort -V | tail -n 1)"
 [ -z "$f" ] || sha256sum "$f"
@@ -514,28 +545,38 @@ f="$SRC/client/dist/0trust-obfs-linux-$(dpkg --print-architecture)"
 mkdir -p "${f%/*}"
 curl -fsS --max-time 120 -o "$f.new" "$URL"
 echo "$SUM  $f.new" | sha256sum -c --quiet
-chmod 755 "$f.new"; mv "$f.new" "$f"
+chmod 755 "$f.new"
+"$f.new" -version 2>/dev/null | grep -q "relay v2" || {
+    echo "the published relay is from an older release than this code" >&2; exit 1; }
+mv "$f.new" "$f"
 SH
-        then die "could not fetch the DPI-protection relay for $r. OBFS_PORT=0 in $CONF does without it."; fi
+        then die "could not fetch the stealth relay for $r. OBFS_PORT=0 in $CONF does without it."; fi
     fi
 
     # An enrolled node keeps its token and its key, so customers stay
     # connected through an update. One the control plane no longer knows
     # (it was rebuilt) gets a new token. A revoked one does not.
-    state="$(on "$h" URL="https://$DOMAIN" REGION="$r" WG_PORT="$WG_PORT" OBFS_PORT="$OBFS_PORT" <<'SH'
+    spare="SPARE_${r^^}" name="NAME_${r^^}"
+    spare="${!spare}" name="${!name}"
+    state="$(on "$h" URL="https://$DOMAIN" REGION="$r" WG_PORT="$WG_PORT" OBFS_PORT="$OBFS_PORT" \
+        SPARE="$spare" NAME="$name" <<'SH'
 e=/etc/0trust-node.env
 if ! [ -f $e ] || ! grep -qxF "CONTROL_URL=$URL" $e || ! grep -qxF "REGION=$REGION" $e; then echo new
-elif systemctl is-active -q 0trust-meshd && grep -qxF "WG_PORT=$WG_PORT" $e && grep -qxF "OBFS_PORT=$OBFS_PORT" $e; then echo running
+elif systemctl is-active -q 0trust-meshd && grep -qxF "WG_PORT=$WG_PORT" $e && grep -qxF "OBFS_PORT=$OBFS_PORT" $e \
+    && grep -qxF "EXTRA_IPS=$SPARE" $e && grep -qxF "STEALTH_HOST=$NAME" $e; then echo running
 else echo installed; fi
 SH
 )"
     install_node() {   # install_node [token]; without one it uses the node's own
         on_logged "$r" "$h" SRC="$SRC" URL="https://$DOMAIN" REGION="$r" TOKEN="${1:-}" \
-            WG_PORT="$WG_PORT" OBFS_PORT="$OBFS_PORT" <<'SH'
+            WG_PORT="$WG_PORT" OBFS_PORT="$OBFS_PORT" SPARE="$spare" NAME="$name" <<'SH'
 [ -n "$TOKEN" ] || TOKEN="$(sed -n 's/^ZTV_PROVISION_TOKEN=//p' /etc/0trust-node.env)"
 export ZTV_PROVISION_TOKEN="$TOKEN"; unset TOKEN
-"$SRC/scripts/install.sh" --mode node --non-interactive --control-url "$URL" --region "$REGION" \
+set -- --mode node --non-interactive --control-url "$URL" --region "$REGION" \
     --role both --wg-port "$WG_PORT" --obfs-port "$OBFS_PORT"
+[ -z "$SPARE" ] || set -- "$@" --extra-ip "$SPARE"
+[ -z "$NAME" ] || set -- "$@" --stealth-host "$NAME"
+"$SRC/scripts/install.sh" "$@"
 SH
     }
     new_token() {

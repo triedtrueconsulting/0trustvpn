@@ -59,9 +59,8 @@ func main() {
 		// last time". A safety setting that silently switches itself off
 		// because the flag was not repeated is worse than not having one.
 		var killSwitch *bool
-		// Same tri-state, same reason: --obfuscate is sticky, so someone
-		// behind a filter does not lose it by forgetting the flag once.
-		var obfuscate *bool
+		// Same tri-state, same reason.
+		var obfuscate, maxStealth *bool
 		var mtuOverride *int
 		var mtuErr error
 		for i := 0; i < len(args); i++ {
@@ -95,20 +94,30 @@ func main() {
 			case a == "--no-kill-switch":
 				f := false
 				killSwitch = &f
-			case a == "--obfuscate":
+			case a == "--stealth", a == "--obfuscate": // the old name still works
+				t, f := true, false
+				obfuscate, maxStealth = &t, &f
+			case a == "--max-stealth":
 				t := true
-				obfuscate = &t
-			case a == "--no-obfuscate":
+				obfuscate, maxStealth = &t, &t
+			case a == "--no-stealth", a == "--no-obfuscate":
 				f := false
 				obfuscate = &f
+			case a == "--entry" && i+1 < len(args):
+				region = args[i+1]
+				i++
 			case !strings.HasPrefix(a, "--"):
 				region = a
+			default:
+				// Ignoring it would let "--no-steatlh" look like it worked.
+				fmt.Fprintf(os.Stderr, "✗ connect has no option %s. See: 0trust help\n", a)
+				os.Exit(1)
 			}
 		}
 		if mtuErr != nil {
 			err = mtuErr
 		} else {
-			err = cmdConnect(region, exitRegion, killSwitch, obfuscate, mtuOverride)
+			err = cmdConnect(region, exitRegion, killSwitch, obfuscate, maxStealth, mtuOverride)
 		}
 	case "topup":
 		// --status takes an invoice id and only reports; it must never open
@@ -140,8 +149,8 @@ func main() {
 		}
 		err = gui.Serve(open)
 	case "relay":
-		// Not in the help text and not meant to be typed. `0trust connect
-		// --obfuscate` re-executes this binary with it to run the transport
+		// Not in the help text and not meant to be typed. `0trust connect`
+		// re-executes this binary with it to run the stealth transport
 		// as a process that outlives connect. Documenting it as a user
 		// command would invite someone to run it by hand against a tunnel
 		// that is not expecting it.
@@ -193,9 +202,10 @@ COMMANDS
         [--no-mtu]               Go back to the published MTU
         [--kill-switch]          Block any traffic outside the tunnel (sticky)
         [--no-kill-switch]       Turn that back off
-        [--obfuscate]            Hide that this is WireGuard, at a cost in
-                                   speed (sticky). See OBFUSCATION below
-        [--no-obfuscate]         Turn that back off — the default
+        [--no-stealth]           Plain WireGuard, which any network can
+                                   recognize (sticky). See STEALTH below
+        [--stealth]              Turn stealth back on — the default
+        [--max-stealth]          Hide more, at some cost in speed (sticky)
                                    region:  entry region (default: zur)
                                    --exit:  enable multi-hop; exit region
   topup [months]                 Extend the subscription — 1, 3 or 12 months
@@ -228,24 +238,25 @@ EXAMPLES
   0trust export --exit buc --name phone     QR for iOS/Android WireGuard app
   sudo 0trust gui                     graphical client
 
-OBFUSCATION
-  Off by default. On, each packet is sealed in a Shadowsocks AEAD frame
-  before it leaves your machine, so the tunnel does not have WireGuard's
-  handshake signature on the wire and deep packet inspection cannot
-  identify the protocol.
-
-  What it costs: every packet takes an extra trip through userspace at each
-  end, and 55 bytes of the payload. Expect noticeably less throughput. If
-  nobody is filtering your connection, leave it off — you gain nothing.
+STEALTH
+  On by default. Everything that leaves your machine is encrypted down to
+  the last byte, with nothing fixed for a filter to match, so deep packet
+  inspection cannot tell that it is WireGuard. Where a network blocks UDP,
+  the tunnel moves to an HTTPS connection on port 443 by itself, and moves
+  back when UDP works again. "0trust status" says which one is in use.
 
   What it does NOT do: it does not hide that you are talking to this
-  address, how much, or when. It is not authentication — every customer on
-  a node shares its relay key, and WireGuard remains the only thing
-  authenticating anyone. It is UDP in and UDP out, so a network that blocks
-  all outbound UDP blocks this too.
+  address, how much, or when. A network that opens HTTPS connections to
+  inspect them, or allows only addresses it knows, still stops it.
 
-  Not every node runs a relay. If the one you land on does not, connect
-  says so and gives you a direct tunnel rather than pretending.
+  A server without it gets you a direct tunnel, and connect says so.
+
+  --max-stealth goes further: HTTPS only, and every packet padded to the same
+  size, so that their sizes say nothing about what you do. It uses more data
+  and is slower. It never falls back to a direct tunnel; it refuses instead.
+
+  Once you have connected, the app reaches our service through a node, so
+  the network does not see our name either. The first time it cannot.
 
 CONNECT / DISCONNECT / ROTATE NEED ROOT
   sudo 0trust connect`)
@@ -352,7 +363,7 @@ func cmdStatus() error {
 		return nil
 	}
 
-	c := api.New(st.APIBase, st.Token)
+	c := transport.Client(st)
 	s, err := c.Status()
 	if err != nil {
 		return err
@@ -429,7 +440,7 @@ func cmdNotices(args []string) error {
 	if st.Token == "" {
 		return fmt.Errorf("not logged in — run: 0trust login")
 	}
-	c := api.New(st.APIBase, st.Token)
+	c := transport.Client(st)
 	notices, err := c.Notices()
 	if err != nil {
 		return err
@@ -527,7 +538,7 @@ const (
 	pathProbeTimeout = 3 * time.Second
 )
 
-func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mtuOverride *int) error {
+func cmdConnect(region, exitRegion string, killSwitch, obfuscate, maxStealth *bool, mtuOverride *int) error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
@@ -563,12 +574,20 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 		fmt.Printf("→ requesting peers for region %q\n", region)
 	}
 
-	c := api.New(st.APIBase, st.Token)
+	// Before anything is sent: these decide how the service is contacted.
+	if obfuscate != nil {
+		st.Obfuscate = *obfuscate
+	}
+	if maxStealth != nil {
+		st.MaxStealth = *maxStealth
+	}
+	c := transport.Client(st)
 	resp, err := c.Register(api.RegisterReq{
 		Pubkey:     st.PublicKey,
 		DeviceName: st.DeviceName,
 		Region:     region,
 		ExitRegion: exitRegion,
+		HeldPSK:    st.HeldPSK(),
 	})
 	if err != nil {
 		// Including a 409. Registering a known device succeeds, so a conflict
@@ -594,12 +613,6 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 			return err
 		}
 	}
-	if obfuscate != nil && *obfuscate != st.Obfuscate {
-		st.Obfuscate = *obfuscate
-		if err := st.Save(); err != nil {
-			return err
-		}
-	}
 	st.InterfaceIP = resp.InterfaceIP
 	st.InterfaceIP6 = resp.InterfaceIP6
 	st.EntryRegion = region
@@ -614,6 +627,9 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 	}
 	if err := st.Save(); err != nil {
 		return err
+	}
+	if tr.Err != nil {
+		return tr.Err
 	}
 
 	path, err := wg.Apply(transport.Config(st, resp, tr))
@@ -680,9 +696,17 @@ func cmdConnect(region, exitRegion string, killSwitch *bool, obfuscate *bool, mt
 		fmt.Println("  run: sudo 0trust disconnect")
 		fmt.Println()
 		fmt.Println("  Most likely causes, in order:")
-		fmt.Println("    - UDP is blocked on this network (hotel/corporate wifi).")
-		fmt.Println("      Disconnect, then try another region, or multi-hop, which")
-		fmt.Println("      uses a different port: sudo 0trust connect zur --exit rey")
+		switch {
+		case tr.Active:
+			fmt.Println("    - this network lets neither UDP nor HTTPS through to the node.")
+			fmt.Println("      Disconnect, then try another region.")
+		case st.Obfuscate:
+			fmt.Println("    - this network blocks WireGuard, or UDP altogether, and this server")
+			fmt.Println("      has no stealth. Disconnect, then try another region.")
+		default:
+			fmt.Println("    - this network blocks WireGuard, or UDP altogether. Stealth gets")
+			fmt.Println("      through both: sudo 0trust connect --stealth")
+		}
 		fmt.Println("    - the node is down — check https://0trustvpn.com/status")
 		fmt.Println("    - the subscription lapsed: 0trust status")
 		return fmt.Errorf("tunnel up but no handshake")
@@ -757,7 +781,7 @@ func cmdRotate() error {
 
 	fmt.Printf("→ rotating hop-pair (%s → %s)\n", st.EntryRegion, st.ExitRegion)
 
-	c := api.New(st.APIBase, st.Token)
+	c := transport.Client(st)
 	resp, err := c.Rotate(api.RotateReq{
 		Pubkey:     st.PublicKey,
 		Region:     st.EntryRegion,
@@ -781,6 +805,9 @@ func cmdRotate() error {
 		return err
 	}
 
+	if tr.Err != nil {
+		return tr.Err
+	}
 	cfg := transport.Config(st, resp, tr)
 
 	// If the tunnel is up, hot-swap peers in-place. If it's down, just
@@ -880,7 +907,7 @@ func cmdDevices() error {
 	if st.Token == "" {
 		return fmt.Errorf("not logged in — run: 0trust login")
 	}
-	c := api.New(st.APIBase, st.Token)
+	c := transport.Client(st)
 	devices, err := c.Devices()
 	if err != nil {
 		return err
@@ -935,7 +962,7 @@ func cmdRemoveDevice(args []string) error {
 		}
 		target = st.PublicKey
 	}
-	if err := api.New(st.APIBase, st.Token).DeleteDevice(target); err != nil {
+	if err := transport.Client(st).DeleteDevice(target); err != nil {
 		return err
 	}
 	fmt.Printf("✓ removed %s\n", target)
@@ -976,7 +1003,7 @@ func cmdDisconnect() error {
 	if err == nil && (st.RelayActive || st.RelayPID > 0) {
 		transport.Stop(st)
 		_ = st.Save()
-		fmt.Println("✓ obfuscation relay stopped")
+		fmt.Println("✓ stealth relay stopped")
 	}
 	// Down even when nothing is up: a tunnel that died on its own leaves its
 	// firewall and routing rules behind, and they keep the machine offline.

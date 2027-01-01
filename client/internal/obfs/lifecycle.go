@@ -1,6 +1,7 @@
 package obfs
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -11,10 +12,10 @@ import (
 	"time"
 )
 
-// KeyEnv is the environment variable the relay subprocess reads its key
-// from. Never an argument: `ps` shows arguments to every account on the
+// RelayEnv is the environment variable the relay subprocess reads its Hop
+// from, as JSON. It holds the node's relay key. Never an argument: `ps` shows arguments to every account on the
 // machine, and on a shared desktop that is every other user.
-const KeyEnv = "ZTV_OBFS_KEY"
+const RelayEnv = "ZTV_RELAY"
 
 // FreeLoopbackPort finds a UDP port on loopback that is free right now.
 //
@@ -40,16 +41,17 @@ func FreeLoopbackPort() (int, error) {
 // hold the default route, and carry nothing, which is the exact failure the
 // handshake check exists to catch. So it is a child process recorded in
 // state and stopped by `0trust disconnect`.
-func Spawn(localPort int, server, target, key string) (int, error) {
+func Spawn(localPort int, hop Hop) (int, error) {
+	spec, err := json.Marshal(hop)
+	if err != nil {
+		return 0, err
+	}
 	self, err := os.Executable()
 	if err != nil {
 		return 0, fmt.Errorf("obfs: locate self: %w", err)
 	}
-	cmd := exec.Command(self, "relay",
-		"--listen", "127.0.0.1:"+strconv.Itoa(localPort),
-		"--server", server,
-		"--target", target)
-	cmd.Env = append(os.Environ(), KeyEnv+"="+key)
+	cmd := exec.Command(self, "relay", "--listen", "127.0.0.1:"+strconv.Itoa(localPort))
+	cmd.Env = append(os.Environ(), RelayEnv+"="+string(spec))
 	// The relay's own diagnostics go to the journal or the console the user
 	// started from; it never writes a file, because what it would have to
 	// write about is which addresses a customer is talking to.

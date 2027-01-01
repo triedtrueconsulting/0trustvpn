@@ -22,11 +22,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/0trust/cli/internal/api"
+	"github.com/0trust/cli/internal/obfs"
 )
 
 const ifname = "0trust0"
@@ -55,7 +57,7 @@ type buildOpts struct {
 	killSwitch bool
 	mtu        int
 	noIPv6     bool
-	relayVia   netip.Addr
+	relayVia   []netip.Addr
 }
 
 // RelayMark is the routing mark the obfuscation relay puts on its packets.
@@ -63,7 +65,7 @@ type buildOpts struct {
 // relay's packets are treated exactly like WireGuard's own: they take the
 // ordinary route instead of the tunnel's, and the kill switch lets them out.
 // Linux only.
-const RelayMark = 51880
+const RelayMark = obfs.Mark
 
 // WithRelay marks this tunnel as reached through a local relay that talks to
 // the node at addr.
@@ -73,19 +75,26 @@ const RelayMark = 51880
 // into the tunnel they were supposed to carry, and nothing ever connected.
 // On Linux a shared mark exempts them. Elsewhere there are no marks, so the
 // node's own address is left out of what the tunnel claims.
-func WithRelay(addr netip.Addr) Option { return func(o *buildOpts) { o.relayVia = addr } }
+func WithRelay(addrs ...netip.Addr) Option { return func(o *buildOpts) { o.relayVia = addrs } }
 
-// allExcept returns the prefixes that cover all of IPv4 apart from addr.
-func allExcept(addr netip.Addr) []string {
+// allExcept returns the prefixes that cover all of IPv4 apart from addrs.
+func allExcept(addrs []netip.Addr) []string {
 	var out []string
-	ip := addr.As4()
-	for bits := 1; bits <= 32; bits++ {
-		// The sibling of addr's own prefix at this length: same leading
-		// bits, the last one flipped.
-		sib := ip
-		sib[(bits-1)/8] ^= 1 << (7 - (bits-1)%8)
-		out = append(out, netip.PrefixFrom(netip.AddrFrom4(sib), bits).Masked().String())
+	var split func(p netip.Prefix)
+	split = func(p netip.Prefix) {
+		inside := slices.ContainsFunc(addrs, p.Contains)
+		switch {
+		case !inside:
+			out = append(out, p.String())
+		case p.Bits() < 32:
+			low := netip.PrefixFrom(p.Addr(), p.Bits()+1)
+			ip := p.Addr().As4()
+			ip[p.Bits()/8] |= 0x80 >> (p.Bits() % 8)
+			split(low)
+			split(netip.PrefixFrom(netip.AddrFrom4(ip), p.Bits()+1))
+		}
 	}
+	split(netip.MustParsePrefix("0.0.0.0/0"))
 	return out
 }
 
@@ -114,7 +123,7 @@ func onlyIPv4(cidrs []string) []string {
 //
 // This is not a tuning knob. wg-quick's derivation assumes the tunnel's
 // packets go straight onto the path, and that stops being true the moment
-// the obfuscation relay wraps each datagram in 55 more bytes: the derived
+// the obfuscation relay wraps each datagram in more bytes: the derived
 // MTU then produces outer packets larger than the path carries, which the
 // network drops. The handshake is small enough to fit either way, so the
 // tunnel comes up and looks healthy while full-size packets vanish. The
@@ -219,7 +228,7 @@ func buildConfig(privKey string, addrs []string, dns []string, peers []api.Peer,
 	if o.mtu > 0 {
 		fmt.Fprintf(&b, "MTU = %d\n", o.mtu)
 	}
-	relayMark := o.relayVia.IsValid() && runtime.GOOS == "linux"
+	relayMark := len(o.relayVia) > 0 && runtime.GOOS == "linux"
 	if relayMark {
 		fmt.Fprintf(&b, "FwMark = %d\n", RelayMark)
 	}
@@ -245,7 +254,7 @@ func buildConfig(privKey string, addrs []string, dns []string, peers []api.Peer,
 		if o.noIPv6 {
 			allowed = onlyIPv4(allowed)
 		}
-		if o.relayVia.Is4() && !relayMark {
+		if len(o.relayVia) > 0 && !relayMark {
 			var split []string
 			for _, c := range allowed {
 				if c == "0.0.0.0/0" {
@@ -439,4 +448,21 @@ func WaitForHandshake(timeout time.Duration) (time.Time, error) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// dnsServers reads the resolvers out of a config, literal addresses only.
+func dnsServers(content string) []string {
+	var out []string
+	for _, line := range strings.Split(content, "\n") {
+		key, val, _ := strings.Cut(line, "=")
+		if strings.TrimSpace(key) != "DNS" {
+			continue
+		}
+		for _, v := range strings.Split(val, ",") {
+			if a, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil {
+				out = append(out, a.String())
+			}
+		}
+	}
+	return out
 }

@@ -174,13 +174,13 @@ def main():
     connected("two hops", "203.0.113.13", "2001:db8:77::13")
     disconnect()
 
-    tap("DPI protection", scroll=True)
     tap("Connect", scroll=True)
-    connected("DPI protection and two hops", "203.0.113.13", "2001:db8:77::13")
-    item = wait("On — packets are sealed, so this does not look like WireGuard. Slower.",
+    connected("stealth and two hops", "203.0.113.13", "2001:db8:77::13")
+    item = wait("On — a network filter cannot tell this is WireGuard, and HTTPS takes "
+                "over where UDP is blocked.",
                 "Requested, but this node runs no relay — connected directly and "
                 "identifiable as WireGuard.", scroll=True)
-    check("DPI protection is really on", True, item[0].startswith("On"))
+    check("stealth is on without being asked for", True, item[0].startswith("On"))
     disconnect()
 
     # The entry node stops answering. The app must not call that connected.
