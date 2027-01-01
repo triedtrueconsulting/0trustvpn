@@ -21,7 +21,7 @@ Contact: https://0trustvpn.com/security-policy
 # RFC 9116 requires this and requires it to be in the future. A security.txt
 # whose Expires has passed is invalid, and researchers' tooling will say so.
 # Re-issue at least annually; the canary cadence is a good place to hang it.
-Expires: 2027-01-01T00:00:00.000Z
+Expires: 2027-12-31T00:00:00.000Z
 
 Preferred-Languages: en
 Canonical: https://0trustvpn.com/.well-known/security.txt
