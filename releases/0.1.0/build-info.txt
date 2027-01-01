@@ -1,10 +1,10 @@
 0trust client release manifest
 
 Version:      0.1.0
-Source rev:   a6cdaa4b9c7249d3d0ad94dd988b87083dd33823
+Source rev:   5829b81886728083a29e5cef19763f1f4d9182e4
 Go version:   go1.27.5
-Build host:   Linux 7.0.0-1018-aws x86_64
-Built at:     2026-12-25T20:02:28Z
+Build host:   Linux 7.0.0-1020-azure x86_64
+Built at:     2027-01-01T06:41:27Z
 Signed by:    NOT SIGNED — run scripts/sign-release.sh 0.1.0 on the machine that holds the release key
 
 Build flags:  -trimpath -buildvcs=false -ldflags "-s -w -X main.version=0.1.0"
@@ -14,11 +14,9 @@ Reproducibility
 With the same source rev, the same Go version, and the same build flags,
 two independent builds produce byte-identical binaries. To verify:
 
-  git checkout a6cdaa4b9c7249d3d0ad94dd988b87083dd33823
+  git checkout 5829b81886728083a29e5cef19763f1f4d9182e4
   cd client && VERSION=0.1.0 make all
   sha256sum dist/0trust-* | diff - <(grep 0trust- ../releases/0.1.0/SHA256SUMS)
 
 If the diff is empty, the release reproduces. If not, file an issue
 with both your SHA256SUMS and the source tree state.
-
-The Android app was rebuilt later, from b012d54a6b7db3782dc790ec129d044bb986993f.

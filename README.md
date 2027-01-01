@@ -6,7 +6,7 @@ plane, `sudo ./scripts/publish-releases.sh` copies `releases/<version>/`
 from here into `/var/www/0trust/releases/`, which is where
 https://0trustvpn.com/download links.
 
-## releases/0.1.0 — built from 3e986a4, NOT yet signed
+## releases/0.1.0 — built from 5829b81, NOT yet signed
 
 | File | Platform |
 |---|---|
